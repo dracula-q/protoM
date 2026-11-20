@@ -1,0 +1,19 @@
+# binaries and release archives
+/bin/
+/dist/
+/protom
+/protom-client
+/protom-server
+*.test
+*.out
+
+# coverage and fuzz artifacts
+*.prof
+testdata/fuzz/
+
+# secrets and state: never commit these
+dialect.secret
+users.json
+server.json
+client.json
+*.cache

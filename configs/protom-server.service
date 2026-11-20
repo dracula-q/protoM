@@ -1,0 +1,25 @@
+# Пример unit-файла для отдельного пользователя protom и папки /var/lib/protom.
+# Проще: protom-server -service печатает готовый unit для вашей папки (см. README).
+[Unit]
+Description=protoM server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=protom
+WorkingDirectory=/var/lib/protom
+ExecStart=/usr/local/bin/protom-server -config /var/lib/protom/server.json
+Restart=on-failure
+RestartSec=3
+# Разрешает слушать порт 443 без root.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+# У каждого соединения есть сокет: на входе и к цели.
+LimitNOFILE=65535
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/protom
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

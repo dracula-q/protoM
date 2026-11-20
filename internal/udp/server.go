@@ -1,0 +1,245 @@
+package udp
+
+import (
+	"errors"
+	"net"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"protom/internal/dialect"
+	"protom/internal/exitpolicy"
+	"protom/internal/handshake"
+	"protom/internal/mux"
+	"protom/internal/netx"
+)
+
+const (
+	defaultMaxSessions = 256
+	defaultIdle        = 3 * time.Minute
+)
+
+// ErrTooManySessions is returned by Bind at the session limit.
+var ErrTooManySessions = errors.New("udp: too many sessions")
+
+// ServerConfig configures the UDP port.
+type ServerConfig struct {
+	Listen      string             // host:port or host:low-high
+	Policy      *exitpolicy.Policy // required: which targets the exit may reach
+	Resolve     Resolver           // default: the system resolver
+	MaxSessions int                // default 256
+	Idle        time.Duration      // a session is dropped after this silence, default 3 min
+}
+
+// Server is the UDP port of a protoM server. It answers only packets that
+// authenticate, so without keys the port looks closed.
+type Server struct {
+	cfg     ServerConfig
+	conns   []*net.UDPConn // one per port of the range
+	low, hi uint16
+	t       *table
+
+	mu       sync.Mutex
+	sessions map[[8]byte]*session
+	closed   bool
+	done     chan struct{}
+	wg       sync.WaitGroup
+}
+
+type session struct {
+	id   [8]byte
+	send *sender
+	recv *receiver
+	exit *exit
+	peer atomic.Pointer[peer] // where the client's last valid packet came from
+}
+
+// peer is a client address and the server socket it talks to.
+type peer struct {
+	addr *net.UDPAddr
+	conn *net.UDPConn
+}
+
+// NewServer binds the UDP port and starts serving.
+func NewServer(cfg ServerConfig) (*Server, error) {
+	if cfg.MaxSessions <= 0 {
+		cfg.MaxSessions = defaultMaxSessions
+	}
+	if cfg.Idle <= 0 {
+		cfg.Idle = defaultIdle
+	}
+	if cfg.Resolve == nil {
+		cfg.Resolve = defaultResolver
+	}
+	host, lo, hi, err := netx.SplitPortRange(cfg.Listen)
+	if err != nil {
+		return nil, err
+	}
+	s := &Server{cfg: cfg, t: newTable(), sessions: make(map[[8]byte]*session), done: make(chan struct{})}
+	for port := lo; port <= hi; port++ {
+		addr, err := net.ResolveUDPAddr("udp", netx.JoinPortRange(host, port, port))
+		if err == nil {
+			var conn *net.UDPConn
+			if conn, err = net.ListenUDP("udp", addr); err == nil {
+				s.conns = append(s.conns, conn)
+				continue
+			}
+		}
+		for _, c := range s.conns {
+			c.Close()
+		}
+		return nil, err
+	}
+	first := s.conns[0].LocalAddr().(*net.UDPAddr).Port
+	s.low, s.hi = uint16(first), uint16(first+hi-lo)
+	s.wg.Add(len(s.conns) + 1)
+	for _, c := range s.conns {
+		go s.readLoop(c)
+	}
+	go s.janitor()
+	return s, nil
+}
+
+// Ports returns the bound port range, which the client learns over TCP.
+func (s *Server) Ports() (low, high uint16) { return s.low, s.hi }
+
+// Sessions reports the live session count (diagnostics).
+func (s *Server) Sessions() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.sessions)
+}
+
+// Bind registers a session whose keys were agreed over TCP.
+func (s *Server) Bind(id [8]byte, d *dialect.Dialect, keys handshake.UDPKeys) error {
+	sess := &session{id: id}
+	var err error
+	if sess.send, err = newSender(d, keys.S2C); err != nil {
+		return err
+	}
+	if sess.exit, err = newExit(s.cfg.Policy, s.cfg.Resolve, func(src mux.Addr, payload []byte) { s.deliver(sess, src, payload) }); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || len(s.sessions) >= s.cfg.MaxSessions {
+		go sess.exit.close()
+		return ErrTooManySessions
+	}
+	if _, dup := s.sessions[id]; dup {
+		go sess.exit.close()
+		return ErrBadPacket
+	}
+	if sess.recv, err = newReceiver(s.t, keys.C2S, sess); err != nil {
+		go sess.exit.close()
+		return err
+	}
+	s.sessions[id] = sess
+	return nil
+}
+
+// deliver sends a target's reply to the client's current address.
+func (s *Server) deliver(sess *session, src mux.Addr, payload []byte) {
+	p := sess.peer.Load()
+	if p == nil {
+		return
+	}
+	b, err := appendAddr(make([]byte, 0, 24+len(payload)), src)
+	if err != nil {
+		return
+	}
+	p.conn.WriteToUDP(sess.send.seal(typeData, append(b, payload...)), p.addr)
+}
+
+func (s *Server) readLoop(conn *net.UDPConn) {
+	defer s.wg.Done()
+	buf := make([]byte, maxDatagram)
+	maxPrefix := dialect.MaxUDPPrefix // sessions may have different dialects
+	for {
+		n, from, err := conn.ReadFromUDP(buf)
+		if err != nil {
+			return
+		}
+		r, typ, payload := s.t.open(buf[:n], maxPrefix)
+		if r == nil {
+			continue // stranger, garbage or replay: silence
+		}
+		sess := r.owner.(*session)
+		// An authenticated packet moves the session to its source address and
+		// to this port, which is what lets the client change ports on both
+		// ends without a reconnect.
+		sess.peer.Store(&peer{from, conn})
+		sess.exit.touch()
+		switch typ {
+		case typeData:
+			if a, body, err := splitAddr(payload); err == nil {
+				sess.exit.send(a, body)
+			}
+		case typePing:
+			conn.WriteToUDP(sess.send.seal(typePong, nil), from)
+		case typeClose:
+			s.remove(sess)
+		}
+	}
+}
+
+func (s *Server) remove(sess *session) {
+	s.mu.Lock()
+	cur, ok := s.sessions[sess.id]
+	if ok && cur == sess {
+		delete(s.sessions, sess.id)
+	}
+	s.mu.Unlock()
+	if ok && cur == sess {
+		sess.recv.remove()
+		go sess.exit.close()
+	}
+}
+
+func (s *Server) janitor() {
+	defer s.wg.Done()
+	tick := time.NewTicker(max(s.cfg.Idle/4, time.Millisecond))
+	defer tick.Stop()
+	for {
+		select {
+		case <-s.done:
+			return
+		case <-tick.C:
+		}
+		s.mu.Lock()
+		var stale []*session
+		for _, sess := range s.sessions {
+			if sess.exit.idleFor() > s.cfg.Idle {
+				stale = append(stale, sess)
+			}
+		}
+		s.mu.Unlock()
+		for _, sess := range stale {
+			s.remove(sess)
+		}
+	}
+}
+
+// Close stops the port and drops every session.
+func (s *Server) Close() error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
+	s.closed = true
+	sessions := make([]*session, 0, len(s.sessions))
+	for _, sess := range s.sessions {
+		sessions = append(sessions, sess)
+	}
+	s.mu.Unlock()
+	close(s.done)
+	for _, c := range s.conns {
+		c.Close()
+	}
+	s.wg.Wait()
+	for _, sess := range sessions {
+		s.remove(sess)
+	}
+	return nil
+}

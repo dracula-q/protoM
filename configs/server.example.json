@@ -1,0 +1,19 @@
+{
+  "listen": "0.0.0.0:443",
+  "epoch": "2026-11",
+  "secret_file": "dialect.secret",
+  "users_file": "users.json",
+  "replay_file": "replay.cache",
+  "udp_listen": "0.0.0.0:8443",
+  "epoch_days": 30,
+  "opening_shield": true,
+  "allow_private": false,
+  "max_conns": 256,
+  "max_pending": 1024,
+  "dial_timeout_sec": 10,
+  "rotation": {
+    "bytes": 0,
+    "sec": 0,
+    "streams": 0
+  }
+}

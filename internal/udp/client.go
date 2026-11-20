@@ -1,0 +1,478 @@
+package udp
+
+import (
+	"errors"
+	"io"
+	"net"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"protom/internal/dialect"
+	"protom/internal/handshake"
+	"protom/internal/mux"
+)
+
+const (
+	probeAttempts = 3
+	probeWait     = 400 * time.Millisecond
+
+	// A hop keeps the old socket reading this long, for packets in flight.
+	hopOverlap = 3 * time.Second
+
+	keepaliveMin = 10 * time.Second
+	keepaliveMax = 25 * time.Second
+	// With this much silence after keepalives, UDP is treated as blocked.
+	deadAfter = 45 * time.Second
+
+	tunnelRetry = 200 * time.Millisecond
+
+	// With ReportLoss, datagrams sent this long without any answer make the
+	// association check its path with pings.
+	silenceCheck = 3 * time.Second
+	lossPings    = 4
+	lossPingWait = 500 * time.Millisecond
+)
+
+// ErrClosed is returned by Send after Close.
+var ErrClosed = errors.New("udp: association closed")
+
+// ErrLost is returned by Send once a ReportLoss association has lost its path.
+var ErrLost = errors.New("udp: association lost its path")
+
+// ClientConfig configures one association.
+type ClientConfig struct {
+	Dialect *dialect.Dialect
+	// Host and the port range are learned over TCP. An empty Host means the
+	// server has no UDP port, and only the tunnel is available.
+	Host              string
+	PortLow, PortHigh uint16
+	Keys              handshake.UDPKeys
+	// OpenTunnel opens the fallback: a stream to TunnelAddr.
+	OpenTunnel func() (io.ReadWriteCloser, error)
+	// Recv receives replies. The payload is valid only during the call.
+	Recv func(src mux.Addr, payload []byte)
+
+	// ReportLoss makes a lost path end the association, closing Lost, instead
+	// of moving it into the tunnel to the same server. The caller then opens a
+	// new association, possibly on another server. Loss is detected within a
+	// few seconds of unanswered sending, and when the tunnel cannot be reopened.
+	ReportLoss bool
+
+	// HopEvery overrides the dialect's port change interval, for tests.
+	HopEvery time.Duration
+}
+
+// Assoc is the client side of one datagram association.
+type Assoc struct {
+	cfg ClientConfig
+
+	send *sender
+	t    *table
+	recv *receiver
+	ip   net.IP
+	dst  atomic.Pointer[net.UDPAddr] // the server port in use
+
+	sock     atomic.Pointer[net.UDPConn]
+	lastRecv atomic.Int64
+	lastSend atomic.Int64
+	// unanswered is when the first datagram since the last answer was sent,
+	// or 0 if everything sent has been answered.
+	unanswered atomic.Int64
+	gotPong    chan struct{}
+	pongOnce   sync.Once
+	pongs      chan struct{}
+
+	mu       sync.Mutex
+	tunnel   io.ReadWriteCloser
+	closed   bool
+	socks    []*net.UDPConn
+	lost     chan struct{}
+	lostOnce sync.Once
+
+	done chan struct{}
+	wg   sync.WaitGroup
+}
+
+// Dial starts an association: it opens the UDP path and probes it, falling back
+// to the tunnel if nothing answers.
+func Dial(cfg ClientConfig) (*Assoc, error) {
+	a := &Assoc{cfg: cfg, t: newTable(), gotPong: make(chan struct{}), pongs: make(chan struct{}, 1), done: make(chan struct{}), lost: make(chan struct{})}
+	if cfg.Host == "" {
+		if err := a.useTunnel(); err != nil {
+			return nil, err
+		}
+		return a, nil
+	}
+	ip, err := net.ResolveIPAddr("ip", cfg.Host)
+	if err != nil {
+		return nil, err
+	}
+	a.ip = ip.IP
+	a.pickPort()
+	if a.send, err = newSender(cfg.Dialect, cfg.Keys.C2S); err != nil {
+		return nil, err
+	}
+	if a.recv, err = newReceiver(a.t, cfg.Keys.S2C, a); err != nil {
+		return nil, err
+	}
+	if err := a.newSocket(); err != nil {
+		return nil, err
+	}
+	a.sendJunk()
+	if !a.probe() {
+		a.closeSockets()
+		if err := a.useTunnel(); err != nil {
+			return nil, err
+		}
+		return a, nil
+	}
+	a.wg.Add(1)
+	go a.maintain()
+	return a, nil
+}
+
+// UsesTunnel reports whether datagrams currently travel inside TCP.
+func (a *Assoc) UsesTunnel() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.tunnel != nil
+}
+
+func (a *Assoc) newSocket() error {
+	c, err := net.ListenUDP("udp", nil)
+	if err != nil {
+		return err
+	}
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		c.Close()
+		return ErrClosed
+	}
+	a.socks = append(a.socks, c)
+	a.mu.Unlock()
+	a.sock.Store(c)
+	a.wg.Add(1)
+	go a.readLoop(c)
+	return nil
+}
+
+func (a *Assoc) readLoop(c *net.UDPConn) {
+	defer a.wg.Done()
+	buf := make([]byte, maxDatagram)
+	for {
+		n, from, err := c.ReadFromUDP(buf)
+		if err != nil {
+			return
+		}
+		if !from.IP.Equal(a.ip) || from.Port < int(a.cfg.PortLow) || from.Port > int(max(a.cfg.PortLow, a.cfg.PortHigh)) {
+			continue
+		}
+		r, typ, payload := a.t.open(buf[:n], a.cfg.Dialect.UDPPrefix.Hi)
+		if r == nil {
+			continue
+		}
+		a.lastRecv.Store(time.Now().UnixNano())
+		a.unanswered.Store(0)
+		switch typ {
+		case typePong:
+			a.pongOnce.Do(func() { close(a.gotPong) })
+			select {
+			case a.pongs <- struct{}{}:
+			default:
+			}
+		case typeData:
+			if src, body, err := splitAddr(payload); err == nil {
+				a.cfg.Recv(src, body)
+			}
+		}
+	}
+}
+
+func (a *Assoc) write(pkt []byte) error {
+	now := time.Now().UnixNano()
+	a.lastSend.Store(now)
+	a.unanswered.CompareAndSwap(0, now)
+	_, err := a.sock.Load().WriteToUDP(pkt, a.dst.Load())
+	return err
+}
+
+// pickPort chooses the server port for the next stretch of the flow.
+func (a *Assoc) pickPort() {
+	port := randRange(int(a.cfg.PortLow), int(max(a.cfg.PortLow, a.cfg.PortHigh)))
+	a.dst.Store(&net.UDPAddr{IP: a.ip, Port: port})
+}
+
+func (a *Assoc) sendJunk() {
+	for n := randRange(a.cfg.Dialect.UDPJunkPkts.Lo, a.cfg.Dialect.UDPJunkPkts.Hi); n > 0; n-- {
+		a.write(a.send.junk())
+	}
+}
+
+func (a *Assoc) probe() bool {
+	for i := 0; i < probeAttempts; i++ {
+		a.write(a.send.seal(typePing, nil))
+		select {
+		case <-a.gotPong:
+			return true
+		case <-time.After(probeWait):
+		}
+	}
+	return false
+}
+
+// maintain changes the local port on the dialect's schedule, and sends
+// keepalives only when idle.
+func (a *Assoc) maintain() {
+	defer a.wg.Done()
+	next := func() time.Duration {
+		if a.cfg.HopEvery > 0 {
+			return a.cfg.HopEvery
+		}
+		d := a.cfg.Dialect.UDPPortHopSec
+		return time.Duration(randRange(d.Lo, d.Hi)) * time.Second
+	}
+	hop := time.NewTimer(next())
+	defer hop.Stop()
+	keepalive := time.NewTimer(randDuration(keepaliveMin, keepaliveMax))
+	defer keepalive.Stop()
+	var check <-chan time.Time
+	if a.cfg.ReportLoss {
+		t := time.NewTicker(time.Second)
+		defer t.Stop()
+		check = t.C
+	}
+	for {
+		select {
+		case <-a.done:
+			return
+		case <-check:
+			if u := a.unanswered.Load(); u != 0 && time.Since(time.Unix(0, u)) > silenceCheck && !a.pathAnswers() {
+				a.loseUDP()
+				return
+			}
+		case <-hop.C:
+			old := a.sock.Load()
+			if err := a.newSocket(); err != nil {
+				return
+			}
+			a.pickPort()
+			// Say something at once: the server learns the new port from
+			// the next authenticated packet, and replies follow it.
+			a.write(a.send.seal(typePing, nil))
+			time.AfterFunc(hopOverlap, func() { a.dropSocket(old) })
+			hop.Reset(next())
+		case <-keepalive.C:
+			keepalive.Reset(randDuration(keepaliveMin, keepaliveMax))
+			if time.Since(time.Unix(0, a.lastRecv.Load())) > deadAfter {
+				a.loseUDP()
+				return
+			}
+			if time.Since(time.Unix(0, a.lastSend.Load())) >= keepaliveMin {
+				a.write(a.send.seal(typePing, nil))
+			}
+		}
+	}
+}
+
+// pathAnswers pings the server a few times and reports whether any ping was
+// answered. Any authenticated packet counts as an answer.
+func (a *Assoc) pathAnswers() bool {
+	start := a.lastRecv.Load()
+	for i := 0; i < lossPings; i++ {
+		a.write(a.send.seal(typePing, nil))
+		select {
+		case <-a.done:
+			return true
+		case <-time.After(lossPingWait):
+		}
+		if a.lastRecv.Load() != start {
+			return true
+		}
+	}
+	return false
+}
+
+// loseUDP handles a UDP path that stopped answering: the association reports the
+// loss if asked to, and otherwise moves into the tunnel to the same server.
+func (a *Assoc) loseUDP() {
+	a.closeSockets()
+	if a.cfg.ReportLoss {
+		a.markLost()
+		return
+	}
+	a.useTunnel() // an error leaves Send failing, like a lost path
+}
+
+func (a *Assoc) markLost() {
+	a.lostOnce.Do(func() { close(a.lost) })
+}
+
+// Lost is closed when a ReportLoss association has lost its path for good.
+func (a *Assoc) Lost() <-chan struct{} { return a.lost }
+
+func randDuration(lo, hi time.Duration) time.Duration {
+	return lo + time.Duration(randRange(0, int(hi-lo)))
+}
+
+func (a *Assoc) dropSocket(c *net.UDPConn) {
+	c.Close()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.socks = slices.DeleteFunc(a.socks, func(x *net.UDPConn) bool { return x == c })
+}
+
+func (a *Assoc) closeSockets() {
+	a.mu.Lock()
+	socks := a.socks
+	a.socks = nil
+	a.mu.Unlock()
+	for _, c := range socks {
+		c.Close()
+	}
+}
+
+func (a *Assoc) useTunnel() error {
+	if a.cfg.OpenTunnel == nil {
+		return errors.New("udp: no path: UDP is unavailable and no tunnel is configured")
+	}
+	t, err := a.cfg.OpenTunnel()
+	if err != nil {
+		return err
+	}
+	if !a.setTunnel(t) {
+		t.Close()
+		return ErrClosed
+	}
+	a.wg.Add(1)
+	go a.tunnelLoop(t)
+	return nil
+}
+
+func (a *Assoc) setTunnel(t io.ReadWriteCloser) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed {
+		return false
+	}
+	a.tunnel = t
+	return true
+}
+
+// tunnelLoop reads the tunnel and reopens it when it ends. The tunnel is an
+// ordinary stream on a rotating TCP connection, so it does end, and a call must
+// not die with it.
+func (a *Assoc) tunnelLoop(t io.ReadWriteCloser) {
+	defer a.wg.Done()
+	buf := make([]byte, 0x10000)
+	for {
+		src, body, err := readTunnelFrame(t, buf)
+		if err == ErrBadPacket {
+			continue
+		}
+		if err == nil {
+			a.cfg.Recv(src, body)
+			continue
+		}
+		t.Close()
+		for {
+			select {
+			case <-a.done:
+				return
+			case <-time.After(tunnelRetry):
+			}
+			next, err := a.cfg.OpenTunnel()
+			if err != nil {
+				if a.cfg.ReportLoss {
+					// OpenTunnel already tried to reach the server.
+					a.markLost()
+					return
+				}
+				continue
+			}
+			if !a.setTunnel(next) {
+				next.Close()
+				return
+			}
+			t = next
+			break
+		}
+	}
+}
+
+// Ping measures the UDP path: how many of n pings were answered within wait, and
+// their mean round trip. It works only while the association is on UDP.
+func (a *Assoc) Ping(n int, wait time.Duration) (answered int, rtt time.Duration, err error) {
+	if a.UsesTunnel() {
+		return 0, 0, errors.New("udp: association is in the tunnel")
+	}
+	var total time.Duration
+	for i := 0; i < n; i++ {
+		select { // a late answer from the previous round
+		case <-a.pongs:
+		default:
+		}
+		start := time.Now()
+		if err := a.write(a.send.seal(typePing, nil)); err != nil {
+			return answered, 0, err
+		}
+		select {
+		case <-a.pongs:
+			answered++
+			total += time.Since(start)
+		case <-time.After(wait):
+		}
+	}
+	if answered > 0 {
+		rtt = total / time.Duration(answered)
+	}
+	return answered, rtt, nil
+}
+
+// Send sends one datagram right away.
+func (a *Assoc) Send(dst mux.Addr, payload []byte) error {
+	a.mu.Lock()
+	closed, tunnel := a.closed, a.tunnel
+	a.mu.Unlock()
+	select {
+	case <-a.lost:
+		return ErrLost
+	default:
+	}
+	switch {
+	case closed:
+		return ErrClosed
+	case tunnel != nil:
+		return writeTunnelFrame(tunnel, dst, payload)
+	}
+	b, err := appendAddr(make([]byte, 0, 24+len(payload)), dst)
+	if err != nil {
+		return err
+	}
+	return a.write(a.send.seal(typeData, append(b, payload...)))
+}
+
+// Close ends the association and tells the server, if on UDP.
+func (a *Assoc) Close() error {
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return nil
+	}
+	a.closed = true
+	tunnel := a.tunnel
+	onUDP := a.socks != nil && tunnel == nil
+	a.mu.Unlock()
+	close(a.done)
+	if onUDP {
+		a.write(a.send.seal(typeClose, nil))
+	}
+	if tunnel != nil {
+		tunnel.Close()
+	}
+	a.closeSockets()
+	a.wg.Wait()
+	return nil
+}
