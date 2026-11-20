@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -102,5 +103,25 @@ func TestServerDefaults(t *testing.T) {
 	}
 	if _, err := LoadServer(write(t, "s.json", `{"listen":"0.0.0.0:443","epoch":"e","max_pending":-1}`)); err == nil {
 		t.Fatal("negative max_pending accepted")
+	}
+}
+
+func TestUnknownSettingsAndTrailingData(t *testing.T) {
+	for _, tc := range []struct{ body, want string }{
+		{`{"listen":":443","epoch":"e","max_conn":2}`, "max_conn"},
+		{`{"listen":":443","epoch":"e","rotation":{"stream":4}}`, "stream"},
+		{`{"listen":":443","epoch":"e","rotation":{"hold_ms":10}}`, "hold_ms"},
+		{`{"listen":":443","epoch":"e"} {}`, "unexpected data"},
+	} {
+		if _, err := LoadServer(write(t, "server.json", tc.body)); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("expected error mentioning %q, got %v", tc.want, err)
+		}
+	}
+	if _, err := LoadClient(write(t, "client.json", clientBody(`,"balance":{"acive":2}`))); err == nil || !strings.Contains(err.Error(), "acive") {
+		t.Fatalf("unknown client field: %v", err)
+	}
+	c, err := LoadClient(write(t, "client.json", clientBody(`,"rotation":{"hold_ms":10}`)))
+	if err != nil || c.Rotation.HoldMs != 10 {
+		t.Fatalf("valid client hold_ms: %v", err)
 	}
 }

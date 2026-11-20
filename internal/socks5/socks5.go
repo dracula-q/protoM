@@ -15,8 +15,8 @@ package socks5
 import (
 	"errors"
 	"io"
+	"log"
 	"net"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -235,9 +235,8 @@ func (s *Server) serveConn(conn net.Conn) {
 		s.reply(conn, 0x01)
 		return
 	}
-	if err := st.WaitReady(); err != nil {
-		st.Reset()
-		s.reply(conn, replyCode(err))
+	if code := waitForConnect(st); code != 0 {
+		s.reply(conn, code)
 		return
 	}
 	if err := s.reply(conn, 0x00); err != nil {
@@ -276,8 +275,7 @@ func (s *Server) connectOptimistic(conn net.Conn, addr mux.Addr) {
 	if err != nil {
 		return
 	}
-	if err := st.WaitReady(); err != nil {
-		st.Reset()
+	if waitForConnect(st) != 0 {
 		return
 	}
 	s.bridge(conn, st)
@@ -289,19 +287,23 @@ func (s *Server) reply(conn net.Conn, code byte) error {
 	return err
 }
 
-// replyCode maps stream open failures to SOCKS5 reply codes.
-func replyCode(err error) byte {
-	msg := ""
-	if err != nil {
-		msg = err.Error()
+// waitForConnect reports a fixed category so target addresses never enter the log.
+func waitForConnect(st *mux.Stream) byte {
+	err := st.WaitReady()
+	if err == nil {
+		return 0
 	}
+	st.Reset()
 	switch {
-	case strings.Contains(msg, "refused"):
-		return 0x05 // connection refused
-	case strings.Contains(msg, "unreachable"):
-		return 0x04 // host unreachable
+	case errors.Is(err, mux.ErrRefused):
+		log.Print("SOCKS5 CONNECT: connection refused")
+		return 0x05
+	case errors.Is(err, mux.ErrUnreachable):
+		log.Print("SOCKS5 CONNECT: host unreachable")
+		return 0x04
 	default:
-		return 0x01 // general SOCKS server failure
+		log.Print("SOCKS5 CONNECT: connection failed")
+		return 0x01
 	}
 }
 

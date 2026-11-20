@@ -6,6 +6,7 @@
 package config
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode"
 
 	"protom/internal/handshake"
 	"protom/internal/netx"
@@ -120,22 +122,36 @@ func (c *Client) Servers() ([]Link, error) {
 
 // UserEntry is one line of the users file.
 type UserEntry struct {
-	ID  string `json:"id"`
-	PSK string `json:"psk"`
+	Name string `json:"name,omitempty"`
+	ID   string `json:"id"`
+	PSK  string `json:"psk"`
 }
 
 // NoShield reports whether connections open with plain noise.
 func (c *Server) NoShield() bool { return c.OpeningShield != nil && !*c.OpeningShield }
 
-// LoadServer reads and validates a server config.
-func LoadServer(path string) (*Server, error) {
+// loadConfig rejects unknown fields, including those in nested settings.
+func loadConfig(path string, dst any) error {
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return nil, err
+		return err
 	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return fmt.Errorf("config: %s: %w", path, err)
+	}
+	if len(bytes.Trim(raw[dec.InputOffset():], " \t\r\n")) != 0 {
+		return fmt.Errorf("config: %s: unexpected data after JSON value", path)
+	}
+	return nil
+}
+
+// LoadServer reads and validates a server config.
+func LoadServer(path string) (*Server, error) {
 	var c Server
-	if err := json.Unmarshal(raw, &c); err != nil {
-		return nil, fmt.Errorf("config: %s: %w", path, err)
+	if err := loadConfig(path, &c); err != nil {
+		return nil, err
 	}
 	if c.Listen == "" {
 		return nil, errors.New("config: listen is required")
@@ -183,6 +199,9 @@ func LoadServer(path string) (*Server, error) {
 	if c.IdleJunkSec < 0 {
 		return nil, errors.New("config: idle_junk_sec must not be negative")
 	}
+	if c.Rotation.HoldMs != 0 {
+		return nil, errors.New("config: rotation.hold_ms can only be set on the client")
+	}
 	if err := c.Rotation.validate(); err != nil {
 		return nil, err
 	}
@@ -191,13 +210,9 @@ func LoadServer(path string) (*Server, error) {
 
 // LoadClient reads and validates a client config.
 func LoadClient(path string) (*Client, error) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
 	var c Client
-	if err := json.Unmarshal(raw, &c); err != nil {
-		return nil, fmt.Errorf("config: %s: %w", path, err)
+	if err := loadConfig(path, &c); err != nil {
+		return nil, err
 	}
 	if c.SOCKS5 == "" {
 		return nil, errors.New("config: socks5 is required")
@@ -240,21 +255,35 @@ func (r Rotation) validate() error {
 	return nil
 }
 
-// LoadUsers reads the users file.
-func LoadUsers(path string) ([]handshake.User, error) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
+// NamedUser keeps the local account label separate from the keys used on the wire.
+type NamedUser struct {
+	Name string
+	Keys handshake.User
+}
+
+func (u NamedUser) Entry() UserEntry {
+	return UserEntry{Name: u.Name, ID: hex.EncodeToString(u.Keys.ID[:]), PSK: hex.EncodeToString(u.Keys.PSK[:])}
+}
+
+func ValidateUserName(name string) error {
+	if name == "" || name != strings.TrimSpace(name) || strings.IndexFunc(name, unicode.IsControl) >= 0 {
+		return errors.New("user name must be nonempty, without surrounding whitespace or control characters")
+	}
+	return nil
+}
+
+// LoadNamedUsers also accepts an empty list so an administrator can add the next user.
+func LoadNamedUsers(path string) ([]NamedUser, error) {
+	var entries []UserEntry
+	if err := loadConfig(path, &entries); err != nil {
 		return nil, err
 	}
-	var entries []UserEntry
-	if err := json.Unmarshal(raw, &entries); err != nil {
-		return nil, fmt.Errorf("config: %s: %w", path, err)
+	if entries == nil {
+		return nil, errors.New("config: users file must contain a JSON array")
 	}
-	if len(entries) == 0 {
-		return nil, errors.New("config: users file is empty")
-	}
-	users := make([]handshake.User, 0, len(entries))
+	users := make([]NamedUser, 0, len(entries))
 	seen := make(map[[8]byte]bool)
+	names := make(map[string]bool)
 	for i, e := range entries {
 		id, err := ParseHex8(e.ID)
 		if err != nil {
@@ -268,9 +297,34 @@ func LoadUsers(path string) ([]handshake.User, error) {
 			return nil, fmt.Errorf("config: duplicate user id %s", e.ID)
 		}
 		seen[id] = true
-		users = append(users, handshake.User{ID: id, PSK: psk})
+		if e.Name != "" {
+			if err := ValidateUserName(e.Name); err != nil {
+				return nil, fmt.Errorf("config: user %d: %w", i, err)
+			}
+			if names[e.Name] {
+				return nil, fmt.Errorf("config: duplicate user name %q", e.Name)
+			}
+			names[e.Name] = true
+		}
+		users = append(users, NamedUser{Name: e.Name, Keys: handshake.User{ID: id, PSK: psk}})
 	}
 	return users, nil
+}
+
+// LoadUsers returns the keys used by a running server.
+func LoadUsers(path string) ([]handshake.User, error) {
+	users, err := LoadNamedUsers(path)
+	if err != nil {
+		return nil, err
+	}
+	if len(users) == 0 {
+		return nil, errors.New("config: users file is empty")
+	}
+	keys := make([]handshake.User, len(users))
+	for i, u := range users {
+		keys[i] = u.Keys
+	}
+	return keys, nil
 }
 
 // LoadSecret reads the 32-byte dialect secret from its hex file.

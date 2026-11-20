@@ -17,6 +17,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"os"
@@ -39,8 +40,32 @@ func main() {
 	service := flag.Bool("service", false, "print a systemd unit that runs this binary with this config, then exit")
 	linkHost := flag.String("link", "", "print each user's connection link for this public address (host, or host:port), then exit")
 	linkName := flag.String("name", "", "with -link: the server name written into the links, used by client pins")
+	add := flag.String("add-user", "", "add a named user to the users file, then exit")
+	remove := flag.String("remove-user", "", "remove a named user from the users file, then exit")
+	userName := flag.String("user", "", "with -link: print only this named user's link")
 	version := flag.Bool("version", false, "print the version, then exit")
 	flag.Parse()
+
+	modes := 0
+	flag.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "user", "add-user", "remove-user":
+			if err := config.ValidateUserName(f.Value.String()); err != nil {
+				log.Fatalf("-%s: %v", f.Name, err)
+			}
+		}
+	})
+	for _, active := range []bool{*version, *initMode, *service, *linkHost != "", *add != "", *remove != ""} {
+		if active {
+			modes++
+		}
+	}
+	if modes > 1 || flag.NArg() != 0 {
+		log.Fatal("choose one server command; quote names containing spaces")
+	}
+	if (*userName != "" || *linkName != "") && *linkHost == "" {
+		log.Fatal("-user and -name require -link ADDRESS")
+	}
 
 	if *version {
 		fmt.Println("protoM", transport.Version)
@@ -66,26 +91,26 @@ func main() {
 	if err != nil {
 		log.Fatalf("loading config: %v", err)
 	}
+	if *add != "" || *remove != "" {
+		if err := editUsers(cfg.UsersFile, *add, *remove); err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println("updated users file; restart protom-server to apply")
+		return
+	}
 	secret, err := config.LoadSecret(cfg.SecretFile)
 	if err != nil {
 		log.Fatalf("loading dialect secret (%s): %v — run with -init to create one", cfg.SecretFile, err)
 	}
+	if *linkHost != "" {
+		if err := printLinks(os.Stdout, cfg, secret, *linkHost, *linkName, *userName); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	users, err := config.LoadUsers(cfg.UsersFile)
 	if err != nil {
 		log.Fatalf("loading users (%s): %v", cfg.UsersFile, err)
-	}
-
-	if *linkHost != "" {
-		server, lo, hi, err := linkAddress(*linkHost, cfg.Listen)
-		if err != nil {
-			log.Fatalf("-link: %v", err)
-		}
-		for _, u := range users {
-			fmt.Println(config.Link{Name: *linkName, Server: server, PortLow: lo, PortHigh: hi,
-				Epoch: cfg.Epoch, UserID: u.ID, PSK: u.PSK, DialectSecret: secret,
-				EpochDays: cfg.EpochDays, NoShield: cfg.NoShield()})
-		}
-		return
 	}
 
 	srvCfg := transport.ServerConfig{
@@ -134,6 +159,32 @@ func main() {
 	}
 }
 
+func printLinks(out io.Writer, cfg *config.Server, secret [32]byte, host, serverName, userName string) error {
+	server, lo, hi, err := linkAddress(host, cfg.Listen)
+	if err != nil {
+		return fmt.Errorf("-link: %w", err)
+	}
+	users, err := config.LoadNamedUsers(cfg.UsersFile)
+	if err != nil {
+		return err
+	}
+	for _, u := range users {
+		if userName != "" && u.Name != userName {
+			continue
+		}
+		_, err := fmt.Fprintln(out, config.Link{Name: serverName, Server: server, PortLow: lo, PortHigh: hi,
+			Epoch: cfg.Epoch, UserID: u.Keys.ID, PSK: u.Keys.PSK, DialectSecret: secret,
+			EpochDays: cfg.EpochDays, NoShield: cfg.NoShield()})
+		if err != nil || userName != "" {
+			return err
+		}
+	}
+	if userName != "" {
+		return fmt.Errorf("no user named %q", userName)
+	}
+	return nil
+}
+
 // linkAddress combines the public address given to -link with the listening
 // port or range. A bare host takes the ports from listen; host:port is used as
 // given, for a server behind port forwarding.
@@ -169,40 +220,79 @@ const starterConfig = `{
 
 // initFiles generates a fresh dialect secret, a users file with one user and,
 // if there is none, a starter config, all in the config's folder.
-func initFiles(cfgPath string) error {
+func initFiles(cfgPath string) (err error) {
 	dir := filepath.Dir(cfgPath)
-	secretPath := filepath.Join(dir, "dialect.secret")
-	usersPath := filepath.Join(dir, "users.json")
-	if _, err := os.Stat(secretPath); err == nil {
-		return fmt.Errorf("%s already exists; not overwriting", secretPath)
-	}
-	var secret [32]byte
-	if _, err := rand.Read(secret[:]); err != nil {
+	lock, err := lockUserDir(dir)
+	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(secretPath, []byte(hex.EncodeToString(secret[:])+"\n"), 0o600); err != nil {
+	defer lock.Close()
+
+	secretPath := filepath.Join(dir, "dialect.secret")
+	usersPath := filepath.Join(dir, "users.json")
+	for _, path := range []string{secretPath, usersPath} {
+		if filepath.Clean(cfgPath) == path {
+			return fmt.Errorf("config path conflicts with %s", path)
+		}
+		if _, err := os.Lstat(path); err == nil {
+			return fmt.Errorf("%s already exists", path)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+
+	var secret [32]byte
+	rand.Read(secret[:])
+	users := []config.UserEntry{newUser("default").Entry()}
+	blob, err := json.MarshalIndent(users, "", "  ")
+	if err != nil {
 		return err
 	}
 
-	var uid [8]byte
-	var psk [32]byte
-	rand.Read(uid[:])
-	rand.Read(psk[:])
-	users := []config.UserEntry{
-		{ID: hex.EncodeToString(uid[:]), PSK: hex.EncodeToString(psk[:])},
-	}
-	blob, _ := json.MarshalIndent(users, "", "  ")
-	if err := os.WriteFile(usersPath, append(blob, '\n'), 0o600); err != nil {
-		return err
-	}
-	fmt.Printf("wrote %s and %s (one user)\n", secretPath, usersPath)
-	if _, err := os.Stat(cfgPath); errors.Is(err, os.ErrNotExist) {
-		epoch := time.Now().UTC().Format("2006-01")
-		if err := os.WriteFile(cfgPath, []byte(fmt.Sprintf(starterConfig, epoch)), 0o600); err != nil {
+	// Reserve each name exclusively. On failure, roll back only this run's
+	// files, releasing the first reservation last so another -init can retry.
+	var created []string
+	defer func() {
+		if err != nil {
+			for i := len(created) - 1; i >= 0; i-- {
+				if removeErr := os.Remove(created[i]); removeErr != nil {
+					err = errors.Join(err, removeErr)
+				}
+			}
+		}
+	}()
+	create := func(path string, data []byte) error {
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err != nil {
 			return err
 		}
+		created = append(created, path)
+		_, err = f.Write(data)
+		return errors.Join(err, f.Close())
+	}
+	if err := create(secretPath, []byte(hex.EncodeToString(secret[:])+"\n")); err != nil {
+		return err
+	}
+	if err := create(usersPath, append(blob, '\n')); err != nil {
+		return err
+	}
+	epoch := time.Now().UTC().Format("2006-01")
+	err = create(cfgPath, []byte(fmt.Sprintf(starterConfig, epoch)))
+	switch {
+	case errors.Is(err, os.ErrExist):
+		info, statErr := os.Stat(cfgPath)
+		if statErr != nil {
+			return statErr
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("%s is not a regular config file", cfgPath)
+		}
+	case err != nil:
+		return err
+	default:
 		fmt.Printf("wrote %s: TCP 443, UDP 8443; edit it if you want other ports\n", cfgPath)
 	}
+	fmt.Printf("wrote %s and %s (one user)\n", secretPath, usersPath)
 	fmt.Println("next: open the ports in the firewall, then get each user's link with: protom-server -link PUBLIC_IP")
 	return nil
 }

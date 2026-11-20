@@ -14,6 +14,7 @@ testdata/fuzz/
 # secrets and state: never commit these
 dialect.secret
 users.json
+.protom-users-*
 server.json
 client.json
 *.cache

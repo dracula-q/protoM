@@ -174,10 +174,11 @@ done
 echo "5 HTTPS fetches intact"
 # A refused HTTPS target: success was reported early, so curl sees the
 # connection close instead of a SOCKS error, and must not hang.
-if curl -s --max-time 10 --cacert tls.crt --socks5-hostname 127.0.0.1:$PORT_SOCKS https://localhost:18099/ -o /dev/null; then
+if curl --noproxy '' -s --max-time 10 --cacert tls.crt --socks5-hostname 127.0.0.1:$PORT_SOCKS https://localhost:18099/ -o /dev/null; then
   echo "FAIL: a refused HTTPS target answered"; exit 1
 fi
-echo "refused HTTPS target closes promptly"
+grep -q 'SOCKS5 CONNECT: connection refused$' client.log || { echo "FAIL: missing refusal in client log"; exit 1; }
+echo "refused HTTPS target closes promptly and logs the reason"
 
 echo "== UDP through SOCKS5, with a real UDP port on the server =="
 python3 - "$PORT_UDP_ECHO" <<'PY' >/dev/null 2>&1 &

@@ -690,9 +690,9 @@ func isClosedChan(ch chan struct{}) bool {
 func failError(reason byte) error {
 	switch reason {
 	case FailRefused:
-		return errors.New("mux: connection refused")
+		return ErrRefused
 	case FailUnreachable:
-		return errors.New("mux: host unreachable")
+		return ErrUnreachable
 	case FailNetError:
 		return errors.New("mux: network error")
 	case FailGoingAway:

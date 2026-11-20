@@ -95,3 +95,43 @@ func TestUnitText(t *testing.T) {
 		}
 	}
 }
+
+func TestInitKeepsPartialInstallation(t *testing.T) {
+	for _, existing := range []string{"users.json", "dialect.secret"} {
+		t.Run(existing, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, existing)
+			if err := os.WriteFile(path, []byte("keep these keys"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := initFiles(filepath.Join(dir, "server.json")); err == nil {
+				t.Fatal("initialized over existing keys")
+			}
+			data, err := os.ReadFile(path)
+			if err != nil || string(data) != "keep these keys" {
+				t.Fatal("existing file changed")
+			}
+			entries, err := os.ReadDir(dir)
+			if err != nil || len(entries) != 1 {
+				t.Fatal("partial files left after failure")
+			}
+		})
+	}
+}
+
+func TestInitRollsBackOnConfigFailure(t *testing.T) {
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "server.json")
+	if err := os.Mkdir(cfg, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := initFiles(cfg); err == nil {
+		t.Fatal("accepted directory as configuration file")
+	}
+	if err := os.Remove(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := initFiles(cfg); err != nil {
+		t.Fatalf("retry after fixing config: %v", err)
+	}
+}

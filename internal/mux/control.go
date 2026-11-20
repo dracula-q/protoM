@@ -31,13 +31,15 @@ import (
 
 // Errors.
 var (
-	ErrReset      = errors.New("mux: stream reset by peer")
-	ErrClosed     = errors.New("mux: connection closed")
-	ErrGoingAway  = errors.New("mux: connection is draining, no new streams")
-	ErrStreamGone = errors.New("mux: stream already closed")
-	ErrBadAddr    = errors.New("mux: malformed address")
-	ErrProtocol   = errors.New("mux: protocol violation")
-	ErrNotClient  = errors.New("mux: only the client opens streams")
+	ErrReset       = errors.New("mux: stream reset by peer")
+	ErrClosed      = errors.New("mux: connection closed")
+	ErrGoingAway   = errors.New("mux: connection is draining, no new streams")
+	ErrStreamGone  = errors.New("mux: stream already closed")
+	ErrRefused     = errors.New("mux: connection refused")
+	ErrUnreachable = errors.New("mux: host unreachable")
+	ErrBadAddr     = errors.New("mux: malformed address")
+	ErrProtocol    = errors.New("mux: protocol violation")
+	ErrNotClient   = errors.New("mux: only the client opens streams")
 	// ErrStalled means the peer stopped answering while we were waiting, the
 	// signature of a connection silently cut on the path.
 	ErrStalled = errors.New("mux: connection stalled")
