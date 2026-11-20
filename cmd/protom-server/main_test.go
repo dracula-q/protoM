@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"strings"
@@ -50,11 +51,26 @@ func TestInitMakesAFolder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("starter config does not load: %v", err)
 	}
-	if _, err := config.LoadSecret(c.SecretFile); err != nil {
-		t.Fatal(err)
-	}
 	if _, err := config.LoadUsers(c.UsersFile); err != nil {
 		t.Fatal(err)
+	}
+	if !c.NoShield() {
+		t.Fatal("new installations must start with the shield disabled")
+	}
+	secret, err := config.LoadSecret(c.SecretFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, enabled := range []bool{false, true} {
+		c.OpeningShield = &enabled
+		var output bytes.Buffer
+		if err := printLinks(&output, c, secret, "example.org", "", ""); err != nil {
+			t.Fatal(err)
+		}
+		link, err := config.ParseLink(output.String())
+		if err != nil || link.NoShield == enabled {
+			t.Fatalf("opening_shield=%t: link gives NoShield=%t, err=%v", enabled, link.NoShield, err)
+		}
 	}
 	if err := initFiles(cfg); err == nil {
 		t.Fatal("a second -init overwrote the secrets")

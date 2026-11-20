@@ -214,7 +214,8 @@ const starterConfig = `{
   "listen": "0.0.0.0:443",
   "udp_listen": "0.0.0.0:8443",
   "epoch": "%s",
-  "epoch_days": 30
+  "epoch_days": 30,
+  "opening_shield": false
 }
 `
 

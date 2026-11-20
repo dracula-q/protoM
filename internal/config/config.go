@@ -38,7 +38,7 @@ type Server struct {
 	ReplayFile     string   `json:"replay_file"`
 	UDPListen      string   `json:"udp_listen"`
 	EpochDays      int      `json:"epoch_days"`     // change the dialect by itself; 0 = never
-	OpeningShield  *bool    `json:"opening_shield"` // default true
+	OpeningShield  *bool    `json:"opening_shield"` // default false
 	AllowPrivate   bool     `json:"allow_private"`  // let users reach private networks here
 	MaxConns       int      `json:"max_conns"`
 	MaxPending     int      `json:"max_pending"`
@@ -128,7 +128,7 @@ type UserEntry struct {
 }
 
 // NoShield reports whether connections open with plain noise.
-func (c *Server) NoShield() bool { return c.OpeningShield != nil && !*c.OpeningShield }
+func (c *Server) NoShield() bool { return c.OpeningShield == nil || !*c.OpeningShield }
 
 // loadConfig rejects unknown fields, including those in nested settings.
 func loadConfig(path string, dst any) error {

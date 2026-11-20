@@ -6,7 +6,7 @@
   "replay_file": "replay.cache",
   "udp_listen": "0.0.0.0:8443",
   "epoch_days": 30,
-  "opening_shield": true,
+  "opening_shield": false,
   "allow_private": false,
   "max_conns": 256,
   "max_pending": 1024,

@@ -1,15 +1,22 @@
 # binaries and release archives
 /bin/
 /dist/
+/local-artifacts/
 /protom
 /protom-client
 /protom-server
+/protom-server.previous
+/protom-relay
+/protom-client.exe
 *.test
 *.out
 
 # coverage and fuzz artifacts
 *.prof
 testdata/fuzz/
+__pycache__/
+*.pcap
+*.pcapng
 
 # secrets and state: never commit these
 dialect.secret
@@ -17,4 +24,6 @@ users.json
 .protom-users-*
 server.json
 client.json
+clients/client-*.json
+.install.lock
 *.cache

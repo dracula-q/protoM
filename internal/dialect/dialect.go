@@ -20,8 +20,7 @@
 //   - Few shared bounds: a censor who knows the generator learns little that
 //     holds across servers. Each server draws its own mixture sizes, opening
 //     form, flight shape, flow-control rhythm and timing, mostly log-uniformly
-//     over wide ranges. Servers still belong to one generator; see
-//     docs/mini-dpi.md for what this does and does not achieve.
+//     over wide ranges. All dialects still share one generator.
 //   - Every first packet stays exempt from "fully random" blocking (the rules
 //     measured by Wu et al., USENIX Security '23), in one of three unrelated
 //     forms: at least six printable bytes at the start (Ex2), noise and then

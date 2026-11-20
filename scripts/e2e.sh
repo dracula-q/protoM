@@ -1,7 +1,10 @@
 #!/bin/bash
 # protoM end-to-end exercise: real processes, real sockets, real client.
-# Needs go, curl, python3. Works in its own temporary directory.
+# Needs Linux, Go, curl, openssl and python3. Uses loopback and a temporary directory.
 set -uo pipefail
+
+# Every curl in this test must pass through the configured SOCKS5 listener.
+unset no_proxy NO_PROXY
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd) || exit 1
 WORK=$(mktemp -d) || exit 1
@@ -110,9 +113,10 @@ curl -s --max-time 9 --socks5 127.0.0.1:$PORT_SOCKS \
   http://127.0.0.1:$PORT_SILENT/ -o /dev/null &
 HOLD_PID=$!
 sleep 1
-RX0=$(cat /sys/class/net/lo/statistics/rx_bytes)
+loopback_rx() { awk '$1 == "lo:" {print $2}' /proc/net/dev; }
+RX0=$(loopback_rx)
 sleep 8
-RX1=$(cat /sys/class/net/lo/statistics/rx_bytes)
+RX1=$(loopback_rx)
 DELTA=$((RX1 - RX0))
 kill $HOLD_PID 2>/dev/null
 echo "loopback rx grew by $DELTA bytes during idle (junk both ways)"
@@ -132,7 +136,7 @@ for i in 1 2 3 4 5 6; do
     http://127.0.0.1:$PORT_HTTP/payload.bin -o par_$i.bin &
   PIDS="$PIDS $!"
 done
-wait $PIDS
+for pid in $PIDS; do wait "$pid" || { echo "FAIL: parallel curl"; exit 1; }; done
 for i in 1 2 3 4 5 6; do
   S=$(sha256sum par_$i.bin | cut -d' ' -f1)
   [ "$S" = "$WANT_SHA" ] || { echo "FAIL: parallel fetch $i corrupted"; exit 1; }
@@ -168,7 +172,7 @@ PY
 MORE_PIDS="${MORE_PIDS:-} $!"
 sleep 0.5
 for i in 1 2 3 4 5; do
-  curl -s --max-time 15 --cacert tls.crt --socks5-hostname 127.0.0.1:$PORT_SOCKS https://localhost:18083/payload.bin -o tls.bin
+  curl -s --max-time 15 --cacert tls.crt --socks5-hostname 127.0.0.1:$PORT_SOCKS https://localhost:18083/payload.bin -o tls.bin || exit 1
   [ "$(sha256sum tls.bin | cut -d' ' -f1)" = "$WANT_SHA" ] || { echo "FAIL: HTTPS fetch $i"; cat client.log; exit 1; }
 done
 echo "5 HTTPS fetches intact"
@@ -210,9 +214,9 @@ print("50 datagrams echoed intact")
 PY
 python3 udp_client.py $PORT_SOCKS $PORT_UDP_ECHO || { echo "FAIL: UDP through SOCKS5"; exit 1; }
 
-echo "== links, two servers, one behind a relay, without the shield, with automatic epochs =="
+echo "== links, two servers, one behind a relay, with the shield, with automatic epochs =="
 sed -e "s/$PORT_PROTO/$PORT_PROTO2/" -e 's/e2e-test/e2e-second/' server.json \
-  | python3 -c "import json,sys; c=json.load(sys.stdin); c.pop('udp_listen'); c['replay_file']='replay2.cache'; c['opening_shield']=False; c['epoch_days']=30; print(json.dumps(c))" > server2.json
+  | python3 -c "import json,sys; c=json.load(sys.stdin); c.pop('udp_listen'); c['replay_file']='replay2.cache'; c['opening_shield']=True; c['epoch_days']=30; print(json.dumps(c))" > server2.json
 ./protom-server -config server2.json > server2.log 2>&1 &
 SRV2_PID=$!
 MORE_PIDS="$MORE_PIDS $SRV2_PID"
@@ -221,29 +225,27 @@ MORE_PIDS="$MORE_PIDS $!"
 sleep 0.5
 LINK1=$(./protom-server -config server.json -link 127.0.0.1 -name one)
 LINK2=$(./protom-server -config server2.json -link 127.0.0.1 -name two)
-python3 - "$LINK1" "$LINK2" "$PORT_RELAY" "$PORT_SOCKS2" > client2.json <<'PY'
+# Give the relay link an unreachable exit address so a direct dial cannot pass.
+RELAY_LINK=$(./protom-server -config server2.json -link 127.0.0.2)
+python3 - "$LINK1" "$RELAY_LINK" "$PORT_RELAY" "$PORT_SOCKS2" > client2.json <<'PYCODE'
 import json, sys
 one, two, relay, socks = sys.argv[1:]
 print(json.dumps({"socks5": "127.0.0.1:" + socks, "balance": {"mode": "random"},
-                  "links": [one, two + "&via=127.0.0.1:" + relay.split("#")[0]]}))
-PY
+                  "links": [one, two + "&via=127.0.0.1:" + relay + "#two"]}))
+PYCODE
 ./protom-client -config client2.json > client2.log 2>&1 &
 MORE_PIDS="$MORE_PIDS $!"
 sleep 0.5
 for i in 1 2 3 4 5 6 7 8 9 10; do
-  curl -s --max-time 20 --socks5 127.0.0.1:$PORT_SOCKS2 http://127.0.0.1:$PORT_HTTP/payload.bin -o bal.bin
+  curl -s --max-time 20 --socks5 127.0.0.1:$PORT_SOCKS2 http://127.0.0.1:$PORT_HTTP/payload.bin -o bal.bin || exit 1
   [ "$(sha256sum bal.bin | cut -d' ' -f1)" = "$WANT_SHA" ] || { echo "FAIL: fetch $i through balanced client"; cat client2.log; exit 1; }
 done
-# The second server is reachable only through the relay, and it records every
-# handshake, so this proves traffic took that path.
-[ -s replay2.cache ] || { echo "FAIL: nothing reached the second server through the relay"; exit 1; }
-echo "10 fetches intact through two servers ($(( $(stat -c%s replay2.cache) / 40 )) handshakes via the relay)"
-
 echo "== path check from a real client =="
 ./protom-client -config client2.json -check > check.log 2>&1 || { echo "FAIL: -check"; cat check.log; exit 1; }
 grep -qE 'download 16\.0 MiB: ok' check.log || { echo "FAIL: -check report"; cat check.log; exit 1; }
 [ "$(grep -c '^connect: ok' check.log)" = 2 ] || { echo "FAIL: -check did not reach both servers"; cat check.log; exit 1; }
 grep -E '^(==|connect|udp)' check.log
+[ -s replay2.cache ] || { echo "FAIL: nothing reached the second server through the relay"; exit 1; }
 
 echo "== exit policy and port range: a server on 18446-18448 without allow_private =="
 python3 -c "import json; c=json.load(open('server.json')); c.update(listen='127.0.0.1:18446-18448', replay_file='replay3.cache', allow_private=False); c.pop('udp_listen'); print(json.dumps(c))" > server3.json
@@ -331,7 +333,7 @@ fetch 11086 localhost && { echo "FAIL: a pinned site moved to another server"; e
 fetch 11086 127.0.0.1 || { echo "FAIL: an unpinned site did not move on"; exit 1; }
 echo "single without failover and the pinned site fail; failover and unpinned sites move on"
 for i in 1 2 3 4 5 6; do
-  curl -s --max-time 30 --socks5 127.0.0.1:$PORT_SOCKS2 http://127.0.0.1:$PORT_HTTP/payload.bin -o bal.bin
+  curl -s --max-time 30 --socks5 127.0.0.1:$PORT_SOCKS2 http://127.0.0.1:$PORT_HTTP/payload.bin -o bal.bin || exit 1
   [ "$(sha256sum bal.bin | cut -d' ' -f1)" = "$WANT_SHA" ] || { echo "FAIL: fetch $i after failover"; cat client2.log; exit 1; }
 done
 echo "6 fetches intact after the server stopped"
@@ -360,8 +362,7 @@ echo "== replay cache persisted =="
 echo "replay.cache: $(stat -c%s replay.cache) bytes"
 
 echo "== processes still healthy =="
-kill -0 $SRV_PID && echo "server alive"
-kill -0 $CLI_PID && echo "client alive"
+kill -0 "$SRV_PID" && kill -0 "$CLI_PID" || { echo "FAIL: server or client exited"; exit 1; }
 
 echo ""
 echo "E2E: ALL CHECKS PASSED"

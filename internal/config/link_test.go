@@ -102,8 +102,12 @@ func TestShieldAndEpochSettings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d.NoShield() || d.AllowPrivate {
-		t.Fatal("the shield must be on and private targets off by default")
+	if !d.NoShield() || d.AllowPrivate {
+		t.Fatal("the shield and private targets must both be off by default")
+	}
+	on, err := LoadServer(write(t, "s.json", `{"listen":"a:1","epoch":"e","opening_shield":true}`))
+	if err != nil || on.NoShield() {
+		t.Fatalf("explicit opening_shield=true was not applied: %v", err)
 	}
 	if _, err := LoadServer(write(t, "s.json", `{"listen":"a:1","epoch":"e","epoch_days":-1}`)); err == nil {
 		t.Fatal("negative epoch_days accepted")

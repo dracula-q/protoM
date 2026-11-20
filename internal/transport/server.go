@@ -48,7 +48,7 @@ const (
 )
 
 // Version is the protoM release.
-const Version = "0.5"
+const Version = "1.0"
 
 // ServerConfig configures a protoM TCP server.
 type ServerConfig struct {
