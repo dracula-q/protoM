@@ -12,6 +12,7 @@ import (
 
 	"protom/internal/mux"
 	"protom/internal/transport"
+	"protom/internal/udp"
 )
 
 // Target is one server to check.
@@ -188,6 +189,45 @@ func checkUDP(cfg transport.ClientConfig, r *Result, out io.Writer) {
 		return
 	}
 	fmt.Fprintf(out, "udp: ok, %d of %d answered, %v round trip\n", r.UDPAnswered, r.UDPSent, r.UDPRTT.Round(time.Millisecond))
+	const wait = 500 * time.Millisecond
+	supported := false
+	for range 3 {
+		supported, err = a.ProbeSize(udp.SmallProbe, udp.SmallProbe, wait)
+		if err != nil {
+			fmt.Fprintf(out, "udp sizes: %v\n", err)
+			return
+		}
+		if supported {
+			break
+		}
+	}
+	if !supported {
+		fmt.Fprintln(out, "udp sizes: no size-probe reply (older server or path loss)")
+		return
+	}
+	const attempts = 10
+	for _, size := range []int{256, 1000, 1350} {
+		var up, down int
+		for range attempts {
+			ok, err := a.ProbeSize(size, udp.SmallProbe, wait)
+			if err != nil {
+				fmt.Fprintf(out, "udp sizes: %v\n", err)
+				return
+			}
+			if ok {
+				up++
+			}
+			ok, err = a.ProbeSize(udp.SmallProbe, size, wait)
+			if err != nil {
+				fmt.Fprintf(out, "udp sizes: %v\n", err)
+				return
+			}
+			if ok {
+				down++
+			}
+		}
+		fmt.Fprintf(out, "udp size %d B: upload %d/%d, download %d/%d\n", size, up, attempts, down, attempts)
+	}
 }
 
 func human(n int64) string {

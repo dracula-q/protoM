@@ -3,6 +3,7 @@ package diag
 import (
 	"bytes"
 	"crypto/rand"
+	"fmt"
 	"net"
 	"strings"
 	"sync/atomic"
@@ -48,6 +49,12 @@ func TestHealthyPath(t *testing.T) {
 	if !r.Connected || r.CutDownload != 0 || r.CutUpload != 0 || !r.UDPDirect || r.UDPAnswered != r.UDPSent {
 		t.Fatalf("%+v\n%s", r, out.String())
 	}
+	for _, size := range []int{256, 1000, 1350} {
+		if !strings.Contains(out.String(), fmt.Sprintf("udp size %d B: upload 10/10, download 10/10", size)) {
+			t.Fatalf("missing size result: %s", out.String())
+		}
+	}
+
 	if r.Throughput <= 0 {
 		t.Fatalf("no throughput: %+v", r)
 	}

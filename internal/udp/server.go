@@ -47,11 +47,13 @@ type Server struct {
 }
 
 type session struct {
-	id   [8]byte
-	send *sender
-	recv *receiver
-	exit *exit
-	peer atomic.Pointer[peer] // where the client's last valid packet came from
+	owner     [8]byte
+	probePeer probePeer
+	id        [8]byte
+	send      *sender
+	recv      *receiver
+	exit      *exit
+	peer      atomic.Pointer[peer] // where the client's last valid packet came from
 }
 
 // peer is a client address and the server socket it talks to.
@@ -111,8 +113,8 @@ func (s *Server) Sessions() int {
 }
 
 // Bind registers a session whose keys were agreed over TCP.
-func (s *Server) Bind(id [8]byte, d *dialect.Dialect, keys handshake.UDPKeys) error {
-	sess := &session{id: id}
+func (s *Server) Bind(owner, id [8]byte, d *dialect.Dialect, keys handshake.UDPKeys) error {
+	sess := &session{id: id, owner: owner}
 	var err error
 	if sess.send, err = newSender(d, keys.S2C); err != nil {
 		return err
@@ -175,6 +177,10 @@ func (s *Server) readLoop(conn *net.UDPConn) {
 			if a, body, err := splitAddr(payload); err == nil {
 				sess.exit.send(a, body)
 			}
+		case typeSizeProbe:
+			if reply := sess.sizeReply(payload, from.AddrPort()); reply != nil {
+				conn.WriteToUDP(reply, from)
+			}
 		case typePing:
 			conn.WriteToUDP(sess.send.seal(typePong, nil), from)
 		case typeClose:
@@ -193,6 +199,22 @@ func (s *Server) remove(sess *session) {
 	if ok && cur == sess {
 		sess.recv.remove()
 		go sess.exit.close()
+	}
+}
+
+// RevokeUser drops all direct associations registered by this user, including
+// associations whose original TCP connection has rotated away.
+func (s *Server) RevokeUser(owner [8]byte) {
+	s.mu.Lock()
+	var revoked []*session
+	for _, sess := range s.sessions {
+		if sess.owner == owner {
+			revoked = append(revoked, sess)
+		}
+	}
+	s.mu.Unlock()
+	for _, sess := range revoked {
+		s.remove(sess)
 	}
 }
 

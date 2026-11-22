@@ -85,8 +85,8 @@ func TestAddUserAfterLastRemoval(t *testing.T) {
 	if err := editUsers(path, "", "default"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := config.LoadUsers(path); err == nil {
-		t.Fatal("server accepted an empty users file")
+	if users, err := config.LoadUsers(path); err != nil || len(users) != 0 {
+		t.Fatal("last removal must produce an empty user list")
 	}
 	if err := editUsers(path, "new user", ""); err != nil {
 		t.Fatal(err)

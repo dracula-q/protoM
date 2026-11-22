@@ -91,7 +91,7 @@ systemctl status protom-server
 journalctl -u protom-server -n 50
 ```
 
-The generated unit accounts for the directory owner and permissions needed to bind low ports. Changes to the server configuration or user list take effect after `sudo systemctl restart protom-server`.
+The generated unit accounts for the directory owner and permissions needed to bind low ports. Changes to the server configuration take effect after `sudo systemctl restart protom-server`.
 
 ## Client setup
 
@@ -118,7 +118,7 @@ Browser proxy settings use SOCKS5 at `127.0.0.1`, port `1080`. DNS over SOCKS pa
 
 ### Connection checks and Android
 
-The command `./protom-client -config client.json -check` tests each exit for connectivity, transfers of different sizes and direct UDP. Its destination is the exit itself. The curl check additionally exercises the local SOCKS5 listener and the exit’s connection to a website.
+The command `./protom-client -config client.json -check` tests each exit for connectivity, transfers of different sizes and direct UDP. On a direct UDP path, the client tests datagrams of 256, 1000 and 1350 bytes ten times in each direction. Sizes include protoM framing and exclude IP and UDP headers. For example, `udp size 1350 B: upload 10/10, download 0/10` means the server acknowledged every large request and the client received no large reply within the timeout. Probes allow IP fragmentation. Older servers support the basic ping check. The destination is the exit itself. The curl check additionally exercises the local SOCKS5 listener and the exit’s connection to a website.
 
 On Android arm64 the client runs in Termux. The example assumes the client archive and personal `client.json` are in the Termux home directory. The same check can run on Wi-Fi and mobile data to compare the two paths.
 
@@ -136,10 +136,11 @@ During normal operation an Android application with SOCKS5 support uses the same
 
 ## Users and connection links
 
-Each entry in `users.json` contains an `id` and a pre-shared key (`psk`). The optional `name` field identifies a user by name. In this example the server adds Anna and prints her link. Changes to the user list take effect after a server restart.
+Each entry in `users.json` contains an `id` and a pre-shared key (`psk`). The optional `name` field identifies a user by name. In this example the server adds Anna and prints her link. The running server reloads the user list on `SIGHUP`.
 
 ```sh
 ./protom-server -add-user Anna
+sudo systemctl reload protom-server
 ./protom-server -link 203.0.113.10 -user Anna
 ```
 
@@ -156,10 +157,10 @@ The user name in `-user Anna` selects a record in `users.json`. The server name 
 ```sh
 cd ~/protoM
 ./protom-server -remove-user Anna
-sudo systemctl restart protom-server
+sudo systemctl reload protom-server
 ```
 
-A restart closes active connections. Removing the last record leaves an empty user list (`[]`); startup requires at least one user. The `-add-user` command also works while the service is stopped.
+A reload closes TCP connections and UDP associations for removed users and users whose keys changed. Other sessions continue. If reading or validating the file fails, the service logs the error and keeps the previous list. An empty list (`[]`) revokes all users. Starting a stopped server requires at least one user. For an older unit without `ExecReload`, send `kill -HUP PID` to the updated server process. The `-add-user` command also works while the service is stopped.
 
 For an upgrade, the new bundle’s installer runs as the original installation owner. It checks the existing configuration and keeps the replaced binary as `protom-server.previous`. When upgrading from v0.5, it preserves the mode used by existing links. During a manual binary upgrade, an explicit `"opening_shield": true` preserves links without a `shield` parameter. Switching to the disabled mode requires `false`, a service restart and new links with `shield=off`.
 

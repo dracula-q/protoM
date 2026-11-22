@@ -13,6 +13,7 @@ import (
 
 	"protom/internal/handshake"
 	"protom/internal/mux"
+	"protom/internal/udp"
 )
 
 // testUser builds a random user identity.
@@ -507,4 +508,75 @@ func TestDialRefusedReported(t *testing.T) {
 	if _, err := cli.Dial(mux.Addr{ATYP: 1, Host: "127.0.0.1", Port: 1}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestReloadRevokesOnlyChangedCredentials(t *testing.T) {
+	before, kept := testUser(t), testUser(t)
+	var secret [32]byte
+	rand.Read(secret[:])
+	srv := startServer(t, []handshake.User{before, kept}, secret, func(c *ServerConfig) { c.UDPListen = "127.0.0.1:0" })
+	client := func(u handshake.User) *Client {
+		cfg := newClientCfg(srv.Addr().String(), u, secret)
+		cfg.ConnectTimeout = time.Second
+		c := NewClient(cfg)
+		t.Cleanup(c.Close)
+		return c
+	}
+	open := func(c *Client) *mux.Stream {
+		st, err := c.Dial(CheckAddr())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.WaitReady(); err != nil {
+			t.Fatal(err)
+		}
+		return st
+	}
+	direct := func(c *Client) *udp.Assoc {
+		a, err := c.DialUDP(func(mux.Addr, []byte) {}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { a.Close() })
+		if a.UsesTunnel() {
+			t.Fatal("expected direct UDP")
+		}
+		return a
+	}
+	original, other := open(client(before)), client(kept)
+	survivor := open(other)
+	udpParent := client(before)
+	revokedUDP, survivorUDP := direct(udpParent), direct(other)
+	udpParent.Close() // direct UDP keys outlive their registering TCP connection
+
+	after := before
+	rand.Read(after.PSK[:])
+	srv.ReplaceUsers([]handshake.User{kept, after})
+	select {
+	case <-original.ConnDying():
+	case <-time.After(2 * time.Second):
+		t.Fatal("revoked TCP still live")
+	}
+	if ok, err := revokedUDP.ProbeSize(80, 80, 200*time.Millisecond); err != nil || ok {
+		t.Fatalf("revoked UDP: %v, %v", ok, err)
+	}
+	if ok, err := survivorUDP.ProbeSize(80, 80, time.Second); err != nil || !ok {
+		t.Fatalf("surviving UDP: %v, %v", ok, err)
+	}
+	if _, err := survivor.Write(CheckRequest(1, 0)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(survivor, make([]byte, 1)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client(before).Dial(CheckAddr()); err == nil {
+		t.Fatal("old key admitted")
+	}
+	open(client(after))
+	srv.ReplaceUsers(nil)
+	if _, err := client(kept).Dial(CheckAddr()); err == nil {
+		t.Fatal("empty list still grants access")
+	}
+	srv.ReplaceUsers([]handshake.User{before})
+	open(client(before))
 }

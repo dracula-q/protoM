@@ -317,9 +317,6 @@ func LoadUsers(path string) ([]handshake.User, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(users) == 0 {
-		return nil, errors.New("config: users file is empty")
-	}
 	keys := make([]handshake.User, len(users))
 	for i, u := range users {
 		keys[i] = u.Keys

@@ -95,7 +95,7 @@ func startPair(t *testing.T, mut func(*ClientConfig)) (*Server, *Assoc, *inbox) 
 	}
 	t.Cleanup(func() { s.Close() })
 	id, keys := testKeys(t)
-	if err := s.Bind(id, d, keys); err != nil {
+	if err := s.Bind([8]byte{}, id, d, keys); err != nil {
 		t.Fatal(err)
 	}
 	in := newInbox()
@@ -176,7 +176,7 @@ type udpRelay struct {
 	server *net.UDPAddr
 }
 
-func startRelay(t *testing.T, server string) *udpRelay {
+func startRelay(t *testing.T, server string, maxUp, maxDown int) *udpRelay {
 	t.Helper()
 	c, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
@@ -199,7 +199,7 @@ func startRelay(t *testing.T, server string) *udpRelay {
 				r.mu.Lock()
 				to := r.client
 				r.mu.Unlock()
-				if to != nil {
+				if to != nil && n <= maxDown {
 					c.WriteToUDP(buf[:n], to)
 				}
 				continue
@@ -208,7 +208,9 @@ func startRelay(t *testing.T, server string) *udpRelay {
 			r.client = from
 			r.seen = append(r.seen, append([]byte(nil), buf[:n]...))
 			r.mu.Unlock()
-			c.WriteToUDP(buf[:n], u)
+			if n <= maxUp {
+				c.WriteToUDP(buf[:n], u)
+			}
 		}
 	}()
 	return r
@@ -222,7 +224,7 @@ func TestReplayIsIgnored(t *testing.T) {
 	}
 	defer s.Close()
 	id, keys := testKeys(t)
-	if err := s.Bind(id, d, keys); err != nil {
+	if err := s.Bind([8]byte{}, id, d, keys); err != nil {
 		t.Fatal(err)
 	}
 	echo, count := startUDPEcho(t)
@@ -467,16 +469,16 @@ func TestSessionLifecycle(t *testing.T) {
 	id1, keys1 := testKeys(t)
 	id2, keys2 := testKeys(t)
 	id3, keys3 := testKeys(t)
-	if err := s.Bind(id1, d, keys1); err != nil {
+	if err := s.Bind([8]byte{}, id1, d, keys1); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Bind(id1, d, keys1); err == nil {
+	if err := s.Bind([8]byte{}, id1, d, keys1); err == nil {
 		t.Fatal("duplicate bind accepted")
 	}
-	if err := s.Bind(id2, d, keys2); err != nil {
+	if err := s.Bind([8]byte{}, id2, d, keys2); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Bind(id3, d, keys3); err != ErrTooManySessions {
+	if err := s.Bind([8]byte{}, id3, d, keys3); err != ErrTooManySessions {
 		t.Fatalf("over the limit: %v", err)
 	}
 	// Idle sessions go away, with their tags.
@@ -564,7 +566,7 @@ func TestExitRefusesPrivateTargets(t *testing.T) {
 	}
 	defer s.Close()
 	id, keys := testKeys(t)
-	if err := s.Bind(id, d, keys); err != nil {
+	if err := s.Bind([8]byte{}, id, d, keys); err != nil {
 		t.Fatal(err)
 	}
 	a, err := Dial(ClientConfig{Dialect: d, Host: "127.0.0.1", PortLow: port(s), Keys: keys, Recv: func(mux.Addr, []byte) {}})
@@ -598,7 +600,7 @@ func TestSlowResolveDoesNotBlockPort(t *testing.T) {
 	}
 	defer s.Close()
 	id, keys := testKeys(t)
-	if err := s.Bind(id, d, keys); err != nil {
+	if err := s.Bind([8]byte{}, id, d, keys); err != nil {
 		t.Fatal(err)
 	}
 	in := newInbox()
@@ -669,7 +671,7 @@ func TestServerPortRange(t *testing.T) {
 		t.Fatalf("ports %d-%d", lo, hi)
 	}
 	id, keys := testKeys(t)
-	if err := s.Bind(id, d, keys); err != nil {
+	if err := s.Bind([8]byte{}, id, d, keys); err != nil {
 		t.Fatal(err)
 	}
 	in := newInbox()
@@ -706,7 +708,7 @@ func TestReplyComesFromTheContactedPort(t *testing.T) {
 	}
 	defer s.Close()
 	id, keys := testKeys(t)
-	if err := s.Bind(id, d, keys); err != nil {
+	if err := s.Bind([8]byte{}, id, d, keys); err != nil {
 		t.Fatal(err)
 	}
 	snd, err := newSender(d, keys.C2S)
@@ -838,5 +840,23 @@ func TestLostTunnelIsReported(t *testing.T) {
 	case <-a.Lost():
 	case <-time.After(5 * time.Second):
 		t.Fatal("an unreachable tunnel was not reported")
+	}
+}
+
+func TestSizeProbeMeasuresDirections(t *testing.T) {
+	_, assoc, _ := startPair(t, func(cfg *ClientConfig) {
+		relay := startRelay(t, net.JoinHostPort(cfg.Host, strconv.Itoa(int(cfg.PortLow))), 1000, 1350)
+		cfg.PortLow = uint16(relay.c.LocalAddr().(*net.UDPAddr).Port)
+	})
+	for _, tc := range []struct {
+		up, down int
+		want     bool
+	}{
+		{1000, 1350, true}, {1001, SmallProbe, false}, {SmallProbe, 1351, false}, {SmallProbe, 1350, true},
+	} {
+		got, err := assoc.ProbeSize(tc.up, tc.down, 200*time.Millisecond)
+		if err != nil || got != tc.want {
+			t.Fatalf("%d/%d: %t, %v", tc.up, tc.down, got, err)
+		}
 	}
 }

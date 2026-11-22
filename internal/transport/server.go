@@ -19,6 +19,7 @@ import (
 	"io"
 	"math/big"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -99,6 +100,8 @@ type serverConn struct {
 	sess     *mux.Conn
 	pendEl   *list.Element // nil once authenticated or evicted
 	admitted bool
+	user     handshake.User
+	revoked  bool
 }
 
 // NewServer derives the dialect and prepares the listener state.
@@ -120,6 +123,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		return nil, err
 	}
 	src := newDialectSource(cfg.DialectSecret, cfg.Epoch, cfg.EpochDays, cfg.NoShield)
+	cfg.Users = slices.Clone(cfg.Users)
 	return &Server{
 		cfg:     cfg,
 		d:       src.current(time.Now()),
@@ -256,6 +260,35 @@ func (s *Server) Close() error {
 	return nil
 }
 
+// ReplaceUsers applies a fully validated list. UDP associations can outlive the
+// TCP connection that registered them, so revoke them by user as well.
+func (s *Server) ReplaceUsers(users []handshake.User) {
+	active := make(map[handshake.User]bool, len(users))
+	for _, u := range users {
+		active[u] = true
+	}
+	s.mu.Lock()
+	if s.udp != nil {
+		for _, u := range s.cfg.Users {
+			if !active[u] {
+				s.udp.RevokeUser(u.ID)
+			}
+		}
+	}
+	s.cfg.Users = slices.Clone(users)
+	var revoked []net.Conn
+	for sc := range s.conns {
+		if sc.admitted && !active[sc.user] {
+			sc.revoked = true
+			revoked = append(revoked, sc.c)
+		}
+	}
+	s.mu.Unlock()
+	for _, c := range revoked {
+		c.Close()
+	}
+}
+
 // addPendingLocked tracks an unauthenticated connection. At the limit, the
 // oldest one is evicted: it times out now, through the same quiet path as
 // any other stranger. New connections always get in, so a flood of silent
@@ -272,14 +305,15 @@ func (s *Server) addPendingLocked(sc *serverConn) {
 // admit moves an authenticated connection out of the pending set. It reports
 // false at MaxConns; the connection then stays a stranger, because any answer
 // would distinguish a full server from an idle one.
-func (s *Server) admit(sc *serverConn) bool {
+func (s *Server) admit(sc *serverConn, user handshake.User) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.nConns >= s.cfg.MaxConns {
+	if s.closed || s.nConns >= s.cfg.MaxConns || !slices.Contains(s.cfg.Users, user) {
 		return false
 	}
 	s.nConns++
 	sc.admitted = true
+	sc.user = user
 	if sc.pendEl != nil {
 		s.pending.Remove(sc.pendEl)
 		sc.pendEl = nil
@@ -336,9 +370,12 @@ func (s *Server) serveConn(sc *serverConn) {
 		d *dialect.Dialect
 		f *handshake.ServerFlight
 	}
+	s.mu.Lock()
+	users := s.cfg.Users
+	s.mu.Unlock()
 	var attempts []attempt
 	for _, d := range s.src.acceptable(time.Now()) {
-		attempts = append(attempts, attempt{d, handshake.NewServerFlight(d, s.cfg.Users, s.replay.isReplay, rand.Reader)})
+		attempts = append(attempts, attempt{d, handshake.NewServerFlight(d, users, s.replay.isReplay, rand.Reader)})
 	}
 	var d *dialect.Dialect
 	buf := make([]byte, readChunk)
@@ -353,7 +390,7 @@ func (s *Server) serveConn(sc *serverConn) {
 				switch {
 				case ferr == nil:
 					// At the limit the connection stays a stranger.
-					if s.admit(sc) {
+					if s.admit(sc, r.User) {
 						result, d = r, a.d
 					}
 				case errors.Is(ferr, handshake.ErrIncomplete):
@@ -403,7 +440,12 @@ func (s *Server) serveConn(sc *serverConn) {
 			if s.udp == nil {
 				return 0, 0, errors.New("transport: UDP is off")
 			}
-			if err := s.udp.Bind(id, d, result.Session.UDPKeys(id)); err != nil {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if sc.revoked || s.closed {
+				return 0, 0, net.ErrClosed
+			}
+			if err := s.udp.Bind(sc.user.ID, id, d, result.Session.UDPKeys(id)); err != nil {
 				return 0, 0, err
 			}
 			lo, hi := s.udp.Ports()
@@ -420,7 +462,7 @@ func (s *Server) serveConn(sc *serverConn) {
 	// Publish and start together: Close must never see a session that has
 	// not started, and no session may start after Close.
 	s.mu.Lock()
-	if s.closed {
+	if s.closed || sc.revoked {
 		s.mu.Unlock()
 		return
 	}

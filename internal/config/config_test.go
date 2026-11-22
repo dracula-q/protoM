@@ -59,8 +59,8 @@ func TestLoadUsers(t *testing.T) {
 	if _, err := LoadUsers(write(t, "users.json", dup)); err == nil {
 		t.Fatal("duplicate user id accepted")
 	}
-	if _, err := LoadUsers(write(t, "users.json", `[]`)); err == nil {
-		t.Fatal("empty users list accepted")
+	if users, err := LoadUsers(write(t, "users.json", `[]`)); err != nil || len(users) != 0 {
+		t.Fatal("valid empty user list must revoke every user")
 	}
 }
 

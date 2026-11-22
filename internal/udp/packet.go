@@ -56,11 +56,13 @@ const (
 
 // Inner packet types.
 const (
-	typeData  = 1
-	typeJunk  = 2
-	typePing  = 3
-	typePong  = 4
-	typeClose = 5
+	typeData      = 1
+	typeJunk      = 2
+	typePing      = 3
+	typePong      = 4
+	typeClose     = 5
+	typeSizeProbe = 6
+	typeSizeReply = 7
 )
 
 // ErrBadPacket reports an undecodable inner packet from an authenticated peer.
@@ -107,15 +109,21 @@ func randRange(lo, hi int) int {
 
 // seal builds one packet. Safe for concurrent use.
 func (s *sender) seal(typ byte, payload []byte) []byte {
+	return s.sealSize(typ, payload, 0)
+}
+
+// A diagnostic probe uses an exact UDP payload size including all protoM overhead.
+func (s *sender) sealSize(typ byte, payload []byte, size int) []byte {
 	counter := s.counter.Add(1) - 1
 
 	prefixLen := 0
 	if counter < prefixedPackets {
 		prefixLen = randRange(s.d.UDPPrefix.Lo, s.d.UDPPrefix.Hi)
 	}
-	pad := randRange(s.d.UDPPad.Lo, s.d.UDPPad.Hi)
-	if room := padMTU - (prefixLen + Overhead + len(payload)); pad > room {
-		pad = max(0, room)
+	base := prefixLen + Overhead + len(payload)
+	pad := size - base
+	if size == 0 {
+		pad = min(randRange(s.d.UDPPad.Lo, s.d.UDPPad.Hi), max(0, padMTU-base))
 	}
 
 	pt := make([]byte, innerHeader+len(payload)+pad)

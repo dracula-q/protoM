@@ -9,6 +9,7 @@ Wants=network-online.target
 User=protom
 WorkingDirectory=/var/lib/protom
 ExecStart=/usr/local/bin/protom-server -config /var/lib/protom/server.json
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=3
 # Разрешает слушать порт 443 без root.

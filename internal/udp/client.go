@@ -1,6 +1,7 @@
 package udp
 
 import (
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
@@ -68,6 +69,11 @@ type ClientConfig struct {
 type Assoc struct {
 	cfg ClientConfig
 
+	sizeMu      sync.Mutex // serialize diagnostics and their reply token
+	sizeSeq     uint64
+	sizeToken   [16]byte
+	sizeReplies chan sizeReply
+
 	send *sender
 	t    *table
 	recv *receiver
@@ -98,7 +104,7 @@ type Assoc struct {
 // Dial starts an association: it opens the UDP path and probes it, falling back
 // to the tunnel if nothing answers.
 func Dial(cfg ClientConfig) (*Assoc, error) {
-	a := &Assoc{cfg: cfg, t: newTable(), gotPong: make(chan struct{}), pongs: make(chan struct{}, 1), done: make(chan struct{}), lost: make(chan struct{})}
+	a := &Assoc{cfg: cfg, t: newTable(), sizeReplies: make(chan sizeReply, 4), gotPong: make(chan struct{}), pongs: make(chan struct{}, 1), done: make(chan struct{}), lost: make(chan struct{})}
 	if cfg.Host == "" {
 		if err := a.useTunnel(); err != nil {
 			return nil, err
@@ -177,6 +183,14 @@ func (a *Assoc) readLoop(c *net.UDPConn) {
 		a.lastRecv.Store(time.Now().UnixNano())
 		a.unanswered.Store(0)
 		switch typ {
+		case typeSizeReply:
+			if len(payload) == probeHeader {
+				reply := sizeReply{seq: binary.BigEndian.Uint64(payload), size: n, token: [16]byte(payload[10:])}
+				select {
+				case a.sizeReplies <- reply:
+				default:
+				}
+			}
 		case typePong:
 			a.pongOnce.Do(func() { close(a.gotPong) })
 			select {

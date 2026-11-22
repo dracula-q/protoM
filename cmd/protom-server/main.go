@@ -95,7 +95,7 @@ func main() {
 		if err := editUsers(cfg.UsersFile, *add, *remove); err != nil {
 			log.Fatal(err)
 		}
-		fmt.Println("updated users file; restart protom-server to apply")
+		fmt.Println("updated users file; send SIGHUP to the running protom-server to apply")
 		return
 	}
 	secret, err := config.LoadSecret(cfg.SecretFile)
@@ -108,6 +108,9 @@ func main() {
 		}
 		return
 	}
+	reload := make(chan os.Signal, 1)
+	signal.Notify(reload, syscall.SIGHUP)
+	defer signal.Stop(reload)
 	users, err := config.LoadUsers(cfg.UsersFile)
 	if err != nil {
 		log.Fatalf("loading users (%s): %v", cfg.UsersFile, err)
@@ -148,10 +151,24 @@ func main() {
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sig)
 	go func() {
-		<-sig
-		log.Print("shutting down")
-		srv.Close()
+		for {
+			select {
+			case <-sig:
+				log.Print("shutting down")
+				srv.Close()
+				return
+			case <-reload:
+			}
+			users, err := config.LoadUsers(cfg.UsersFile)
+			if err != nil {
+				log.Printf("users reload failed, keeping previous list: %v", err)
+				continue
+			}
+			srv.ReplaceUsers(users)
+			log.Printf("reloaded %d users", len(users))
+		}
 	}()
 
 	if err := srv.Serve(); err != nil {
@@ -358,6 +375,7 @@ Wants=network-online.target
 [Service]
 %sWorkingDirectory=%s
 ExecStart=%s -config %s
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=3
 LimitNOFILE=65535

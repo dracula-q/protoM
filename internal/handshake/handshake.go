@@ -414,6 +414,7 @@ func clientInitiateAt(d *dialect.Dialect, user User, rng io.Reader, now time.Tim
 
 // ServerResult is the server side of a completed handshake.
 type ServerResult struct {
+	User     User   // credential that authenticated the flight
 	Wire     []byte // bytes to send: representative, server hello, junk
 	Session  *Session
 	Hello    *ClientHello
@@ -599,6 +600,7 @@ func (sf *ServerFlight) complete(c *flightCandidate) (*ServerResult, error) {
 	}
 
 	return &ServerResult{
+		User:     *c.user,
 		Wire:     wire,
 		Session:  session,
 		Hello:    hello,

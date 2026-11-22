@@ -72,8 +72,23 @@ SRV_PID=$!
 sleep 0.5
 kill -0 $SRV_PID 2>/dev/null || { echo "FAIL: server did not start"; cat server.log; exit 1; }
 
-# --- 3. protoM client (SOCKS5 entry) ------------------------------------
 LINK=$(./protom-server -config server.json -link 127.0.0.1:$PORT_PROTO)
+
+# Exercise the signal handler with a malformed file, the last removal, and restoration.
+cp users.json original-users.json
+reload_users() {
+  kill -HUP "$SRV_PID" || return 1
+  for i in $(seq 50); do
+    grep -Fq "$1" server.log && return 0
+    sleep 0.1
+  done
+  cat server.log
+  return 1
+}
+echo '{' > users.json
+reload_users "users reload failed" || exit 1
+
+# --- 3. protoM client (SOCKS5 entry) ------------------------------------
 cat > client.json <<EOF
 {
   "socks5": "127.0.0.1:$PORT_SOCKS",
@@ -94,6 +109,11 @@ curl -s --max-time 20 --socks5 127.0.0.1:$PORT_SOCKS \
 SZ=$(stat -c%s got_small.bin)
 echo "fetched $SZ bytes"
 [ "$SZ" -ge 10 ] || { echo "FAIL: small fetch"; exit 1; }
+
+echo '[]' > users.json
+reload_users "reloaded 0 users" || exit 1
+mv original-users.json users.json
+reload_users "reloaded 1 users" || exit 1
 
 echo "== 2 MiB download with 64 KiB rotation (~30 rotations) =="
 START=$(date +%s%N)
