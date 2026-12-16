@@ -5,6 +5,7 @@
 package diag
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -56,30 +57,51 @@ func (o Options) withDefaults() Options {
 	return o
 }
 
+// Probe verifies that a single server completes handshake and accepts a check
+// stream within ctx, returning the round-trip latency until confirmation.
+func Probe(ctx context.Context, cfg transport.ClientConfig) (time.Duration, error) {
+	if cfg.ConnectTimeout <= 0 {
+		cfg.ConnectTimeout = 15 * time.Second
+	}
+	start := time.Now()
+	if err := connectOnce(ctx, cfg); err != nil {
+		return 0, err
+	}
+	return time.Since(start), nil
+}
+
 // Run checks a target and writes a report. It returns the result; a server that
 // cannot be reached is a result, not an error.
 func Run(t Target, opt Options, out io.Writer) Result {
+	return RunContext(context.Background(), t, opt, out)
+}
+
+// RunContext is Run with cancellation support.
+func RunContext(ctx context.Context, t Target, opt Options, out io.Writer) Result {
 	opt = opt.withDefaults()
 	var r Result
 	fmt.Fprintf(out, "== %s\n", t.Name)
 
-	start := time.Now()
 	cfg := t.Cfg
 	if cfg.ConnectTimeout <= 0 {
 		cfg.ConnectTimeout = 15 * time.Second
 	}
-	if err := connectOnce(cfg); err != nil {
+	took, err := Probe(ctx, cfg)
+	if err != nil {
 		fmt.Fprintf(out, "connect: FAILED: %v\n", err)
 		fmt.Fprintln(out, "  The server answers nothing on any failure, so check: the address and port, that")
 		fmt.Fprintln(out, "  the link is current, that this clock is within 10 minutes of the server's, and")
 		fmt.Fprintln(out, "  that the network does not block this address.")
 		return r
 	}
-	r.Connected, r.Handshake = true, time.Since(start)
+	r.Connected, r.Handshake = true, took
 	fmt.Fprintf(out, "connect: ok in %v\n", r.Handshake.Round(time.Millisecond))
 
 	for _, size := range opt.Downloads {
-		got, took, err := transfer(cfg, size, 0, opt.StepTimeout)
+		if ctx.Err() != nil {
+			return r
+		}
+		got, took, err := transfer(ctx, cfg, size, 0, opt.StepTimeout)
 		if err != nil {
 			r.Cut = true
 			r.CutDownload = got
@@ -90,7 +112,10 @@ func Run(t Target, opt Options, out io.Writer) Result {
 		fmt.Fprintf(out, "download %s: ok, %.1f MiB/s\n", human(int64(size)), r.Throughput)
 	}
 	for _, size := range opt.Uploads {
-		got, took, err := transfer(cfg, 0, size, opt.StepTimeout)
+		if ctx.Err() != nil {
+			return r
+		}
+		got, took, err := transfer(ctx, cfg, 0, size, opt.StepTimeout)
 		if err != nil {
 			r.Cut = true
 			r.CutUpload = got
@@ -108,15 +133,20 @@ func Run(t Target, opt Options, out io.Writer) Result {
 		fmt.Fprintln(out, "  learns to rotate below it, which helps many small streams. A single transfer")
 		fmt.Fprintln(out, "  larger than the cut still fails: live streams do not move between connections.")
 	}
+	if ctx.Err() != nil {
+		return r
+	}
 
-	checkUDP(cfg, &r, out)
+	checkUDP(ctx, cfg, &r, out)
 	return r
 }
 
-func connectOnce(cfg transport.ClientConfig) error {
+func connectOnce(ctx context.Context, cfg transport.ClientConfig) error {
 	cli := transport.NewClient(cfg)
 	defer cli.Close()
-	st, err := cli.Open(transport.CheckAddr(), nil)
+	stop := context.AfterFunc(ctx, cli.Close)
+	defer stop()
+	st, err := cli.OpenContext(ctx, transport.CheckAddr(), nil)
 	if err != nil {
 		return err
 	}
@@ -129,13 +159,15 @@ func connectOnce(cfg transport.ClientConfig) error {
 
 // transfer runs one transfer on a fresh connection, so that each size is measured
 // against a new connection's volume counter. It reports the bytes that got through.
-func transfer(cfg transport.ClientConfig, download, upload int, timeout time.Duration) (int64, time.Duration, error) {
+func transfer(ctx context.Context, cfg transport.ClientConfig, download, upload int, timeout time.Duration) (int64, time.Duration, error) {
 	cli := transport.NewClient(cfg)
 	defer cli.Close()
+	stop := context.AfterFunc(ctx, cli.Close)
+	defer stop()
 	timer := time.AfterFunc(timeout, cli.Close)
 	defer timer.Stop()
 
-	st, err := cli.Open(transport.CheckAddr(), nil)
+	st, err := cli.OpenContext(ctx, transport.CheckAddr(), nil)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -153,33 +185,38 @@ func transfer(cfg transport.ClientConfig, download, upload int, timeout time.Dur
 			n, err := st.Write(chunk[:min(int64(len(chunk)), int64(upload)-moved)])
 			moved += int64(n)
 			if err != nil {
-				return moved, 0, explain(err, timer)
+				return moved, 0, explain(ctx, err, timer)
 			}
 		}
 		st.Close()
 		// The server closes when it has read everything.
 		if _, err := io.Copy(io.Discard, st); err != nil {
-			return moved, 0, explain(err, timer)
+			return moved, 0, explain(ctx, err, timer)
 		}
 		return moved, time.Since(start), nil
 	}
 	moved, err = io.CopyN(io.Discard, st, int64(download))
 	if err != nil {
-		return moved, 0, explain(err, timer)
+		return moved, 0, explain(ctx, err, timer)
 	}
 	return moved, time.Since(start), nil
 }
 
-func explain(err error, timer *time.Timer) error {
+func explain(ctx context.Context, err error, timer *time.Timer) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if errors.Is(err, mux.ErrClosed) && !timer.Stop() {
 		return errors.New("timed out")
 	}
 	return err
 }
 
-func checkUDP(cfg transport.ClientConfig, r *Result, out io.Writer) {
+func checkUDP(ctx context.Context, cfg transport.ClientConfig, r *Result, out io.Writer) {
 	cli := transport.NewClient(cfg)
 	defer cli.Close()
+	stop := context.AfterFunc(ctx, cli.Close)
+	defer stop()
 	a, err := cli.DialUDP(func(mux.Addr, []byte) {}, false)
 	if err != nil {
 		fmt.Fprintf(out, "udp: FAILED: %v\n", err)

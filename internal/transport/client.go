@@ -63,6 +63,12 @@ type ClientConfig struct {
 	DisableUDP bool
 	// UDPHost overrides the host of the UDP port (default: the host of Server).
 	UDPHost string
+
+	// Optional socket/resolver hooks used in TUN and Android VpnService modes to
+	// bypass TUN routes or call VpnService.protect(fd) on every outbound socket.
+	DialContext func(ctx context.Context, network, addr string) (net.Conn, error)
+	ListenUDP   func(ctx context.Context, network, addr string) (*net.UDPConn, error)
+	ResolveIP   func(ctx context.Context, host string) (net.IP, error)
 }
 
 // Client is a pool of protoM connections. Dial opens a stream on the
@@ -80,11 +86,13 @@ type Client struct {
 	closeCtx    context.Context
 	closeCancel context.CancelFunc
 
-	mu      sync.Mutex
-	closed  bool
-	pool    []*poolEntry
-	flights []*dialFlight // connections being opened
-	peerCap int           // the server's stream cap, once a connection revealed it
+	mu          sync.Mutex
+	closed      bool
+	pool        []*poolEntry
+	flights     []*dialFlight // connections being opened
+	peerCap     int           // the server's stream cap, once a connection revealed it
+	retiredSent int64         // monotonic transport bytes from closed/dropped pool connections
+	retiredRecv int64
 }
 
 // dialFlight is one connection being opened. Waiters share it only up to the
@@ -129,16 +137,24 @@ type ClientStatus struct {
 	PoolConns     int
 	ActiveStreams int
 	CutoffLimit   int
+	BytesSent     int64 // monotonic transport bytes sent across the client lifetime
+	BytesRecv     int64 // monotonic transport bytes received across the client lifetime
 }
 
 // Status returns a snapshot of the client's connection pool.
 func (c *Client) Status() ClientStatus {
 	c.mu.Lock()
-	var st ClientStatus
+	st := ClientStatus{
+		BytesSent: c.retiredSent,
+		BytesRecv: c.retiredRecv,
+	}
 	for _, e := range c.pool {
+		ms := e.conn.Stats()
+		st.BytesSent += ms.BytesSent
+		st.BytesRecv += ms.BytesRecv
 		if !isDead(e.conn) {
 			st.PoolConns++
-			st.ActiveStreams += e.conn.Stats().Streams
+			st.ActiveStreams += ms.Streams
 		}
 	}
 	c.mu.Unlock()
@@ -172,6 +188,11 @@ func (c *Client) Close() {
 	c.closed = true
 	pool := c.pool
 	c.pool = nil
+	for _, e := range pool {
+		ms := e.conn.Stats()
+		c.retiredSent += ms.BytesSent
+		c.retiredRecv += ms.BytesRecv
+	}
 	c.mu.Unlock()
 	for _, e := range pool {
 		e.conn.Close()
@@ -443,6 +464,8 @@ func (c *Client) DialUDP(recv func(src mux.Addr, payload []byte), reportLoss boo
 		Keys:       e.session.UDPKeys(id),
 		Recv:       recv,
 		ReportLoss: reportLoss,
+		ListenUDP:  c.cfg.ListenUDP,
+		ResolveIP:  c.cfg.ResolveIP,
 		OpenTunnelContext: func(ctx context.Context) (io.ReadWriteCloser, error) {
 			st, err := c.OpenContext(ctx, udp.TunnelAddr(), nil)
 			if err != nil {
@@ -482,16 +505,24 @@ func (c *Client) serverAddr() string {
 // dialPath connects to the server directly or through a random working entry.
 // Entries forward to a fixed exit, so the port range does not apply to them.
 func (c *Client) dialPath(ctx context.Context) (net.Conn, error) {
-	dialer := net.Dialer{Timeout: c.cfg.ConnectTimeout}
+	dialOne := func(addr string) (net.Conn, error) {
+		if c.cfg.DialContext != nil {
+			dctx, cancel := context.WithTimeout(ctx, c.cfg.ConnectTimeout)
+			defer cancel()
+			return c.cfg.DialContext(dctx, "tcp", addr)
+		}
+		dialer := net.Dialer{Timeout: c.cfg.ConnectTimeout}
+		return dialer.DialContext(ctx, "tcp", addr)
+	}
 	if len(c.cfg.Entries) == 0 {
-		return dialer.DialContext(ctx, "tcp", c.serverAddr())
+		return dialOne(c.serverAddr())
 	}
 	var last error
 	for _, i := range mrand.Perm(len(c.cfg.Entries)) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		conn, err := dialer.DialContext(ctx, "tcp", c.cfg.Entries[i])
+		conn, err := dialOne(c.cfg.Entries[i])
 		if err == nil {
 			return conn, nil
 		}
@@ -598,7 +629,12 @@ func (c *Client) wrap(conn net.Conn, session *handshake.Session, d *dialect.Dial
 func (c *Client) maintain() {
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
-	for range tick.C {
+	for {
+		select {
+		case <-c.closeCtx.Done():
+			return
+		case <-tick.C:
+		}
 		c.mu.Lock()
 		if c.closed {
 			c.mu.Unlock()
@@ -608,7 +644,10 @@ func (c *Client) maintain() {
 		for _, e := range c.pool {
 			select {
 			case <-e.conn.Dying():
-				continue // dead: drop silently
+				ms := e.conn.Stats()
+				c.retiredSent += ms.BytesSent
+				c.retiredRecv += ms.BytesRecv
+				continue // dead: drop silently after banking its counters
 			default:
 			}
 			if e.conn.Stats().Streams == 0 && time.Since(e.lastUsed) > time.Duration(c.cfg.IdleReapSec)*time.Second {

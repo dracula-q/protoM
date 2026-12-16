@@ -67,6 +67,17 @@ type ClientConfig struct {
 
 	// HopEvery overrides the dialect's port change interval, for tests.
 	HopEvery time.Duration
+
+	// Optional socket/resolver hooks used in TUN and Android VpnService modes.
+	ListenUDP func(ctx context.Context, network, addr string) (*net.UDPConn, error)
+	ResolveIP func(ctx context.Context, host string) (net.IP, error)
+}
+
+// AssocStats reports direct UDP transport bytes for one association.
+type AssocStats struct {
+	DirectBytesSent int64
+	DirectBytesRecv int64
+	UsesTunnel      bool
 }
 
 // Assoc is the client side of one datagram association.
@@ -84,9 +95,11 @@ type Assoc struct {
 	ip   net.IP
 	dst  atomic.Pointer[net.UDPAddr] // the server port in use
 
-	sock     atomic.Pointer[net.UDPConn]
-	lastRecv atomic.Int64
-	lastSend atomic.Int64
+	sock            atomic.Pointer[net.UDPConn]
+	lastRecv        atomic.Int64
+	lastSend        atomic.Int64
+	directBytesSent atomic.Int64
+	directBytesRecv atomic.Int64
 	// unanswered is when the first datagram since the last answer was sent,
 	// or 0 if everything sent has been answered.
 	unanswered atomic.Int64
@@ -119,19 +132,35 @@ func Dial(cfg ClientConfig) (*Assoc, error) {
 		}
 		return a, nil
 	}
-	ip, err := net.ResolveIPAddr("ip", cfg.Host)
-	if err != nil {
-		return nil, err
+	var resolvedIP net.IP
+	if cfg.ResolveIP != nil {
+		var err error
+		resolvedIP, err = cfg.ResolveIP(ctx, cfg.Host)
+		if err != nil {
+			cancel()
+			return nil, err
+		}
+	} else {
+		ip, err := net.ResolveIPAddr("ip", cfg.Host)
+		if err != nil {
+			cancel()
+			return nil, err
+		}
+		resolvedIP = ip.IP
 	}
-	a.ip = ip.IP
+	a.ip = resolvedIP
 	a.pickPort()
+	var err error
 	if a.send, err = newSender(cfg.Dialect, cfg.Keys.C2S); err != nil {
+		cancel()
 		return nil, err
 	}
 	if a.recv, err = newReceiver(a.t, cfg.Keys.S2C, a); err != nil {
+		cancel()
 		return nil, err
 	}
 	if err := a.newSocket(); err != nil {
+		cancel()
 		return nil, err
 	}
 	a.sendJunk()
@@ -154,8 +183,25 @@ func (a *Assoc) UsesTunnel() bool {
 	return a.tunnelMode || a.tunnel != nil
 }
 
+// Stats reports monotonic direct-UDP transport byte counters for this association.
+func (a *Assoc) Stats() AssocStats {
+	return AssocStats{
+		DirectBytesSent: a.directBytesSent.Load(),
+		DirectBytesRecv: a.directBytesRecv.Load(),
+		UsesTunnel:      a.UsesTunnel(),
+	}
+}
+
 func (a *Assoc) newSocket() error {
-	c, err := net.ListenUDP("udp", nil)
+	var (
+		c   *net.UDPConn
+		err error
+	)
+	if a.cfg.ListenUDP != nil {
+		c, err = a.cfg.ListenUDP(a.ctx, "udp", "")
+	} else {
+		c, err = net.ListenUDP("udp", nil)
+	}
 	if err != nil {
 		return err
 	}
@@ -188,6 +234,7 @@ func (a *Assoc) readLoop(c *net.UDPConn) {
 		if r == nil {
 			continue
 		}
+		a.directBytesRecv.Add(int64(n))
 		a.lastRecv.Store(time.Now().UnixNano())
 		a.unanswered.Store(0)
 		switch typ {
@@ -221,7 +268,10 @@ func (a *Assoc) write(pkt []byte) error {
 	now := time.Now().UnixNano()
 	a.lastSend.Store(now)
 	a.unanswered.CompareAndSwap(0, now)
-	_, err := sock.WriteToUDP(pkt, a.dst.Load())
+	n, err := sock.WriteToUDP(pkt, a.dst.Load())
+	if n > 0 {
+		a.directBytesSent.Add(int64(n))
+	}
 	return err
 }
 

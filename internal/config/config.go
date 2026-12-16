@@ -177,6 +177,22 @@ const (
 	maxRotGraceSec    = 86400 // 24 hours
 )
 
+// decodeJSONBytes rejects unknown fields, duplicate JSON keys, and trailing data.
+func decodeJSONBytes(raw []byte, dst any) error {
+	if err := checkNoDuplicateJSONKeys(raw); err != nil {
+		return err
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if len(bytes.Trim(raw[dec.InputOffset():], " \t\r\n")) != 0 {
+		return errors.New("unexpected data after JSON value")
+	}
+	return nil
+}
+
 // loadConfig rejects unknown fields and duplicate JSON keys, including inside
 // nested objects and arrays.
 func loadConfig(path string, dst any) error {
@@ -184,16 +200,8 @@ func loadConfig(path string, dst any) error {
 	if err != nil {
 		return err
 	}
-	if err := checkNoDuplicateJSONKeys(raw); err != nil {
+	if err := decodeJSONBytes(raw, dst); err != nil {
 		return fmt.Errorf("config: %s: %w", path, err)
-	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(dst); err != nil {
-		return fmt.Errorf("config: %s: %w", path, err)
-	}
-	if len(bytes.Trim(raw[dec.InputOffset():], " \t\r\n")) != 0 {
-		return fmt.Errorf("config: %s: unexpected data after JSON value", path)
 	}
 	return nil
 }
@@ -397,65 +405,93 @@ func canonicalPath(p string) (string, error) {
 	return "", errors.New("too many symbolic links")
 }
 
-// LoadClient reads and validates a client config.
+// LoadClient reads and validates a client config from disk.
 func LoadClient(path string) (*Client, error) {
 	var c Client
 	if err := loadConfig(path, &c); err != nil {
 		return nil, err
 	}
-	if c.SOCKS5 == "" {
-		return nil, errors.New("config: socks5 is required")
+	if err := c.Validate(); err != nil {
+		return nil, err
 	}
-	if err := validateListenAddr(c.SOCKS5); err != nil {
-		return nil, fmt.Errorf("config: socks5: %w", err)
+	return &c, nil
+}
+
+// ParseClientJSON decodes and validates a client config directly from JSON bytes
+// without touching the filesystem.
+func ParseClientJSON(raw []byte) (*Client, error) {
+	var c Client
+	if err := decodeJSONBytes(raw, &c); err != nil {
+		return nil, fmt.Errorf("config: %w", err)
+	}
+	if err := c.Validate(); err != nil {
+		return nil, err
+	}
+	return &c, nil
+}
+
+// Validate checks a client configuration using the same rules as LoadClient.
+func (c *Client) Validate() error {
+	return c.ValidateWithOptions(true)
+}
+
+// ValidateWithOptions validates a client configuration. When requireSOCKS5 is
+// false, an empty socks5 address is permitted (used for TUN-only sessions).
+func (c *Client) ValidateWithOptions(requireSOCKS5 bool) error {
+	if c.SOCKS5 == "" {
+		if requireSOCKS5 {
+			return errors.New("config: socks5 is required")
+		}
+	} else if err := validateListenAddr(c.SOCKS5); err != nil {
+		return fmt.Errorf("config: socks5: %w", err)
 	}
 	if c.HTTP != "" {
 		if err := validateListenAddr(c.HTTP); err != nil {
-			return nil, fmt.Errorf("config: http: %w", err)
+			return fmt.Errorf("config: http: %w", err)
 		}
-		if listenAddrsConflict(c.SOCKS5, c.HTTP) {
-			return nil, fmt.Errorf("config: socks5 (%s) and http (%s) conflict on the same listen address", c.SOCKS5, c.HTTP)
+		if c.SOCKS5 != "" && listenAddrsConflict(c.SOCKS5, c.HTTP) {
+			return fmt.Errorf("config: socks5 (%s) and http (%s) conflict on the same listen address", c.SOCKS5, c.HTTP)
 		}
 	}
 	if c.SOCKS5Auth != nil {
 		if c.SOCKS5Auth.Username == "" || c.SOCKS5Auth.Password == "" {
-			return nil, errors.New("config: socks5_auth requires non-empty username and password")
+			return errors.New("config: socks5_auth requires non-empty username and password")
 		}
 		if len(c.SOCKS5Auth.Username) > 255 || len(c.SOCKS5Auth.Password) > 255 {
-			return nil, errors.New("config: socks5_auth username and password must be at most 255 bytes")
+			return errors.New("config: socks5_auth username and password must be at most 255 bytes")
 		}
 		if strings.Contains(c.SOCKS5Auth.Username, ":") {
-			return nil, errors.New("config: socks5_auth.username must not contain ':' (incompatible with HTTP Basic authentication)")
+			return errors.New("config: socks5_auth.username must not contain ':' (incompatible with HTTP Basic authentication)")
 		}
 	}
 	if len(c.Links) == 0 {
-		return nil, errors.New("config: links is required: get one with protom-server -link")
+		return errors.New("config: links is required: get one with protom-server -link")
 	}
 	servers, err := c.Servers()
 	if err != nil {
-		return nil, err
+		return err
 	}
 	switch c.Balance.Mode {
 	case "", "site", "random", "single":
 	default:
-		return nil, errors.New(`config: balance.mode must be "site", "random" or "single"`)
+		return errors.New(`config: balance.mode must be "site", "random" or "single"`)
 	}
 	if _, err := c.PinIndexes(servers); err != nil {
-		return nil, err
+		return err
 	}
 	if c.Balance.Active < 0 || c.Balance.Active > maxBalanceActive {
-		return nil, fmt.Errorf("config: balance.active must be between 0 and %d", maxBalanceActive)
+		return fmt.Errorf("config: balance.active must be between 0 and %d", maxBalanceActive)
 	}
 	if c.IdleReapSec < 0 || c.IdleReapSec > maxIdleReapSec {
-		return nil, fmt.Errorf("config: idle_reap_sec must be between 0 and %d", maxIdleReapSec)
+		return fmt.Errorf("config: idle_reap_sec must be between 0 and %d", maxIdleReapSec)
 	}
 	if c.IdleJunkSec < 0 || c.IdleJunkSec > maxIdleJunkSec {
-		return nil, fmt.Errorf("config: idle_junk_sec must be between 0 and %d", maxIdleJunkSec)
+		return fmt.Errorf("config: idle_junk_sec must be between 0 and %d", maxIdleJunkSec)
 	}
 	if err := c.Rotation.validate(); err != nil {
-		return nil, err
+		return err
 	}
-	return &c, nil
+	return nil
 }
 
 func validateListenAddr(addr string) error {
