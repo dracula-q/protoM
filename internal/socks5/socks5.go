@@ -6,13 +6,14 @@
 //
 //   - CONNECT and UDP ASSOCIATE; BIND is refused (0x07). Fragmented UDP
 //     requests (FRAG != 0) are dropped, as RFC 1928 allows.
-//   - No authentication: the entry binds to localhost; the security
-//     boundary is the protoM handshake, not the local socket.
+//   - No authentication by default (binds to localhost), or optional RFC 1929
+//     username/password authentication when Username and Password are set.
 //   - Domain names are sent through the tunnel and resolved at the
 //     exit (remote DNS), which is the whole point of ATYP 0x03.
 package socks5
 
 import (
+	"crypto/subtle"
 	"errors"
 	"io"
 	"log"
@@ -45,6 +46,10 @@ type Config struct {
 	// HandshakeTimeout bounds the SOCKS5 greeting and request
 	// (default 30 s).
 	HandshakeTimeout time.Duration
+	// Username and Password, when both non-empty, enable RFC 1929
+	// username/password authentication instead of no-auth.
+	Username string
+	Password string
 }
 
 // Association is one datagram association.
@@ -156,18 +161,25 @@ func (s *Server) serveConn(conn net.Conn) {
 	if _, err := io.ReadFull(conn, methods); err != nil {
 		return
 	}
-	acceptNoAuth := false
+	wantMethod := byte(0x00)
+	if s.cfg.Username != "" {
+		wantMethod = 0x02
+	}
+	offered := false
 	for _, m := range methods {
-		if m == 0x00 {
-			acceptNoAuth = true
+		if m == wantMethod {
+			offered = true
 			break
 		}
 	}
-	if !acceptNoAuth {
+	if !offered {
 		conn.Write([]byte{5, 0xFF})
 		return
 	}
-	if _, err := conn.Write([]byte{5, 0x00}); err != nil {
+	if _, err := conn.Write([]byte{5, wantMethod}); err != nil {
+		return
+	}
+	if wantMethod == 0x02 && !s.authUserPass(conn) {
 		return
 	}
 
@@ -247,7 +259,7 @@ func (s *Server) serveConn(conn net.Conn) {
 	// Bridge established: no deadlines from here; the stream and the
 	// local connection manage their own lifetimes.
 	conn.SetDeadline(time.Time{})
-	s.bridge(conn, st)
+	netx.Bridge(conn, nil, st, nil)
 }
 
 // maxFirstData bounds the first data gathered for an optimistic CONNECT.
@@ -278,7 +290,35 @@ func (s *Server) connectOptimistic(conn net.Conn, addr mux.Addr) {
 	if waitForConnect(st) != 0 {
 		return
 	}
-	s.bridge(conn, st)
+	netx.Bridge(conn, nil, st, nil)
+}
+
+// authUserPass performs RFC 1929 username/password subnegotiation.
+func (s *Server) authUserPass(conn net.Conn) bool {
+	var hdr [2]byte
+	if _, err := io.ReadFull(conn, hdr[:]); err != nil || hdr[0] != 0x01 {
+		return false
+	}
+	user := make([]byte, hdr[1])
+	if _, err := io.ReadFull(conn, user); err != nil {
+		return false
+	}
+	var plen [1]byte
+	if _, err := io.ReadFull(conn, plen[:]); err != nil {
+		return false
+	}
+	pass := make([]byte, plen[0])
+	if _, err := io.ReadFull(conn, pass); err != nil {
+		return false
+	}
+	uOK := subtle.ConstantTimeCompare(user, []byte(s.cfg.Username)) == 1
+	pOK := subtle.ConstantTimeCompare(pass, []byte(s.cfg.Password)) == 1
+	if !uOK || !pOK {
+		conn.Write([]byte{0x01, 0x01})
+		return false
+	}
+	_, err := conn.Write([]byte{0x01, 0x00})
+	return err == nil
 }
 
 // reply sends a SOCKS5 response with a zero bound address.
@@ -304,52 +344,6 @@ func waitForConnect(st *mux.Stream) byte {
 	default:
 		log.Print("SOCKS5 CONNECT: connection failed")
 		return 0x01
-	}
-}
-
-// bridge pumps both directions, propagating half-closes, and tears the
-// local connection down when the tunnel dies (mirroring the mux's own
-// pump structure).
-func (s *Server) bridge(conn net.Conn, st *mux.Stream) {
-	var wg sync.WaitGroup
-	wg.Add(2)
-
-	// stream -> local
-	go func() {
-		defer wg.Done()
-		if _, err := io.Copy(conn, st); err != nil {
-			// The other pump is blocked reading from the application, which
-			// may be waiting for us. Closing tells both.
-			conn.Close()
-			return
-		}
-		if cw, ok := conn.(interface{ CloseWrite() error }); ok {
-			cw.CloseWrite()
-		}
-	}()
-
-	// local -> stream
-	go func() {
-		defer wg.Done()
-		if _, err := io.Copy(st, conn); err != nil {
-			st.Reset()
-			return
-		}
-		st.Close() // local EOF -> FIN through the tunnel
-	}()
-
-	done := make(chan struct{})
-	go func() {
-		wg.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-st.ConnDying():
-		// The tunnel connection died: close the local socket to
-		// unblock the pump reading from it.
-		conn.Close()
-		<-done
 	}
 }
 

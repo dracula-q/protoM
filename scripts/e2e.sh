@@ -115,7 +115,24 @@ reload_users "reloaded 0 users" || exit 1
 mv original-users.json users.json
 reload_users "reloaded 1 users" || exit 1
 
-echo "== 2 MiB download with 64 KiB rotation (~30 rotations) =="
+server_accepts() {
+  local prev
+  prev=$(grep -c 'status: conns=' server.log 2>/dev/null || true)
+  kill -USR1 "$SRV_PID" || return 1
+  for _ in $(seq 50); do
+    local cur
+    cur=$(grep -c 'status: conns=' server.log 2>/dev/null || true)
+    if [ "$cur" -gt "$prev" ]; then
+      grep 'status: conns=' server.log | tail -n1 | sed -n 's/.*accepts=\([0-9]*\).*/\1/p'
+      return 0
+    fi
+    sleep 0.05
+  done
+  return 1
+}
+
+echo "== 2 MiB download + verified TCP rotation (64 KiB cap) =="
+ACC0=$(server_accepts) || { echo "FAIL: could not read server accepts"; exit 1; }
 START=$(date +%s%N)
 curl -s --max-time 120 --socks5 127.0.0.1:$PORT_SOCKS \
   http://127.0.0.1:$PORT_HTTP/payload.bin -o got.bin
@@ -127,20 +144,82 @@ echo "downloaded $SIZE bytes in ${MS}ms ($(( 2 * 1024 * 1024 * 1000 / (MS + 1) /
 [ "$GOT_SHA" = "$WANT_SHA" ] || { echo "FAIL: sha mismatch"; exit 1; }
 echo "sha256 OK"
 
-echo "== idle junk: silent target, watch loopback for 8 s =="
+# Live streams finish on their original connection; subsequent streams after the
+# 64 KiB cap must open fresh TCP connections (rotation).
+dd if=/dev/urandom of=rot.bin bs=1K count=128 status=none
+ROT_SHA=$(sha256sum rot.bin | cut -d' ' -f1)
+for i in 1 2 3; do
+  curl -s --max-time 30 --socks5 127.0.0.1:$PORT_SOCKS \
+    http://127.0.0.1:$PORT_HTTP/rot.bin -o rot_got.bin || { echo "FAIL: rotation fetch $i"; exit 1; }
+  [ "$(sha256sum rot_got.bin | cut -d' ' -f1)" = "$ROT_SHA" ] || { echo "FAIL: rotation sha $i"; exit 1; }
+done
+ACC1=$(server_accepts) || { echo "FAIL: could not read server accepts"; exit 1; }
+ROT_CONNS=$((ACC1 - ACC0))
+echo "server accepts grew by $ROT_CONNS across 4 >64KiB transfers (before=$ACC0 after=$ACC1)"
+[ "$ROT_CONNS" -ge 3 ] || { echo "FAIL: rotation did not open new connections"; exit 1; }
+
+echo "== idle junk: silent target, measure exact tunnel TCP bytes for 6 s =="
+PORT_COUNT=18449
+PORT_SOCKS_IDLE=11088
+python3 - "$PORT_COUNT" "$PORT_PROTO" <<'PY' >/dev/null 2>&1 &
+import socket, sys, threading
+listen_port, target_port = int(sys.argv[1]), int(sys.argv[2])
+lock = threading.Lock()
+counts = [0, 0]
+def flush():
+    with open("idle_counts.txt", "w") as f:
+        f.write(f"{counts[0]} {counts[1]}\n")
+flush()
+def pipe(src, dst, idx):
+    try:
+        while True:
+            data = src.recv(16384)
+            if not data:
+                break
+            with lock:
+                counts[idx] += len(data)
+                flush()
+            dst.sendall(data)
+    except OSError:
+        pass
+    finally:
+        try: dst.shutdown(socket.SHUT_WR)
+        except OSError: pass
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", listen_port)); s.listen(8)
+while True:
+    c, _ = s.accept()
+    u = socket.create_connection(("127.0.0.1", target_port))
+    threading.Thread(target=pipe, args=(c, u, 0), daemon=True).start()
+    threading.Thread(target=pipe, args=(u, c, 1), daemon=True).start()
+PY
+MORE_PIDS="${MORE_PIDS:-} $!"
+sleep 0.3
+IDLE_LINK=$(echo "$LINK" | sed "s/127.0.0.1:$PORT_PROTO/127.0.0.1:$PORT_COUNT/")
+cat > client_idle.json <<EOF
+{
+  "socks5": "127.0.0.1:$PORT_SOCKS_IDLE",
+  "links": ["$IDLE_LINK"],
+  "idle_reap_sec": 300,
+  "idle_junk_sec": 2
+}
+EOF
+./protom-client -config client_idle.json > client_idle.log 2>&1 &
+MORE_PIDS="$MORE_PIDS $!"
+sleep 0.4
 # Hold one tunnel connection fully idle via the silent target.
-curl -s --max-time 9 --socks5 127.0.0.1:$PORT_SOCKS \
+curl -s --max-time 9 --socks5 127.0.0.1:$PORT_SOCKS_IDLE \
   http://127.0.0.1:$PORT_SILENT/ -o /dev/null &
 HOLD_PID=$!
 sleep 1
-loopback_rx() { awk '$1 == "lo:" {print $2}' /proc/net/dev; }
-RX0=$(loopback_rx)
-sleep 8
-RX1=$(loopback_rx)
-DELTA=$((RX1 - RX0))
+read -r C2S0 S2C0 < idle_counts.txt
+sleep 6
+read -r C2S1 S2C1 < idle_counts.txt
 kill $HOLD_PID 2>/dev/null
-echo "loopback rx grew by $DELTA bytes during idle (junk both ways)"
-[ "$DELTA" -gt 100 ] || { echo "FAIL: no idle junk observed"; exit 1; }
+DC2S=$((C2S1 - C2S0))
+DS2C=$((S2C1 - S2C0))
+echo "exact tunnel idle bytes over 6 s: c2s=$DC2S s2c=$DS2C"
+[ "$DC2S" -gt 50 ] && [ "$DS2C" -gt 50 ] || { echo "FAIL: no bidirectional idle junk observed (c2s=$DC2S s2c=$DS2C)"; exit 1; }
 
 echo "== post-idle request =="
 curl -s --max-time 20 --socks5 127.0.0.1:$PORT_SOCKS \

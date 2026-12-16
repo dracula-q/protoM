@@ -1014,10 +1014,18 @@ func (d *delayedReader) Read(p []byte) (int, error) {
 // A dialect with write batching gathers waiting frames into fewer, larger
 // writes; one without writes frame by frame. Either way the data arrives intact.
 func TestWriteBatchGathersFrames(t *testing.T) {
+	payload := bytes.Repeat([]byte("0123456789abcdef"), 16<<10) // 256 KiB
 	writes := func(batch [2]int) (int64, int) {
 		var wc *writeCounter
+		source := func(Addr) (io.ReadWriteCloser, error) {
+			return struct {
+				io.Reader
+				io.Writer
+				io.Closer
+			}{bytes.NewReader(payload), io.Discard, io.NopCloser(nil)}, nil
+		}
 		pair := newPairWrap2(t, nil, func(c net.Conn) net.Conn { wc = &writeCounter{Conn: c}; return wc },
-			Options{IdleJunkSec: 3600}, Options{Dial: tcpEcho(t), IdleJunkSec: 3600, WriteBatch: batch})
+			Options{IdleJunkSec: 3600}, Options{Dial: source, IdleJunkSec: 3600, WriteBatch: batch})
 		st, err := pair.client.Open(Addr{ATYP: 3, Host: "example.org", Port: 443})
 		if err != nil {
 			t.Fatal(err)
@@ -1025,11 +1033,9 @@ func TestWriteBatchGathersFrames(t *testing.T) {
 		if err := st.WaitReady(); err != nil {
 			t.Fatal(err)
 		}
-		payload := bytes.Repeat([]byte("0123456789abcdef"), 16<<10) // 256 KiB
-		go func() { st.Write(payload); st.Close() }()
 		got, err := io.ReadAll(st)
 		if err != nil || !bytes.Equal(got, payload) {
-			t.Fatalf("echo of %d bytes: got %d, %v", len(payload), len(got), err)
+			t.Fatalf("download of %d bytes: got %d, %v", len(payload), len(got), err)
 		}
 		return wc.n.Load(), len(payload)
 	}

@@ -11,8 +11,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"unicode"
 
@@ -58,6 +61,17 @@ type Balance struct {
 // FailoverOn reports whether traffic moves off a server that cannot be used.
 func (b Balance) FailoverOn() bool { return b.Failover == nil || *b.Failover }
 
+// NormalizePinHost canonicalizes a domain or IP address (including IPv6
+// representations) used in balance.pin rules.
+func NormalizePinHost(h string) string {
+	h = strings.TrimSpace(h)
+	trimmed := strings.TrimSuffix(strings.TrimPrefix(h, "["), "]")
+	if ip, err := netip.ParseAddr(trimmed); err == nil {
+		return ip.Unmap().WithZone("").String()
+	}
+	return strings.ToLower(strings.TrimSuffix(h, "."))
+}
+
 // PinIndexes resolves pins to indexes of servers. A pin names a server by the
 // name in its link (the part after #), which must then be unique.
 func (c *Client) PinIndexes(servers []Link) (map[string]int, error) {
@@ -77,30 +91,46 @@ func (c *Client) PinIndexes(servers []Link) (map[string]int, error) {
 	}
 	out := make(map[string]int, len(c.Balance.Pin))
 	for site, name := range c.Balance.Pin {
+		norm := NormalizePinHost(site)
 		idx, ok := byName[name]
 		switch {
-		case site == "":
+		case norm == "":
 			return nil, errors.New("config: balance.pin has an empty site")
 		case !ok:
 			return nil, fmt.Errorf("config: balance.pin: no link named %q (the name is the part after # in the link)", name)
 		case idx < 0:
 			return nil, fmt.Errorf("config: balance.pin: several links are named %q", name)
 		}
-		out[site] = idx
+		if prev, dup := out[norm]; dup {
+			if prev != idx {
+				return nil, fmt.Errorf("config: balance.pin has conflicting entries for %q", norm)
+			}
+			return nil, fmt.Errorf("config: balance.pin has duplicate entries for %q", norm)
+		}
+		out[norm] = idx
 	}
 	return out, nil
 }
 
+// SOCKS5Auth sets optional username/password authentication for the local
+// SOCKS5 (RFC 1929) and HTTP (Basic) listeners.
+type SOCKS5Auth struct {
+	Username string `json:"username"`
+	Password string `json:"password"`
+}
+
 // Client is the client configuration file.
 type Client struct {
-	SOCKS5      string   `json:"socks5"`
-	Links       []string `json:"links"`
-	Balance     Balance  `json:"balance"`
-	BlockQUIC   *bool    `json:"block_quic"`  // default true
-	DisableUDP  bool     `json:"disable_udp"` // datagrams only inside TCP
-	IdleReapSec int      `json:"idle_reap_sec"`
-	IdleJunkSec int      `json:"idle_junk_sec"`
-	Rotation    Rotation `json:"rotation"`
+	SOCKS5      string      `json:"socks5"`
+	HTTP        string      `json:"http"`        // optional local HTTP/HTTPS proxy address
+	SOCKS5Auth  *SOCKS5Auth `json:"socks5_auth"` // optional local proxy auth
+	Links       []string    `json:"links"`
+	Balance     Balance     `json:"balance"`
+	BlockQUIC   *bool       `json:"block_quic"`  // default true
+	DisableUDP  bool        `json:"disable_udp"` // datagrams only inside TCP
+	IdleReapSec int         `json:"idle_reap_sec"`
+	IdleJunkSec int         `json:"idle_junk_sec"`
+	Rotation    Rotation    `json:"rotation"`
 }
 
 // QUICBlocked reports whether datagrams to UDP port 443 are dropped, which makes
@@ -130,11 +160,32 @@ type UserEntry struct {
 // NoShield reports whether connections open with plain noise.
 func (c *Server) NoShield() bool { return c.OpeningShield == nil || !*c.OpeningShield }
 
-// loadConfig rejects unknown fields, including those in nested settings.
+// Upper bounds for numeric configuration fields. Generous enough for real
+// deployments while rejecting typos and overflow-prone extremes.
+const (
+	maxEpochDays      = 3650 // ~10 years
+	maxConnsLimit     = 100000
+	maxPendingLimit   = 100000
+	maxDialTimeoutSec = 300   // 5 minutes
+	maxIdleJunkSec    = 86400 // 24 hours
+	maxIdleReapSec    = 86400 // 24 hours
+	maxBalanceActive  = 10000
+	maxRotBytes       = 1 << 30    // 1 GiB (safe on 32-bit int)
+	maxRotSec         = 86400 * 30 // 30 days
+	maxRotStreams     = 10000
+	maxRotHoldMs      = 10000 // 10 seconds
+	maxRotGraceSec    = 86400 // 24 hours
+)
+
+// loadConfig rejects unknown fields and duplicate JSON keys, including inside
+// nested objects and arrays.
 func loadConfig(path string, dst any) error {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return err
+	}
+	if err := checkNoDuplicateJSONKeys(raw); err != nil {
+		return fmt.Errorf("config: %s: %w", path, err)
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
@@ -143,6 +194,55 @@ func loadConfig(path string, dst any) error {
 	}
 	if len(bytes.Trim(raw[dec.InputOffset():], " \t\r\n")) != 0 {
 		return fmt.Errorf("config: %s: unexpected data after JSON value", path)
+	}
+	return nil
+}
+
+func checkNoDuplicateJSONKeys(raw []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	return checkJSONValue(dec)
+}
+
+func checkJSONValue(dec *json.Decoder) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch delim {
+	case '{':
+		seen := make(map[string]bool)
+		for dec.More() {
+			keyTok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			key, ok := keyTok.(string)
+			if !ok {
+				return fmt.Errorf("expected object key, got %v", keyTok)
+			}
+			norm := strings.ToLower(key)
+			if seen[norm] {
+				return fmt.Errorf("duplicate JSON key %q", key)
+			}
+			seen[norm] = true
+			if err := checkJSONValue(dec); err != nil {
+				return err
+			}
+		}
+		_, err := dec.Token()
+		return err
+	case '[':
+		for dec.More() {
+			if err := checkJSONValue(dec); err != nil {
+				return err
+			}
+		}
+		_, err := dec.Token()
+		return err
 	}
 	return nil
 }
@@ -173,8 +273,8 @@ func LoadServer(path string) (*Server, error) {
 	if c.UsersFile == "" {
 		c.UsersFile = "users.json"
 	}
-	if c.EpochDays < 0 {
-		return nil, errors.New("config: epoch_days must not be negative")
+	if c.EpochDays < 0 || c.EpochDays > maxEpochDays {
+		return nil, fmt.Errorf("config: epoch_days must be between 0 and %d", maxEpochDays)
 	}
 	if c.ReplayFile == "" {
 		c.ReplayFile = "replay.cache"
@@ -187,17 +287,17 @@ func LoadServer(path string) (*Server, error) {
 			*f = filepath.Join(dir, *f)
 		}
 	}
-	if c.MaxConns < 0 {
-		return nil, errors.New("config: max_conns must not be negative")
+	if c.MaxConns < 0 || c.MaxConns > maxConnsLimit {
+		return nil, fmt.Errorf("config: max_conns must be between 0 and %d", maxConnsLimit)
 	}
-	if c.MaxPending < 0 {
-		return nil, errors.New("config: max_pending must not be negative")
+	if c.MaxPending < 0 || c.MaxPending > maxPendingLimit {
+		return nil, fmt.Errorf("config: max_pending must be between 0 and %d", maxPendingLimit)
 	}
-	if c.DialTimeoutSec < 0 {
-		return nil, errors.New("config: dial_timeout_sec must not be negative")
+	if c.DialTimeoutSec < 0 || c.DialTimeoutSec > maxDialTimeoutSec {
+		return nil, fmt.Errorf("config: dial_timeout_sec must be between 0 and %d", maxDialTimeoutSec)
 	}
-	if c.IdleJunkSec < 0 {
-		return nil, errors.New("config: idle_junk_sec must not be negative")
+	if c.IdleJunkSec < 0 || c.IdleJunkSec > maxIdleJunkSec {
+		return nil, fmt.Errorf("config: idle_junk_sec must be between 0 and %d", maxIdleJunkSec)
 	}
 	if c.Rotation.HoldMs != 0 {
 		return nil, errors.New("config: rotation.hold_ms can only be set on the client")
@@ -205,7 +305,96 @@ func LoadServer(path string) (*Server, error) {
 	if err := c.Rotation.validate(); err != nil {
 		return nil, err
 	}
+	if err := validateServerFileConflicts(path, &c); err != nil {
+		return nil, err
+	}
 	return &c, nil
+}
+
+// validateServerFileConflicts ensures config, secret_file, users_file and
+// replay_file (plus its sibling lock file) never refer to the same file via
+// relative paths, symlinks or hardlinks.
+func validateServerFileConflicts(cfgPath string, c *Server) error {
+	type fileRole struct {
+		name  string
+		path  string
+		canon string
+		info  os.FileInfo
+	}
+	roles := []fileRole{
+		{name: "config", path: cfgPath},
+		{name: "secret_file", path: c.SecretFile},
+		{name: "users_file", path: c.UsersFile},
+		{name: "replay_file", path: c.ReplayFile},
+	}
+	if c.ReplayFile != "" {
+		roles = append(roles, fileRole{name: "replay_file lock", path: c.ReplayFile + ".lock"})
+	}
+	for i := range roles {
+		canon, err := canonicalPath(roles[i].path)
+		if err != nil {
+			return fmt.Errorf("config: %s: %w", roles[i].name, err)
+		}
+		roles[i].canon = canon
+		if fi, err := os.Stat(roles[i].path); err == nil {
+			roles[i].info = fi
+		}
+	}
+	for i := 0; i < len(roles); i++ {
+		for j := i + 1; j < len(roles); j++ {
+			a, b := roles[i], roles[j]
+			if a.canon == b.canon || (a.info != nil && b.info != nil && os.SameFile(a.info, b.info)) {
+				return fmt.Errorf("config: %s and %s refer to the same file", a.name, b.name)
+			}
+		}
+	}
+	return nil
+}
+
+// canonicalPath resolves p to an absolute path, following symlinks (including
+// dangling symlinks) and normalizing existing ancestor directories.
+func canonicalPath(p string) (string, error) {
+	cur, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
+	}
+	for hops := 0; hops < 40; hops++ {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			return resolved, nil
+		}
+		// If cur itself is a dangling symlink, follow its target.
+		if fi, err := os.Lstat(cur); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+			target, rerr := os.Readlink(cur)
+			if rerr != nil {
+				return "", rerr
+			}
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(filepath.Dir(cur), target)
+			}
+			cur = filepath.Clean(target)
+			continue
+		}
+		// Otherwise resolve the deepest existing ancestor directory and append
+		// the remaining path segments.
+		var tail []string
+		anc := cur
+		for {
+			parent := filepath.Dir(anc)
+			if parent == anc {
+				break
+			}
+			tail = append(tail, filepath.Base(anc))
+			anc = parent
+			if resolved, err := filepath.EvalSymlinks(anc); err == nil {
+				for k := len(tail) - 1; k >= 0; k-- {
+					resolved = filepath.Join(resolved, tail[k])
+				}
+				return filepath.Clean(resolved), nil
+			}
+		}
+		return filepath.Clean(cur), nil
+	}
+	return "", errors.New("too many symbolic links")
 }
 
 // LoadClient reads and validates a client config.
@@ -217,10 +406,33 @@ func LoadClient(path string) (*Client, error) {
 	if c.SOCKS5 == "" {
 		return nil, errors.New("config: socks5 is required")
 	}
+	if err := validateListenAddr(c.SOCKS5); err != nil {
+		return nil, fmt.Errorf("config: socks5: %w", err)
+	}
+	if c.HTTP != "" {
+		if err := validateListenAddr(c.HTTP); err != nil {
+			return nil, fmt.Errorf("config: http: %w", err)
+		}
+		if listenAddrsConflict(c.SOCKS5, c.HTTP) {
+			return nil, fmt.Errorf("config: socks5 (%s) and http (%s) conflict on the same listen address", c.SOCKS5, c.HTTP)
+		}
+	}
+	if c.SOCKS5Auth != nil {
+		if c.SOCKS5Auth.Username == "" || c.SOCKS5Auth.Password == "" {
+			return nil, errors.New("config: socks5_auth requires non-empty username and password")
+		}
+		if len(c.SOCKS5Auth.Username) > 255 || len(c.SOCKS5Auth.Password) > 255 {
+			return nil, errors.New("config: socks5_auth username and password must be at most 255 bytes")
+		}
+		if strings.Contains(c.SOCKS5Auth.Username, ":") {
+			return nil, errors.New("config: socks5_auth.username must not contain ':' (incompatible with HTTP Basic authentication)")
+		}
+	}
 	if len(c.Links) == 0 {
 		return nil, errors.New("config: links is required: get one with protom-server -link")
 	}
-	if _, err := c.Servers(); err != nil {
+	servers, err := c.Servers()
+	if err != nil {
 		return nil, err
 	}
 	switch c.Balance.Mode {
@@ -228,19 +440,17 @@ func LoadClient(path string) (*Client, error) {
 	default:
 		return nil, errors.New(`config: balance.mode must be "site", "random" or "single"`)
 	}
-	if servers, err := c.Servers(); err == nil {
-		if _, err := c.PinIndexes(servers); err != nil {
-			return nil, err
-		}
+	if _, err := c.PinIndexes(servers); err != nil {
+		return nil, err
 	}
-	if c.Balance.Active < 0 {
-		return nil, errors.New("config: balance.active must not be negative")
+	if c.Balance.Active < 0 || c.Balance.Active > maxBalanceActive {
+		return nil, fmt.Errorf("config: balance.active must be between 0 and %d", maxBalanceActive)
 	}
-	if c.IdleReapSec < 0 {
-		return nil, errors.New("config: idle_reap_sec must not be negative")
+	if c.IdleReapSec < 0 || c.IdleReapSec > maxIdleReapSec {
+		return nil, fmt.Errorf("config: idle_reap_sec must be between 0 and %d", maxIdleReapSec)
 	}
-	if c.IdleJunkSec < 0 {
-		return nil, errors.New("config: idle_junk_sec must not be negative")
+	if c.IdleJunkSec < 0 || c.IdleJunkSec > maxIdleJunkSec {
+		return nil, fmt.Errorf("config: idle_junk_sec must be between 0 and %d", maxIdleJunkSec)
 	}
 	if err := c.Rotation.validate(); err != nil {
 		return nil, err
@@ -248,9 +458,75 @@ func LoadClient(path string) (*Client, error) {
 	return &c, nil
 }
 
+func validateListenAddr(addr string) error {
+	_, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return err
+	}
+	p, err := strconv.Atoi(portStr)
+	if err != nil || p < 0 || p > 65535 {
+		return fmt.Errorf("bad port %q", portStr)
+	}
+	return nil
+}
+
+func listenAddrsConflict(a, b string) bool {
+	ha, paStr, errA := net.SplitHostPort(a)
+	hb, pbStr, errB := net.SplitHostPort(b)
+	if errA != nil || errB != nil {
+		return false
+	}
+	pa, errA := strconv.Atoi(paStr)
+	pb, errB := strconv.Atoi(pbStr)
+	if errA != nil || errB != nil || pa == 0 || pb == 0 || pa != pb {
+		return false
+	}
+	normHost := func(h string) (canon string, ip netip.Addr, isIP bool, wildcardAll bool, wildcardV4 bool) {
+		h = strings.TrimSpace(h)
+		if h == "" {
+			return "", netip.Addr{}, false, true, false
+		}
+		if addr, err := netip.ParseAddr(h); err == nil {
+			addr = addr.Unmap().WithZone("")
+			if addr.IsUnspecified() {
+				if addr.Is4() {
+					return addr.String(), addr, true, false, true
+				}
+				return addr.String(), addr, true, true, false
+			}
+			return addr.String(), addr, true, false, false
+		}
+		return strings.ToLower(strings.TrimSuffix(h, ".")), netip.Addr{}, false, false, false
+	}
+	ca, ipa, isIPA, allA, v4A := normHost(ha)
+	cb, ipb, isIPB, allB, v4B := normHost(hb)
+	if allA || allB {
+		return true
+	}
+	if (v4A && (!isIPB || ipb.Is4())) || (v4B && (!isIPA || ipa.Is4())) {
+		return true
+	}
+	return ca == cb
+}
+
 func (r Rotation) validate() error {
 	if r.Bytes < 0 || r.Sec < 0 || r.Streams < 0 || r.HoldMs < 0 || r.GraceSec < 0 {
 		return errors.New("config: rotation values must not be negative")
+	}
+	if r.Bytes > maxRotBytes {
+		return fmt.Errorf("config: rotation.bytes must be at most %d", maxRotBytes)
+	}
+	if r.Sec > maxRotSec {
+		return fmt.Errorf("config: rotation.sec must be at most %d", maxRotSec)
+	}
+	if r.Streams > maxRotStreams {
+		return fmt.Errorf("config: rotation.streams must be at most %d", maxRotStreams)
+	}
+	if r.HoldMs > maxRotHoldMs {
+		return fmt.Errorf("config: rotation.hold_ms must be at most %d", maxRotHoldMs)
+	}
+	if r.GraceSec > maxRotGraceSec {
+		return fmt.Errorf("config: rotation.grace_sec must be at most %d", maxRotGraceSec)
 	}
 	return nil
 }

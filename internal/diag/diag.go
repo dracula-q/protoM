@@ -33,7 +33,9 @@ type Result struct {
 	Connected bool
 	Handshake time.Duration
 	// CutDownload and CutUpload hold the bytes received or sent when a transfer
-	// was cut, or 0 if every size passed.
+	// was cut, or 0 if every size passed. Cut is true if any transfer failed
+	// (including at 0 bytes).
+	Cut                    bool
 	CutDownload, CutUpload int64
 	Throughput             float64 // MiB/s of the largest passed download
 	UDPDirect              bool    // false: datagrams can only use the TCP tunnel
@@ -79,23 +81,29 @@ func Run(t Target, opt Options, out io.Writer) Result {
 	for _, size := range opt.Downloads {
 		got, took, err := transfer(cfg, size, 0, opt.StepTimeout)
 		if err != nil {
+			r.Cut = true
 			r.CutDownload = got
 			fmt.Fprintf(out, "download %s: CUT after %s: %v\n", human(int64(size)), human(got), err)
 			break
 		}
-		r.Throughput = float64(size) / took.Seconds() / (1 << 20)
+		r.Throughput = mibPerSec(size, took)
 		fmt.Fprintf(out, "download %s: ok, %.1f MiB/s\n", human(int64(size)), r.Throughput)
 	}
 	for _, size := range opt.Uploads {
 		got, took, err := transfer(cfg, 0, size, opt.StepTimeout)
 		if err != nil {
+			r.Cut = true
 			r.CutUpload = got
-			fmt.Fprintf(out, "upload %s: CUT after %s: %v\n", human(int64(size)), human(got), err)
+			if got == int64(size) {
+				fmt.Fprintf(out, "upload %s: CUT before server acknowledged all %s: %v\n", human(int64(size)), human(got), err)
+			} else {
+				fmt.Fprintf(out, "upload %s: CUT after %s: %v\n", human(int64(size)), human(got), err)
+			}
 			break
 		}
-		fmt.Fprintf(out, "upload %s: ok, %.1f MiB/s\n", human(int64(size)), float64(size)/took.Seconds()/(1<<20))
+		fmt.Fprintf(out, "upload %s: ok, %.1f MiB/s\n", human(int64(size)), mibPerSec(size, took))
 	}
-	if r.CutDownload > 0 || r.CutUpload > 0 {
+	if r.Cut {
 		fmt.Fprintln(out, "  A connection was cut under load. If this repeats at the same volume, the client")
 		fmt.Fprintln(out, "  learns to rotate below it, which helps many small streams. A single transfer")
 		fmt.Fprintln(out, "  larger than the cut still fails: live streams do not move between connections.")
@@ -228,6 +236,13 @@ func checkUDP(cfg transport.ClientConfig, r *Result, out io.Writer) {
 		}
 		fmt.Fprintf(out, "udp size %d B: upload %d/%d, download %d/%d\n", size, up, attempts, down, attempts)
 	}
+}
+
+func mibPerSec(size int, took time.Duration) float64 {
+	if took <= 0 {
+		took = time.Nanosecond
+	}
+	return float64(size) / took.Seconds() / (1 << 20)
 }
 
 func human(n int64) string {

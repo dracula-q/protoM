@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -24,10 +25,13 @@ const (
 	maxResolved = 1024        // cached domains per association
 	maxLookups  = 16          // lookups in progress per association
 	maxWaiting  = 8           // datagrams held per lookup
+	maxPeers    = 4096        // contacted destinations tracked per association
 )
 
 // exit sends an association's datagrams to their targets from one socket and
 // passes replies back. Domains are resolved here, at the exit.
+//
+// Lock order: mu -> peersMu (peersMu is a leaf lock).
 type exit struct {
 	conn     *net.UDPConn
 	policy   *exitpolicy.Policy
@@ -38,7 +42,11 @@ type exit struct {
 	mu       sync.Mutex
 	resolved map[string]resolvedAddr
 	waiting  map[string][][]byte // datagrams waiting for a name lookup in progress
-	done     chan struct{}
+
+	peersMu sync.Mutex
+	peers   map[netip.AddrPort]struct{}
+
+	done chan struct{}
 }
 
 type resolvedAddr struct {
@@ -55,6 +63,7 @@ func newExit(policy *exitpolicy.Policy, resolve Resolver, toClient func(mux.Addr
 		conn: conn, policy: policy, resolve: resolve, toClient: toClient, done: make(chan struct{}),
 		resolved: make(map[string]resolvedAddr),
 		waiting:  make(map[string][][]byte),
+		peers:    make(map[netip.AddrPort]struct{}),
 	}
 	e.touch()
 	go e.readLoop()
@@ -67,6 +76,41 @@ func (e *exit) idleFor() time.Duration {
 	return time.Since(time.Unix(0, e.active.Load()))
 }
 
+func addrPortOfUDP(u *net.UDPAddr) (netip.AddrPort, bool) {
+	if u == nil || u.Port < 0 || u.Port > 65535 {
+		return netip.AddrPort{}, false
+	}
+	ip, ok := netip.AddrFromSlice(u.IP)
+	if !ok {
+		return netip.AddrPort{}, false
+	}
+	return netip.AddrPortFrom(ip.Unmap().WithZone(""), uint16(u.Port)), true
+}
+
+func (e *exit) rememberPeer(u *net.UDPAddr) {
+	ap, ok := addrPortOfUDP(u)
+	if !ok {
+		return
+	}
+	e.peersMu.Lock()
+	if len(e.peers) >= maxPeers {
+		clear(e.peers)
+	}
+	e.peers[ap] = struct{}{}
+	e.peersMu.Unlock()
+}
+
+func (e *exit) isKnownPeer(u *net.UDPAddr) bool {
+	ap, ok := addrPortOfUDP(u)
+	if !ok {
+		return false
+	}
+	e.peersMu.Lock()
+	_, known := e.peers[ap]
+	e.peersMu.Unlock()
+	return known
+}
+
 func (e *exit) readLoop() {
 	defer close(e.done)
 	buf := make([]byte, maxDatagram)
@@ -75,7 +119,12 @@ func (e *exit) readLoop() {
 		if err != nil {
 			return
 		}
-		e.touch()
+		if e.policy != nil && !e.policy.AllowedIP(src.IP) {
+			continue
+		}
+		if e.isKnownPeer(src) {
+			e.touch()
+		}
 		e.toClient(addrOfUDP(src), buf[:n])
 	}
 }
@@ -127,9 +176,11 @@ func (e *exit) lookup(key string) {
 }
 
 func (e *exit) write(u *net.UDPAddr, payload []byte) {
-	if e.policy.AllowedIP(u.IP) {
-		e.conn.WriteToUDP(payload, u)
+	if u == nil || (e.policy != nil && !e.policy.AllowedIP(u.IP)) {
+		return
 	}
+	e.rememberPeer(u)
+	e.conn.WriteToUDP(payload, u)
 }
 
 func (e *exit) close() {

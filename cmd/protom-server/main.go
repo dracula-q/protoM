@@ -26,6 +26,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -42,6 +43,8 @@ func main() {
 	linkName := flag.String("name", "", "with -link: the server name written into the links, used by client pins")
 	add := flag.String("add-user", "", "add a named user to the users file, then exit")
 	remove := flag.String("remove-user", "", "remove a named user from the users file, then exit")
+	listUsers := flag.Bool("list-users", false, "list configured users without printing keys, then exit")
+	testCfg := flag.Bool("test-config", false, "validate config, secret and users files, then exit")
 	userName := flag.String("user", "", "with -link: print only this named user's link")
 	version := flag.Bool("version", false, "print the version, then exit")
 	flag.Parse()
@@ -55,7 +58,7 @@ func main() {
 			}
 		}
 	})
-	for _, active := range []bool{*version, *initMode, *service, *linkHost != "", *add != "", *remove != ""} {
+	for _, active := range []bool{*version, *initMode, *service, *linkHost != "", *add != "", *remove != "", *listUsers, *testCfg} {
 		if active {
 			modes++
 		}
@@ -96,11 +99,32 @@ func main() {
 			log.Fatal(err)
 		}
 		fmt.Println("updated users file; send SIGHUP to the running protom-server to apply")
+		if *add != "" {
+			fmt.Printf("get link with: protom-server -config %s -link PUBLIC_IP -user %q\n", *cfgPath, *add)
+		}
+		return
+	}
+	if *listUsers {
+		if err := printUsers(os.Stdout, cfg.UsersFile); err != nil {
+			log.Fatal(err)
+		}
 		return
 	}
 	secret, err := config.LoadSecret(cfg.SecretFile)
 	if err != nil {
 		log.Fatalf("loading dialect secret (%s): %v — run with -init to create one", cfg.SecretFile, err)
+	}
+	if *testCfg {
+		users, err := config.LoadNamedUsers(cfg.UsersFile)
+		if err != nil {
+			log.Fatalf("loading users (%s): %v", cfg.UsersFile, err)
+		}
+		if len(users) == 0 {
+			log.Fatalf("users file (%s) has no users; add one before starting the server", cfg.UsersFile)
+		}
+		fmt.Printf("config ok: listen=%s udp=%s epoch=%q users=%d shield=%t\n",
+			cfg.Listen, cfg.UDPListen, cfg.Epoch, len(users), !cfg.NoShield())
+		return
 	}
 	if *linkHost != "" {
 		if err := printLinks(os.Stdout, cfg, secret, *linkHost, *linkName, *userName); err != nil {
@@ -149,16 +173,37 @@ func main() {
 	log.Printf("protoM %s server listening on %s, UDP ports %d-%d (%d users, epoch %q)",
 		transport.Version, cfg.Listen, udpLo, udpHi, len(users), cfg.Epoch)
 
-	sig := make(chan os.Signal, 1)
+	sig := make(chan os.Signal, 2)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(sig)
+	statusSig := make(chan os.Signal, 1)
+	signal.Notify(statusSig, syscall.SIGUSR1)
+	defer signal.Stop(statusSig)
+	shutdownDone := make(chan struct{})
+	var shuttingDown atomic.Bool
 	go func() {
 		for {
 			select {
 			case <-sig:
-				log.Print("shutting down")
-				srv.Close()
+				shuttingDown.Store(true)
+				log.Print("shutting down gracefully (send signal again to force)")
+				go func() {
+					defer close(shutdownDone)
+					srv.Shutdown(5 * time.Second)
+				}()
+				select {
+				case <-shutdownDone:
+				case <-sig:
+					log.Print("forcing shutdown")
+					srv.Close()
+					<-shutdownDone
+				}
 				return
+			case <-statusSig:
+				st := srv.Status()
+				log.Printf("status: conns=%d pending=%d udp=%d users=%d accepts=%d",
+					st.Conns, st.Pending, st.UDPSessions, st.Users, st.Accepts)
+				continue
 			case <-reload:
 			}
 			users, err := config.LoadUsers(cfg.UsersFile)
@@ -174,6 +219,30 @@ func main() {
 	if err := srv.Serve(); err != nil {
 		log.Fatalf("serve: %v", err)
 	}
+	if shuttingDown.Load() {
+		<-shutdownDone
+	}
+}
+
+func printUsers(out io.Writer, path string) error {
+	users, err := config.LoadNamedUsers(path)
+	if err != nil {
+		return err
+	}
+	if len(users) == 0 {
+		_, err = fmt.Fprintln(out, "(no users)")
+		return err
+	}
+	for _, u := range users {
+		name := u.Name
+		if name == "" {
+			name = "(unnamed)"
+		}
+		if _, err := fmt.Fprintf(out, "%s\t%s\n", name, hex.EncodeToString(u.Keys.ID[:])); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func printLinks(out io.Writer, cfg *config.Server, secret [32]byte, host, serverName, userName string) error {
@@ -213,6 +282,10 @@ func linkAddress(public, listen string) (server string, lo, hi int, err error) {
 	if host, port, err := net.SplitHostPort(public); err == nil {
 		if hi > lo {
 			return "", 0, 0, fmt.Errorf("listen is a port range: give only the host, not %s", public)
+		}
+		p, perr := strconv.Atoi(port)
+		if perr != nil || p < 1 || p > 65535 {
+			return "", 0, 0, fmt.Errorf("bad port %q", port)
 		}
 		return net.JoinHostPort(host, port), 0, 0, nil
 	}
@@ -355,6 +428,14 @@ func serviceUnit(cfgPath string) (string, error) {
 // ports below 1024. The service may write only its own folder. A folder under
 // /home or /root keeps those read-only rather than hidden, or the service could
 // not reach its own files.
+func systemdQuote(s string) string {
+	if !strings.ContainsAny(s, " \t\n\"'\\") {
+		return s
+	}
+	r := strings.NewReplacer(`\`, `\\`, `"`, `\"`)
+	return `"` + r.Replace(s) + `"`
+}
+
 func unitText(exe, cfgAbs, user string) string {
 	who := "# Runs as root, but with no root powers except binding ports below 1024.\n"
 	if user != "" {
@@ -365,6 +446,9 @@ func unitText(exe, cfgAbs, user string) string {
 	if dir == "/root" || strings.HasPrefix(dir, "/root/") || strings.HasPrefix(dir, "/home/") {
 		protectHome = "read-only"
 	}
+	qDir := systemdQuote(dir)
+	qExe := systemdQuote(exe)
+	qCfg := systemdQuote(cfgAbs)
 	return fmt.Sprintf(`# protoM server. Save as /etc/systemd/system/protom-server.service, then:
 #   systemctl daemon-reload && systemctl enable --now protom-server
 [Unit]
@@ -388,5 +472,5 @@ PrivateTmp=true
 
 [Install]
 WantedBy=multi-user.target
-`, who, dir, exe, cfgAbs, protectHome, dir)
+`, who, qDir, qExe, qCfg, protectHome, qDir)
 }

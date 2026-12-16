@@ -2,12 +2,22 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
+	"io"
+	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"protom/internal/config"
+	"protom/internal/handshake"
+	"protom/internal/mux"
+	"protom/internal/transport"
 )
 
 func TestLinkAddress(t *testing.T) {
@@ -21,6 +31,8 @@ func TestLinkAddress(t *testing.T) {
 		{"203.0.113.10", "0.0.0.0:20000-20100", "203.0.113.10:20000", 20000, 20100, true},
 		{"2001:db8::1", "[::]:443", "[2001:db8::1]:443", 0, 0, true},
 		{"203.0.113.10:443", "0.0.0.0:20000-20100", "", 0, 0, false},
+		{"203.0.113.10:abc", "0.0.0.0:443", "", 0, 0, false},
+		{"203.0.113.10:0", "0.0.0.0:443", "", 0, 0, false},
 		{"203.0.113.10", "0.0.0.0:0", "", 0, 0, false},
 	} {
 		server, lo, hi, err := linkAddress(c.public, c.listen)
@@ -109,6 +121,220 @@ func TestUnitText(t *testing.T) {
 		if !strings.Contains(opt, want) {
 			t.Errorf("user unit lacks %q:\n%s", want, opt)
 		}
+	}
+	spaced := unitText("/home/alice/my protoM/protom-server", "/home/alice/my protoM/server.json", "alice")
+	for _, want := range []string{
+		`WorkingDirectory="/home/alice/my protoM"`,
+		`ExecStart="/home/alice/my protoM/protom-server" -config "/home/alice/my protoM/server.json"`,
+		`ReadWritePaths="/home/alice/my protoM"`,
+	} {
+		if !strings.Contains(spaced, want) {
+			t.Errorf("spaced unit lacks %q:\n%s", want, spaced)
+		}
+	}
+}
+
+func TestPrintUsers(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "server.json")
+	if err := initFiles(cfgPath); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	if err := printUsers(&buf, filepath.Join(dir, "users.json")); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	if !strings.HasPrefix(out, "default\t") {
+		t.Fatalf("unexpected printUsers output: %q", out)
+	}
+}
+
+// Regression for BUG-03 & TEST-03: real protom-server process handling SIGTERM
+// gracefully with an active stream, refusing new connections while draining,
+// exiting with code 0 and without spurious accept errors; plus forced shutdown
+// on a second SIGTERM.
+func TestRealServerGracefulShutdownProcess(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "protom-server")
+	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
+		t.Fatalf("build protom-server: %v\n%s", err, out)
+	}
+
+	// Reserve a free loopback port.
+	probeLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvAddr := probeLn.Addr().String()
+	probeLn.Close()
+
+	cfgPath := filepath.Join(dir, "server.json")
+	if err := initFiles(cfgPath); err != nil {
+		t.Fatal(err)
+	}
+	cfgJSON, _ := json.Marshal(map[string]any{
+		"listen":        srvAddr,
+		"epoch":         "graceful-test",
+		"allow_private": true,
+	})
+	if err := os.WriteFile(cfgPath, cfgJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Check -test-config passes on valid config and fails on replay_file == users.json (BUG-01).
+	if out, err := exec.Command(bin, "-config", cfgPath, "-test-config").CombinedOutput(); err != nil {
+		t.Fatalf("-test-config failed on valid config: %v\n%s", err, out)
+	}
+	badCfgPath := filepath.Join(dir, "bad.json")
+	badJSON, _ := json.Marshal(map[string]any{
+		"listen":      srvAddr,
+		"epoch":       "graceful-test",
+		"replay_file": "users.json",
+	})
+	os.WriteFile(badCfgPath, badJSON, 0o600)
+	usersBefore, _ := os.ReadFile(filepath.Join(dir, "users.json"))
+	if _, err := exec.Command(bin, "-config", badCfgPath, "-test-config").CombinedOutput(); err == nil {
+		t.Fatal("-test-config accepted replay_file == users.json")
+	}
+	if _, err := exec.Command(bin, "-config", badCfgPath).CombinedOutput(); err == nil {
+		t.Fatal("server started with replay_file == users.json")
+	}
+	usersAfter, _ := os.ReadFile(filepath.Join(dir, "users.json"))
+	if !bytes.Equal(usersBefore, usersAfter) {
+		t.Fatal("users.json was modified despite file conflict")
+	}
+
+	// Start a local echo backend.
+	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer echoLn.Close()
+	go func() {
+		for {
+			c, err := echoLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) { defer c.Close(); io.Copy(c, c) }(c)
+		}
+	}()
+	echoHost, echoPortStr, _ := net.SplitHostPort(echoLn.Addr().String())
+	echoPort, _ := strconv.Atoi(echoPortStr)
+
+	secret, _ := config.LoadSecret(filepath.Join(dir, "dialect.secret"))
+	users, _ := config.LoadUsers(filepath.Join(dir, "users.json"))
+
+	// Launch real server process.
+	var stderr bytes.Buffer
+	cmd := exec.Command(bin, "-config", cfgPath)
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	// Wait until listening.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		c, err := net.DialTimeout("tcp", srvAddr, 100*time.Millisecond)
+		if err == nil {
+			c.Close()
+			break
+		}
+		if time.Now().After(deadline) {
+			cmd.Process.Kill()
+			t.Fatalf("server did not start: %s", stderr.String())
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	cli := transport.NewClient(transport.ClientConfig{
+		Server:        srvAddr,
+		User:          handshake.User{ID: users[0].ID, PSK: users[0].PSK},
+		DialectSecret: secret,
+		Epoch:         "graceful-test",
+		NoShield:      true,
+	})
+	defer cli.Close()
+	st, err := cli.Open(mux.Addr{ATYP: 1, Host: echoHost, Port: uint16(echoPort)}, nil)
+	if err != nil {
+		cmd.Process.Kill()
+		t.Fatalf("Open: %v", err)
+	}
+	// Send SIGTERM while stream is still alive.
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(150 * time.Millisecond)
+
+	// New TCP connections must no longer be accepted.
+	if c, err := net.DialTimeout("tcp", srvAddr, 200*time.Millisecond); err == nil {
+		c.Close()
+		cmd.Process.Kill()
+		t.Fatal("server still accepting connections after SIGTERM")
+	}
+
+	// Active stream must still finish its echo cleanly during grace window!
+	if _, err := st.Write([]byte("still-alive")); err != nil {
+		cmd.Process.Kill()
+		t.Fatalf("active stream write failed during graceful drain: %v", err)
+	}
+	buf := make([]byte, 11)
+	if _, err := io.ReadFull(st, buf); err != nil || string(buf) != "still-alive" {
+		cmd.Process.Kill()
+		t.Fatalf("active stream read failed during graceful drain: %q, %v", buf, err)
+	}
+	st.Close()
+
+	// Process must exit cleanly with code 0 and no spurious accept errors.
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("server exited with error after graceful SIGTERM: %v\nlogs:\n%s", err, stderr.String())
+	}
+	if strings.Contains(stderr.String(), "use of closed network connection") || strings.Contains(stderr.String(), "serve:") {
+		t.Fatalf("spurious shutdown error in server logs:\n%s", stderr.String())
+	}
+
+	// Second check: two SIGTERMs force immediate exit while a stream is held open.
+	stderr.Reset()
+	cmd2 := exec.Command(bin, "-config", cfgPath)
+	cmd2.Stderr = &stderr
+	if err := cmd2.Start(); err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for {
+		c, err := net.DialTimeout("tcp", srvAddr, 100*time.Millisecond)
+		if err == nil {
+			c.Close()
+			break
+		}
+		if time.Now().After(deadline) {
+			cmd2.Process.Kill()
+			t.Fatalf("second server did not start: %s", stderr.String())
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	cli2 := transport.NewClient(transport.ClientConfig{
+		Server:        srvAddr,
+		User:          handshake.User{ID: users[0].ID, PSK: users[0].PSK},
+		DialectSecret: secret,
+		Epoch:         "graceful-test",
+		NoShield:      true,
+	})
+	defer cli2.Close()
+	if _, err := cli2.Open(mux.Addr{ATYP: 1, Host: echoHost, Port: uint16(echoPort)}, nil); err != nil {
+		cmd2.Process.Kill()
+		t.Fatal(err)
+	}
+	startForce := time.Now()
+	cmd2.Process.Signal(syscall.SIGTERM)
+	time.Sleep(150 * time.Millisecond)
+	cmd2.Process.Signal(syscall.SIGTERM)
+	if err := cmd2.Wait(); err != nil {
+		t.Fatalf("forced shutdown exited with error: %v\nlogs:\n%s", err, stderr.String())
+	}
+	if time.Since(startForce) > 2*time.Second {
+		t.Fatalf("second SIGTERM did not force immediate shutdown: took %v", time.Since(startForce))
 	}
 }
 

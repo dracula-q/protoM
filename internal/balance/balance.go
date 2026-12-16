@@ -23,12 +23,13 @@
 package balance
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"net"
+	"net/netip"
 	"sort"
 	"strings"
 	"sync"
@@ -79,13 +80,46 @@ type Backend interface {
 	Close()
 }
 
+// ContextBackend is optionally implemented by backends that support canceling
+// an in-flight Open when hedging selects a faster server.
+type ContextBackend interface {
+	OpenContext(ctx context.Context, a mux.Addr, first []byte) (*mux.Stream, error)
+}
+
 // FromClient adapts a transport client.
 func FromClient(c *transport.Client) Backend { return clientBackend{c} }
 
 type clientBackend struct{ *transport.Client }
 
+func (c clientBackend) OpenContext(ctx context.Context, a mux.Addr, first []byte) (*mux.Stream, error) {
+	return c.Client.OpenContext(ctx, a, first)
+}
+
 func (c clientBackend) DialUDP(recv func(mux.Addr, []byte), reportLoss bool) (Datagrams, error) {
 	return c.Client.DialUDP(recv, reportLoss)
+}
+
+// ServerStatus describes one backend's health in the balancer.
+type ServerStatus struct {
+	Index    int
+	Failures int
+	Cooling  bool
+}
+
+// Status returns a snapshot of every backend's failure/cooldown state.
+func (b *Balancer) Status() []ServerStatus {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	now := b.now()
+	out := make([]ServerStatus, len(b.servers))
+	for i, s := range b.servers {
+		out[i] = ServerStatus{
+			Index:    s.id,
+			Failures: s.failures,
+			Cooling:  s.downTill.After(now),
+		}
+	}
+	return out
 }
 
 // Options configures a balancer.
@@ -103,6 +137,9 @@ type Options struct {
 var ErrNoServers = errors.New("balance: no servers configured")
 
 // Balancer routes streams and datagrams to backends.
+//
+// Lock order: Balancer.mu is a leaf lock with respect to backends (never hold
+// Balancer.mu across Backend.Open, Backend.DialUDP, or Backend.Close).
 type Balancer struct {
 	opt     Options
 	servers []*server // in configured order
@@ -153,7 +190,17 @@ func New(backends []Backend, opt Options) (*Balancer, error) {
 		if idx < 0 || idx >= len(b.servers) {
 			return nil, fmt.Errorf("balance: pin %q points to server %d of %d", site, idx+1, len(b.servers))
 		}
-		b.pins[normalizeHost(site)] = b.servers[idx]
+		norm := normalizeHost(site)
+		if norm == "" {
+			return nil, errors.New("balance: pin has an empty site")
+		}
+		if prev, dup := b.pins[norm]; dup {
+			if prev != b.servers[idx] {
+				return nil, fmt.Errorf("balance: conflicting pins for %q", norm)
+			}
+			return nil, fmt.Errorf("balance: duplicate pin for %q", norm)
+		}
+		b.pins[norm] = b.servers[idx]
 	}
 	return b, nil
 }
@@ -172,7 +219,14 @@ func randPerm(n int) []int {
 	return p
 }
 
-func normalizeHost(h string) string { return strings.ToLower(strings.TrimSuffix(h, ".")) }
+func normalizeHost(h string) string {
+	h = strings.TrimSpace(h)
+	trimmed := strings.TrimSuffix(strings.TrimPrefix(h, "["), "]")
+	if ip, err := netip.ParseAddr(trimmed); err == nil {
+		return ip.Unmap().WithZone("").String()
+	}
+	return strings.ToLower(strings.TrimSuffix(h, "."))
+}
 
 // pinned returns the server a host is pinned to: by the host itself, or by its
 // closest pinned parent domain, so pinning a site covers its subdomains.
@@ -181,8 +235,11 @@ func (b *Balancer) pinned(host string) *server {
 		return nil
 	}
 	host = normalizeHost(host)
-	if s, ok := b.pins[host]; ok || net.ParseIP(host) != nil {
+	if s, ok := b.pins[host]; ok {
 		return s
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return nil
 	}
 	for {
 		_, parent, found := strings.Cut(host, ".")
@@ -202,7 +259,7 @@ func (b *Balancer) pinned(host string) *server {
 // share a server, or that a site spans two. An IP address is its own key.
 func SiteKey(host string) string {
 	host = normalizeHost(host)
-	if net.ParseIP(host) != nil {
+	if _, err := netip.ParseAddr(host); err == nil {
 		return host
 	}
 	labels := strings.Split(host, ".")
@@ -375,6 +432,8 @@ func (b *Balancer) open(a mux.Addr, first []byte) (*mux.Stream, error) {
 		st  *mux.Stream
 		err error
 	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	results := make(chan result, len(cands))
 	next, pending := 0, 0
 	launch := func() bool {
@@ -385,9 +444,17 @@ func (b *Balancer) open(a mux.Addr, first []byte) (*mux.Stream, error) {
 		next++
 		pending++
 		go func() {
-			st, err := s.Open(a, first)
+			var st *mux.Stream
+			var err error
+			if cb, ok := s.Backend.(ContextBackend); ok {
+				st, err = cb.OpenContext(ctx, a, first)
+			} else {
+				st, err = s.Open(a, first)
+			}
 			if err != nil {
-				b.fail(s)
+				if ctx.Err() == nil {
+					b.fail(s)
+				}
 			} else {
 				b.ok(s)
 			}
@@ -404,6 +471,7 @@ func (b *Balancer) open(a mux.Addr, first []byte) (*mux.Stream, error) {
 		case r := <-results:
 			pending--
 			if r.err == nil {
+				cancel()
 				go func(n int) { // reset whatever else still answers
 					for ; n > 0; n-- {
 						if r := <-results; r.st != nil {
@@ -463,18 +531,38 @@ const (
 // One association opens at once, so that a client with no reachable server
 // learns it here.
 func (b *Balancer) DialUDP(recv func(src mux.Addr, payload []byte)) (Datagrams, error) {
-	d, s, err := b.dialUDP(b.candidates(""), recv)
+	cands := b.candidates("")
+	d, s, err := b.dialUDP(cands, recv)
+	if err != nil && len(b.pins) > 0 {
+		// If the default candidate(s) failed (e.g. single mode with failover off),
+		// still allow UDP ASSOCIATE if a pinned server is reachable.
+		tried := make(map[*server]bool, len(cands))
+		for _, c := range cands {
+			tried[c] = true
+		}
+		var pinnedCands []*server
+		for _, ps := range b.pins {
+			if !tried[ps] {
+				tried[ps] = true
+				pinnedCands = append(pinnedCands, ps)
+			}
+		}
+		if len(pinnedCands) > 0 {
+			d, s, err = b.dialUDP(pinnedCands, recv)
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
+	entry := &assocEntry{d: d}
 	r := &udpRouter{
 		b: b, recv: recv, done: make(chan struct{}),
-		assocs:   map[*server]Datagrams{s: d},
+		assocs:   map[*server]*assocEntry{s: entry},
 		opening:  map[*server][]queued{},
 		failedAt: map[*server]time.Time{},
 		routes:   map[string]*server{},
 	}
-	r.watch(d, s)
+	r.watch(entry, s)
 	return r, nil
 }
 
@@ -483,6 +571,21 @@ type queued struct {
 	payload []byte
 }
 
+type assocEntry struct {
+	d      Datagrams
+	sendMu sync.Mutex
+}
+
+func (e *assocEntry) send(dst mux.Addr, payload []byte) error {
+	e.sendMu.Lock()
+	defer e.sendMu.Unlock()
+	return e.d.Send(dst, payload)
+}
+
+// udpRouter routes datagrams across multiple per-server associations.
+//
+// Lock order: udpRouter.mu -> Balancer.mu (never reverse). Never hold
+// udpRouter.mu while acquiring assocEntry.sendMu or calling Datagrams.Send/Close.
 type udpRouter struct {
 	b    *Balancer
 	recv func(mux.Addr, []byte)
@@ -490,10 +593,10 @@ type udpRouter struct {
 
 	mu       sync.Mutex
 	closed   bool
-	assocs   map[*server]Datagrams // open associations
-	opening  map[*server][]queued  // associations being opened, with waiting datagrams
-	failedAt map[*server]time.Time // last failure, to space out retries
-	routes   map[string]*server    // destination -> its server
+	assocs   map[*server]*assocEntry // open associations
+	opening  map[*server][]queued    // associations being opened, with waiting datagrams
+	failedAt map[*server]time.Time   // last failure, to space out retries
+	routes   map[string]*server      // destination -> its server
 }
 
 var (
@@ -511,9 +614,9 @@ func (r *udpRouter) Send(dst mux.Addr, payload []byte) error {
 		return errClosed
 	}
 	if s, ok := r.routes[key]; ok {
-		if d := r.assocs[s]; d != nil {
+		if e := r.assocs[s]; e != nil {
 			r.mu.Unlock()
-			return d.Send(dst, payload)
+			return e.send(dst, payload)
 		}
 		if _, ok := r.opening[s]; ok {
 			r.enqueueLocked(s, dst, payload)
@@ -530,10 +633,10 @@ func (r *udpRouter) Send(dst mux.Addr, payload []byte) error {
 	}
 	now := r.b.now()
 	for _, s := range cands {
-		if d := r.assocs[s]; d != nil {
+		if e := r.assocs[s]; e != nil {
 			r.routeLocked(key, s)
 			r.mu.Unlock()
-			return d.Send(dst, payload)
+			return e.send(dst, payload)
 		}
 		if _, ok := r.opening[s]; ok {
 			r.routeLocked(key, s)
@@ -602,12 +705,17 @@ func (r *udpRouter) open(s *server) {
 		}
 		return
 	}
-	r.assocs[s] = d
+	entry := &assocEntry{d: d}
+	// Hold sendMu before publishing so queued datagrams leave in order before
+	// any subsequent Send() call can overtake them.
+	entry.sendMu.Lock()
+	r.assocs[s] = entry
 	r.mu.Unlock()
-	r.watch(d, s)
+	r.watch(entry, s)
 	for _, m := range q {
-		d.Send(m.dst, m.payload)
+		entry.d.Send(m.dst, m.payload)
 	}
+	entry.sendMu.Unlock()
 }
 
 // forgetLocked drops the routes to a server, so its destinations choose again.
@@ -620,18 +728,18 @@ func (r *udpRouter) forgetLocked(s *server) {
 }
 
 // watch waits for an association to lose its server.
-func (r *udpRouter) watch(d Datagrams, s *server) {
+func (r *udpRouter) watch(e *assocEntry, s *server) {
 	go func() {
 		select {
 		case <-r.done:
 			return
-		case <-d.Lost():
+		case <-e.d.Lost():
 		}
-		d.Close()
+		e.d.Close()
 		r.b.fail(s)
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		if r.closed || r.assocs[s] != d {
+		if r.closed || r.assocs[s] != e {
 			return
 		}
 		delete(r.assocs, s)
@@ -654,8 +762,8 @@ func (r *udpRouter) Close() error {
 	assocs := r.assocs
 	r.assocs = nil
 	r.mu.Unlock()
-	for _, d := range assocs {
-		d.Close()
+	for _, e := range assocs {
+		e.d.Close()
 	}
 	return nil
 }

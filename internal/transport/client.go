@@ -1,12 +1,14 @@
 package transport
 
 import (
+	"context"
 	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
 	mrand "math/rand/v2"
 	"net"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -67,21 +69,81 @@ type ClientConfig struct {
 // best available connection, creating a new one when the pool is
 // exhausted or draining, and spreads streams so that no connection
 // multiplexes more than the rotation cap.
+//
+// Lock order: Client.mu must not be held across network dials or mux.Conn.Open
+// / Close calls (snapshot or remove pool entries under mu, then operate outside).
 type Client struct {
 	cfg    ClientConfig
 	src    *dialectSource
 	cutoff cutoffTracker
 
-	mu     sync.Mutex
-	closed bool
-	pool   []*poolEntry
+	closeCtx    context.Context
+	closeCancel context.CancelFunc
+
+	mu      sync.Mutex
+	closed  bool
+	pool    []*poolEntry
+	flights []*dialFlight // connections being opened
+	peerCap int           // the server's stream cap, once a connection revealed it
+}
+
+// dialFlight is one connection being opened. Waiters share it only up to the
+// number of streams a fresh connection is guaranteed to carry, so a burst
+// larger than that opens further connections in parallel instead of failing
+// on the stream cap.
+type dialFlight struct {
+	done  chan struct{}
+	entry *poolEntry
+	err   error
+	slots int // waiters this flight can still take
+}
+
+// streamsPerConn is the least number of streams a new connection carries: the
+// configured cap, or the dialect's lower bound for it, lowered to the server's
+// own cap once a connection revealed it (server.json may override it). The
+// caller holds c.mu.
+func (c *Client) streamsPerConn() int {
+	n := c.cfg.RotStreams
+	if n <= 0 {
+		n = c.src.current(time.Now()).RotStreams.Lo
+	}
+	for _, e := range c.pool {
+		c.peerCap = max(c.peerCap, e.conn.PeerStreamCap())
+	}
+	if c.peerCap > 0 {
+		n = min(n, c.peerCap)
+	}
+	return max(1, n)
 }
 
 type poolEntry struct {
 	conn     *mux.Conn
 	d        *dialect.Dialect
 	session  *handshake.Session
+	remoteIP string
 	lastUsed time.Time
+}
+
+// ClientStatus is a snapshot of a client's pool state for runtime diagnostics.
+type ClientStatus struct {
+	PoolConns     int
+	ActiveStreams int
+	CutoffLimit   int
+}
+
+// Status returns a snapshot of the client's connection pool.
+func (c *Client) Status() ClientStatus {
+	c.mu.Lock()
+	var st ClientStatus
+	for _, e := range c.pool {
+		if !isDead(e.conn) {
+			st.PoolConns++
+			st.ActiveStreams += e.conn.Stats().Streams
+		}
+	}
+	c.mu.Unlock()
+	st.CutoffLimit = c.CutoffLimit()
+	return st
 }
 
 // NewClient derives the dialect and prepares the pool.
@@ -92,9 +154,12 @@ func NewClient(cfg ClientConfig) *Client {
 	if cfg.ConnectTimeout <= 0 {
 		cfg.ConnectTimeout = 10 * time.Second
 	}
+	closeCtx, closeCancel := context.WithCancel(context.Background())
 	c := &Client{
-		cfg: cfg,
-		src: newDialectSource(cfg.DialectSecret, cfg.Epoch, cfg.EpochDays, cfg.NoShield),
+		cfg:         cfg,
+		src:         newDialectSource(cfg.DialectSecret, cfg.Epoch, cfg.EpochDays, cfg.NoShield),
+		closeCtx:    closeCtx,
+		closeCancel: closeCancel,
 	}
 	go c.maintain()
 	return c
@@ -102,6 +167,7 @@ func NewClient(cfg ClientConfig) *Client {
 
 // Close tears down every connection; Dial fails afterwards.
 func (c *Client) Close() {
+	c.closeCancel()
 	c.mu.Lock()
 	c.closed = true
 	pool := c.pool
@@ -121,9 +187,14 @@ func (c *Client) Dial(a mux.Addr) (*mux.Stream, error) { return c.DialWith(a, ni
 // DialWith opens a stream that carries first in the same write as its OPEN (see
 // mux.Conn.OpenWith).
 func (c *Client) DialWith(a mux.Addr, first []byte) (*mux.Stream, error) {
+	return c.DialWithContext(context.Background(), a, first)
+}
+
+// DialWithContext is DialWith bound to ctx.
+func (c *Client) DialWithContext(ctx context.Context, a mux.Addr, first []byte) (*mux.Stream, error) {
 	var last error
 	for i := 0; i < maxDialAttempts; i++ {
-		e, err := c.entry()
+		e, err := c.entry(ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -170,8 +241,14 @@ func (c *Client) watchDeath(mc *mux.Conn) {
 // CutoffLimit returns the rotation limit learned from repeated cuts, or 0.
 func (c *Client) CutoffLimit() int { return c.cutoff.current(time.Now()) }
 
-// maxOpenAttempts bounds how often Open retries on another connection.
-const maxOpenAttempts = 3
+// maxOpenAttempts bounds how often Open retries after a connection died under
+// it; maxGoAwayRetries how often after a server refused a stream as "going
+// away" (rotation, shutdown, or a server cap lower than ours). Every such round
+// still places streams, so it converges.
+const (
+	maxOpenAttempts  = 3
+	maxGoAwayRetries = 8
+)
 
 // Open opens a stream carrying first, which may be empty, and waits for the
 // server's answer. If the connection dies before the answer, nothing has come
@@ -180,15 +257,28 @@ const maxOpenAttempts = 3
 // could not be used. A target's own refusal is not an error here: the stream is
 // returned and its WaitReady reports the refusal.
 func (c *Client) Open(a mux.Addr, first []byte) (*mux.Stream, error) {
+	return c.OpenContext(context.Background(), a, first)
+}
+
+// OpenContext is Open bound to ctx: canceling ctx stops waiting and resets any
+// stream whose OPEN is still in flight.
+func (c *Client) OpenContext(ctx context.Context, a mux.Addr, first []byte) (*mux.Stream, error) {
 	var last error
-	for i := 0; i < maxOpenAttempts; i++ {
-		st, err := c.DialWith(a, first)
+	for deaths, refusals := 0, 0; deaths < maxOpenAttempts && refusals < maxGoAwayRetries; {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		st, err := c.DialWithContext(ctx, a, first)
 		if err != nil {
 			return nil, err
 		}
-		err = st.WaitReady()
+		err = waitReadyContext(ctx, st)
 		if err == nil {
 			return st, nil
+		}
+		if ctx.Err() != nil {
+			st.Reset()
+			return nil, ctx.Err()
 		}
 		dying := false
 		select {
@@ -196,7 +286,12 @@ func (c *Client) Open(a mux.Addr, first []byte) (*mux.Stream, error) {
 			dying = true
 		default:
 		}
-		if !dying && !errors.Is(err, mux.ErrGoingAway) {
+		switch {
+		case dying:
+			deaths++
+		case errors.Is(err, mux.ErrGoingAway):
+			refusals++
+		default:
 			return st, nil
 		}
 		st.Reset()
@@ -205,8 +300,25 @@ func (c *Client) Open(a mux.Addr, first []byte) (*mux.Stream, error) {
 	return nil, last
 }
 
-// entry returns the least loaded live connection, opening one if there is none.
-func (c *Client) entry() (*poolEntry, error) {
+func waitReadyContext(ctx context.Context, st *mux.Stream) error {
+	if ctx.Done() == nil {
+		return st.WaitReady()
+	}
+	done := make(chan error, 1)
+	go func() { done <- st.WaitReady() }()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		st.Reset()
+		return ctx.Err()
+	}
+}
+
+// entry returns the least loaded live connection, coalescing concurrent dials
+// when the pool has no usable connection so a burst of requests does not open
+// a storm of parallel handshakes.
+func (c *Client) entry(ctx context.Context) (*poolEntry, error) {
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
@@ -214,10 +326,14 @@ func (c *Client) entry() (*poolEntry, error) {
 	}
 	var best *poolEntry
 	bestStreams := 0
+	perConn := c.streamsPerConn()
 	for _, e := range c.pool {
 		st := e.conn.Stats()
 		if st.Draining || isDead(e.conn) {
 			continue
+		}
+		if c.peerCap > 0 && st.Opened >= perConn {
+			continue // the server would refuse it: its cap is known now
 		}
 		if best == nil || st.Streams < bestStreams {
 			best, bestStreams = e, st.Streams
@@ -228,20 +344,42 @@ func (c *Client) entry() (*poolEntry, error) {
 		c.mu.Unlock()
 		return best, nil
 	}
+	var f *dialFlight
+	for _, cand := range c.flights {
+		if cand.slots > 0 {
+			f = cand
+			break
+		}
+	}
+	if f == nil {
+		f = &dialFlight{done: make(chan struct{}), slots: perConn}
+		c.flights = append(c.flights, f)
+		go func() {
+			e, err := c.connect(c.closeCtx)
+			c.mu.Lock()
+			if err == nil {
+				if c.closed {
+					e.conn.Close()
+					e, err = nil, ErrClosed
+				} else {
+					c.pool = append(c.pool, e)
+				}
+			}
+			f.entry, f.err = e, err
+			c.flights = slices.DeleteFunc(c.flights, func(x *dialFlight) bool { return x == f })
+			close(f.done)
+			c.mu.Unlock()
+		}()
+	}
+	f.slots--
 	c.mu.Unlock()
 
-	e, err := c.connect()
-	if err != nil {
-		return nil, err
+	select {
+	case <-f.done:
+		return f.entry, f.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.closed {
-		e.conn.Close()
-		return nil, ErrClosed
-	}
-	c.pool = append(c.pool, e)
-	return e, nil
 }
 
 // DialUDP starts a datagram association. Replies go to recv; its payload is
@@ -250,26 +388,50 @@ func (c *Client) entry() (*poolEntry, error) {
 // a lost path ends the association (see udp.ClientConfig.ReportLoss) instead of
 // moving it into the tunnel.
 func (c *Client) DialUDP(recv func(src mux.Addr, payload []byte), reportLoss bool) (*udp.Assoc, error) {
-	e, err := c.entry()
-	if err != nil {
-		return nil, err
-	}
+	var e *poolEntry
 	var id [8]byte
-	if _, err := rand.Read(id[:]); err != nil {
-		return nil, err
-	}
-	var host string
 	var lo, hi uint16
-	if !c.cfg.DisableUDP {
-		if lo, hi, err = e.conn.BindUDP(id, c.cfg.ConnectTimeout); err != nil {
+	var lastErr error
+	for attempt := 0; attempt < maxDialAttempts; attempt++ {
+		var err error
+		e, err = c.entry(c.closeCtx)
+		if err != nil {
 			return nil, err
 		}
-		if lo != 0 {
+		if _, err = rand.Read(id[:]); err != nil {
+			return nil, err
+		}
+		if c.cfg.DisableUDP {
+			lastErr = nil
+			break
+		}
+		lo, hi, err = e.conn.BindUDP(id, c.cfg.ConnectTimeout)
+		if err == nil {
+			lastErr = nil
+			break
+		}
+		lastErr = err
+		if !errors.Is(err, mux.ErrClosed) && !errors.Is(err, mux.ErrGoingAway) {
+			return nil, err
+		}
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+
+	var host string
+	if !c.cfg.DisableUDP && lo != 0 {
+		switch {
+		case c.cfg.UDPHost != "":
+			host = c.cfg.UDPHost
+		case len(c.cfg.Entries) == 0 && e.remoteIP != "":
+			// Match the IP family and address TCP actually reached so dual-stack
+			// DNS names do not pick IPv6 for an IPv4-only server (or vice versa).
+			host = e.remoteIP
+		default:
+			var err error
 			if host, _, err = net.SplitHostPort(c.cfg.Server); err != nil {
 				return nil, err
-			}
-			if c.cfg.UDPHost != "" {
-				host = c.cfg.UDPHost
 			}
 		}
 	}
@@ -281,12 +443,12 @@ func (c *Client) DialUDP(recv func(src mux.Addr, payload []byte), reportLoss boo
 		Keys:       e.session.UDPKeys(id),
 		Recv:       recv,
 		ReportLoss: reportLoss,
-		OpenTunnel: func() (io.ReadWriteCloser, error) {
-			st, err := c.Open(udp.TunnelAddr(), nil)
+		OpenTunnelContext: func(ctx context.Context) (io.ReadWriteCloser, error) {
+			st, err := c.OpenContext(ctx, udp.TunnelAddr(), nil)
 			if err != nil {
 				return nil, err
 			}
-			if err := st.WaitReady(); err != nil {
+			if err := waitReadyContext(ctx, st); err != nil {
 				st.Reset()
 				return nil, err
 			}
@@ -319,13 +481,17 @@ func (c *Client) serverAddr() string {
 
 // dialPath connects to the server directly or through a random working entry.
 // Entries forward to a fixed exit, so the port range does not apply to them.
-func (c *Client) dialPath() (net.Conn, error) {
+func (c *Client) dialPath(ctx context.Context) (net.Conn, error) {
+	dialer := net.Dialer{Timeout: c.cfg.ConnectTimeout}
 	if len(c.cfg.Entries) == 0 {
-		return net.DialTimeout("tcp", c.serverAddr(), c.cfg.ConnectTimeout)
+		return dialer.DialContext(ctx, "tcp", c.serverAddr())
 	}
 	var last error
 	for _, i := range mrand.Perm(len(c.cfg.Entries)) {
-		conn, err := net.DialTimeout("tcp", c.cfg.Entries[i], c.cfg.ConnectTimeout)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		conn, err := dialer.DialContext(ctx, "tcp", c.cfg.Entries[i])
 		if err == nil {
 			return conn, nil
 		}
@@ -336,11 +502,13 @@ func (c *Client) dialPath() (net.Conn, error) {
 
 // connect performs the TCP dial and the two-flight handshake and wraps
 // the result in a mux client connection.
-func (c *Client) connect() (*poolEntry, error) {
-	conn, err := c.dialPath()
+func (c *Client) connect(ctx context.Context) (*poolEntry, error) {
+	conn, err := c.dialPath(ctx)
 	if err != nil {
 		return nil, err
 	}
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stop()
 	conn.SetDeadline(time.Now().Add(c.cfg.ConnectTimeout))
 
 	d := c.src.current(time.Now())
@@ -364,6 +532,7 @@ func (c *Client) connect() (*poolEntry, error) {
 			session, used, ferr := handshake.ClientFinish(d, c.cfg.User, init, buf)
 			if ferr == nil {
 				conn.SetDeadline(time.Time{})
+				stop()
 				return c.wrap(withLeftover(conn, buf[used:]), session, d)
 			}
 			if !errors.Is(ferr, handshake.ErrIncomplete) {
@@ -373,6 +542,9 @@ func (c *Client) connect() (*poolEntry, error) {
 		}
 		if err != nil {
 			conn.Close()
+			if ctx.Err() != nil {
+				return nil, ErrClosed
+			}
 			var ne net.Error
 			if errors.As(err, &ne) && ne.Timeout() {
 				// The server is silent about every failure, so hint at
@@ -414,7 +586,11 @@ func (c *Client) wrap(conn net.Conn, session *handshake.Session, d *dialect.Dial
 	mc := mux.New(mux.Client, conn, w, r, p, opt)
 	mc.Start()
 	go c.watchDeath(mc)
-	return &poolEntry{conn: mc, d: d, session: session, lastUsed: time.Now()}, nil
+	var remoteIP string
+	if ta, ok := conn.RemoteAddr().(*net.TCPAddr); ok && ta.IP != nil {
+		remoteIP = ta.IP.String()
+	}
+	return &poolEntry{conn: mc, d: d, session: session, remoteIP: remoteIP, lastUsed: time.Now()}, nil
 }
 
 // maintain runs the background housekeeping loop: drop dead entries,

@@ -11,9 +11,9 @@ func TestAllowed(t *testing.T) {
 	p := New(false)
 	for _, s := range []string{
 		"127.0.0.1", "127.1.2.3", "10.0.0.1", "172.16.0.1", "172.31.255.255", "192.168.1.1",
-		"169.254.169.254", "100.64.0.1", "0.0.0.0", "224.0.0.1", "255.255.255.255",
-		"::1", "::", "fe80::1", "fc00::1", "fd12::1", "ff02::1", "::ffff:127.0.0.1", "::ffff:10.0.0.1",
-		"64:ff9b::7f00:1",
+		"169.254.169.254", "100.64.0.1", "0.0.0.0", "192.88.99.1", "224.0.0.1", "255.255.255.255",
+		"::1", "::", "fe80::1", "fec0::1", "fc00::1", "fd12::1", "ff02::1", "::ffff:127.0.0.1", "::ffff:10.0.0.1",
+		"64:ff9b::7f00:1", "64:ff9b:1::1",
 	} {
 		if p.Allowed(netip.MustParseAddr(s)) {
 			t.Errorf("%s allowed", s)
@@ -24,8 +24,11 @@ func TestAllowed(t *testing.T) {
 			t.Errorf("%s refused", s)
 		}
 	}
-	if !New(true).Allowed(netip.MustParseAddr("127.0.0.1")) {
-		t.Error("allowPrivate ignored")
+	allow := New(true)
+	for _, s := range []string{"127.0.0.1", "192.88.99.1", "fec0::1", "64:ff9b:1::1"} {
+		if !allow.Allowed(netip.MustParseAddr(s)) {
+			t.Errorf("allowPrivate ignored for %s", s)
+		}
 	}
 }
 

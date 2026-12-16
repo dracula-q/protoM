@@ -49,6 +49,7 @@ type replayCache struct {
 
 	path      string
 	file      *os.File
+	lockFile  *os.File
 	fileRecs  int
 	writeFail bool // already logged, to avoid repeating it per handshake
 }
@@ -60,10 +61,17 @@ func newReplayCache(max int, path string) (*replayCache, error) {
 	if path == "" {
 		return rc, nil
 	}
+	lockFile, err := acquireReplayLock(path)
+	if err != nil {
+		return nil, err
+	}
+	rc.lockFile = lockFile
 	if err := rc.load(); err != nil {
+		rc.Close()
 		return nil, err
 	}
 	if err := rc.rewrite(); err != nil {
+		rc.Close()
 		return nil, err
 	}
 	return rc, nil
@@ -206,14 +214,20 @@ func (rc *replayCache) rewrite() error {
 	return nil
 }
 
-// Close releases the file.
+// Close releases the cache file and its inter-process lock.
 func (rc *replayCache) Close() error {
 	rc.mu.Lock()
 	defer rc.mu.Unlock()
-	if rc.file == nil {
-		return nil
+	var err error
+	if rc.file != nil {
+		err = rc.file.Close()
+		rc.file = nil
 	}
-	err := rc.file.Close()
-	rc.file = nil
+	if rc.lockFile != nil {
+		if lerr := rc.lockFile.Close(); err == nil {
+			err = lerr
+		}
+		rc.lockFile = nil
+	}
 	return err
 }

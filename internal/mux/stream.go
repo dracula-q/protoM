@@ -120,6 +120,9 @@ func (s *Stream) Read(p []byte) (int, error) {
 		s.mu.Lock()
 		if n := s.recv.Len(); n > 0 {
 			r := s.recv.Read(p)
+			if s.fin && s.recv.Len() == 0 {
+				s.recv.Reset()
+			}
 			s.consumed += r
 			var credit int
 			if s.consumed >= s.conn.creditBatch {
@@ -142,6 +145,7 @@ func (s *Stream) Read(p []byte) (int, error) {
 			return 0, s.dead
 		}
 		if s.fin {
+			s.recv.Reset()
 			s.mu.Unlock()
 			return 0, io.EOF
 		}
@@ -225,6 +229,15 @@ func (s *Stream) Close() error {
 	return nil
 }
 
+// failEstablishLocked completes WaitReady with err if not already established.
+// Caller must hold s.mu.
+func (s *Stream) failEstablishLocked(err error) {
+	if !isClosedChan(s.established) {
+		s.establishErr = err
+		close(s.established)
+	}
+}
+
 // Reset aborts the stream in both directions without flushing (RST).
 func (s *Stream) Reset() {
 	s.mu.Lock()
@@ -234,7 +247,9 @@ func (s *Stream) Reset() {
 	}
 	s.reset = true
 	s.pending.Reset()
+	s.prefix = nil
 	s.finQueued = false
+	s.failEstablishLocked(ErrReset)
 	s.mu.Unlock()
 	notify(s.recvNotify)
 	notify(s.windowNotify)
@@ -242,24 +257,94 @@ func (s *Stream) Reset() {
 	s.conn.streamDone(s)
 }
 
-// buf is a growable byte queue. It is not safe for concurrent use; it is
+// maxRetainedBuf is the largest ring-buffer backing array kept across idle
+// periods. Buffers that grew above this during a burst are released once empty
+// for bufShrinkIdleTicks monitor ticks (or immediately on half-close).
+const (
+	maxRetainedBuf     = 64 << 10
+	bufShrinkIdleTicks = 5
+)
+
+// buf is a growable ring buffer. It is not safe for concurrent use; it is
 // always guarded by the owning Stream's mutex.
-type buf struct{ b []byte }
-
-func (q *buf) Write(p []byte) { q.b = append(q.b, p...) }
-func (q *buf) Read(p []byte) int {
-	n := copy(p, q.b)
-	q.b = q.b[n:]
-	return n
+type buf struct {
+	b         []byte
+	head      int
+	n         int
+	idleTicks uint8
 }
-func (q *buf) Len() int { return len(q.b) }
-func (q *buf) Reset()   { q.b = q.b[:0] }
 
-// Take removes and returns the first n bytes.
-func (q *buf) Take(n int) []byte {
-	out := make([]byte, n)
-	q.Read(out)
-	return out
+func (q *buf) Write(p []byte) {
+	if len(p) == 0 {
+		return
+	}
+	q.idleTicks = 0
+	if q.n+len(p) > len(q.b) {
+		newCap := max(len(q.b)*2, 4096)
+		for newCap < q.n+len(p) {
+			newCap *= 2
+		}
+		nb := make([]byte, newCap)
+		if q.n > 0 {
+			first := min(q.n, len(q.b)-q.head)
+			copy(nb, q.b[q.head:q.head+first])
+			if first < q.n {
+				copy(nb[first:], q.b[:q.n-first])
+			}
+		}
+		q.b = nb
+		q.head = 0
+	}
+	tail := (q.head + q.n) % len(q.b)
+	first := min(len(p), len(q.b)-tail)
+	copy(q.b[tail:tail+first], p[:first])
+	if first < len(p) {
+		copy(q.b[:len(p)-first], p[first:])
+	}
+	q.n += len(p)
+}
+
+func (q *buf) Read(p []byte) int {
+	if q.n == 0 || len(p) == 0 {
+		return 0
+	}
+	want := min(len(p), q.n)
+	first := min(want, len(q.b)-q.head)
+	copy(p[:first], q.b[q.head:q.head+first])
+	if first < want {
+		copy(p[first:want], q.b[:want-first])
+	}
+	q.n -= want
+	if q.n == 0 {
+		q.head = 0
+	} else {
+		q.head = (q.head + want) % len(q.b)
+	}
+	return want
+}
+
+func (q *buf) Len() int { return q.n }
+
+func (q *buf) Reset() {
+	q.b = nil
+	q.head = 0
+	q.n = 0
+	q.idleTicks = 0
+}
+
+// maybeShrink releases an oversized empty backing array after limit consecutive
+// empty ticks so idle streams do not retain peak burst allocations.
+func (q *buf) maybeShrink(limit uint8) {
+	if q.n > 0 || len(q.b) <= maxRetainedBuf {
+		q.idleTicks = 0
+		return
+	}
+	q.idleTicks++
+	if q.idleTicks >= limit {
+		q.b = nil
+		q.head = 0
+		q.idleTicks = 0
+	}
 }
 
 // ConnDying exposes the owning connection's death channel (used by

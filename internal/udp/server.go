@@ -33,6 +33,9 @@ type ServerConfig struct {
 
 // Server is the UDP port of a protoM server. It answers only packets that
 // authenticate, so without keys the port looks closed.
+//
+// Lock order: Server.mu -> table.mu (via newReceiver). Never hold Server.mu
+// across exit.close() or blocking socket I/O.
 type Server struct {
 	cfg     ServerConfig
 	conns   []*net.UDPConn // one per port of the range
@@ -114,6 +117,17 @@ func (s *Server) Sessions() int {
 
 // Bind registers a session whose keys were agreed over TCP.
 func (s *Server) Bind(owner, id [8]byte, d *dialect.Dialect, keys handshake.UDPKeys) error {
+	s.mu.Lock()
+	if s.closed || len(s.sessions) >= s.cfg.MaxSessions {
+		s.mu.Unlock()
+		return ErrTooManySessions
+	}
+	if _, dup := s.sessions[id]; dup {
+		s.mu.Unlock()
+		return ErrBadPacket
+	}
+	s.mu.Unlock()
+
 	sess := &session{id: id, owner: owner}
 	var err error
 	if sess.send, err = newSender(d, keys.S2C); err != nil {

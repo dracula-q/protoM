@@ -203,13 +203,19 @@ def configure(stage):
     config = json.loads(cfg.read_text())
     tcp = port("Порт TCP", 443)
     udp = port("Порт UDP (0 — выключить)", 8443, minimum=0)
-    config["listen"] = f"0.0.0.0:{tcp}"
+    host = public_host()
+    bind = "0.0.0.0"
+    try:
+        if isinstance(ipaddress.ip_address(host), ipaddress.IPv6Address):
+            bind = "[::]"
+    except ValueError:
+        pass
+    config["listen"] = f"{bind}:{tcp}"
     if udp:
-        config["udp_listen"] = f"0.0.0.0:{udp}"
+        config["udp_listen"] = f"{bind}:{udp}"
     else:
         config.pop("udp_listen", None)
     write_json(cfg, config)
-    host = public_host()
     accounts = new_accounts(json.loads((stage / "users.json").read_text())[0])
     write_json(stage / "users.json", accounts)
     output = subprocess.check_output([stage / PROGRAM, "-config", cfg, "-link", host], text=True)
@@ -322,6 +328,7 @@ def configure_service(dest):
         target = Path("/etc/systemd/system") / service
         with target.open("xb") as output:
             output.write(unit)
+        target.chmod(0o644)
         subprocess.run(["systemctl", "daemon-reload"], check=True)
         subprocess.run(["systemctl", "enable", "--now", service], check=True)
     else:

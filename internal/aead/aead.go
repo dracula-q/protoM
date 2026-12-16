@@ -83,43 +83,61 @@ func (c *Cipher) HeaderMask(counter uint64) [HeaderMaskSize]byte {
 
 // Nonce derives the nonce for a frame counter.
 func (c *Cipher) Nonce(counter uint64) []byte {
-	var n [NonceSize]byte
-	copy(n[:], c.base[:])
+	n := c.nonce(counter)
+	return n[:]
+}
+
+func (c *Cipher) nonce(counter uint64) [NonceSize]byte {
+	n := c.base
 	var tail [8]byte
 	binary.LittleEndian.PutUint64(tail[:], counter)
 	for i := 0; i < 8; i++ {
 		n[NonceSize-8+i] ^= tail[i]
 	}
-	return n[:]
+	return n
 }
 
 // Seal encrypts and authenticates plaintext for the given frame counter.
 // The counter is also bound as associated data, so frames cannot be
 // reordered, dropped or replayed within a direction without detection.
 func (c *Cipher) Seal(counter uint64, plaintext, aad []byte) []byte {
-	fullAAD := withCounterAAD(aad, counter)
-	return c.aead.Seal(nil, c.Nonce(counter), plaintext, fullAAD)
+	return c.SealTo(nil, counter, plaintext, aad)
+}
+
+// SealTo appends the ciphertext and tag for plaintext to dst.
+func (c *Cipher) SealTo(dst []byte, counter uint64, plaintext, aad []byte) []byte {
+	var aadBuf [32]byte
+	fullAAD := withCounterAADBuf(&aadBuf, aad, counter)
+	n := c.nonce(counter)
+	return c.aead.Seal(dst, n[:], plaintext, fullAAD)
 }
 
 // Open decrypts and verifies a frame sealed under the same counter.
 func (c *Cipher) Open(counter uint64, ciphertext, aad []byte) ([]byte, error) {
+	return c.OpenTo(nil, counter, ciphertext, aad)
+}
+
+// OpenTo decrypts and verifies ciphertext, appending the plaintext to dst.
+func (c *Cipher) OpenTo(dst []byte, counter uint64, ciphertext, aad []byte) ([]byte, error) {
 	if len(ciphertext) < Overhead {
 		return nil, errors.New("aead: ciphertext shorter than the tag")
 	}
-	fullAAD := withCounterAAD(aad, counter)
-	return c.aead.Open(nil, c.Nonce(counter), ciphertext, fullAAD)
+	var aadBuf [32]byte
+	fullAAD := withCounterAADBuf(&aadBuf, aad, counter)
+	n := c.nonce(counter)
+	return c.aead.Open(dst, n[:], ciphertext, fullAAD)
 }
 
-// withCounterAAD prepends the 8-byte little-endian counter to the caller's
-// associated data.
-func withCounterAAD(aad []byte, counter uint64) []byte {
-	var ctr [8]byte
-	binary.LittleEndian.PutUint64(ctr[:], counter)
-	if len(aad) == 0 {
-		return ctr[:]
+// withCounterAADBuf prepends the 8-byte little-endian counter to aad using
+// stack storage buf whenever it fits.
+func withCounterAADBuf(buf *[32]byte, aad []byte, counter uint64) []byte {
+	if 8+len(aad) <= len(buf) {
+		binary.LittleEndian.PutUint64(buf[:8], counter)
+		copy(buf[8:], aad)
+		return buf[:8+len(aad)]
 	}
-	out := make([]byte, 0, 8+len(aad))
-	out = append(out, ctr[:]...)
-	out = append(out, aad...)
+	out := make([]byte, 8+len(aad))
+	binary.LittleEndian.PutUint64(out[:8], counter)
+	copy(out[8:], aad)
 	return out
 }

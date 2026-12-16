@@ -1,6 +1,7 @@
 package udp
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -52,6 +53,9 @@ type ClientConfig struct {
 	Keys              handshake.UDPKeys
 	// OpenTunnel opens the fallback: a stream to TunnelAddr.
 	OpenTunnel func() (io.ReadWriteCloser, error)
+	// OpenTunnelContext, when set, is preferred over OpenTunnel so closing the
+	// association cancels any dial in progress.
+	OpenTunnelContext func(context.Context) (io.ReadWriteCloser, error)
 	// Recv receives replies. The payload is valid only during the call.
 	Recv func(src mux.Addr, payload []byte)
 
@@ -90,21 +94,25 @@ type Assoc struct {
 	pongOnce   sync.Once
 	pongs      chan struct{}
 
-	mu       sync.Mutex
-	tunnel   io.ReadWriteCloser
-	closed   bool
-	socks    []*net.UDPConn
-	lost     chan struct{}
-	lostOnce sync.Once
+	mu         sync.Mutex
+	tunnel     io.ReadWriteCloser
+	tunnelMode bool
+	closed     bool
+	socks      []*net.UDPConn
+	lost       chan struct{}
+	lostOnce   sync.Once
 
-	done chan struct{}
-	wg   sync.WaitGroup
+	ctx    context.Context
+	cancel context.CancelFunc
+	done   chan struct{}
+	wg     sync.WaitGroup
 }
 
 // Dial starts an association: it opens the UDP path and probes it, falling back
 // to the tunnel if nothing answers.
 func Dial(cfg ClientConfig) (*Assoc, error) {
-	a := &Assoc{cfg: cfg, t: newTable(), sizeReplies: make(chan sizeReply, 4), gotPong: make(chan struct{}), pongs: make(chan struct{}, 1), done: make(chan struct{}), lost: make(chan struct{})}
+	ctx, cancel := context.WithCancel(context.Background())
+	a := &Assoc{cfg: cfg, t: newTable(), sizeReplies: make(chan sizeReply, 4), gotPong: make(chan struct{}), pongs: make(chan struct{}, 1), ctx: ctx, cancel: cancel, done: make(chan struct{}), lost: make(chan struct{})}
 	if cfg.Host == "" {
 		if err := a.useTunnel(); err != nil {
 			return nil, err
@@ -143,7 +151,7 @@ func Dial(cfg ClientConfig) (*Assoc, error) {
 func (a *Assoc) UsesTunnel() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.tunnel != nil
+	return a.tunnelMode || a.tunnel != nil
 }
 
 func (a *Assoc) newSocket() error {
@@ -206,10 +214,14 @@ func (a *Assoc) readLoop(c *net.UDPConn) {
 }
 
 func (a *Assoc) write(pkt []byte) error {
+	sock := a.sock.Load()
+	if sock == nil {
+		return ErrClosed
+	}
 	now := time.Now().UnixNano()
 	a.lastSend.Store(now)
 	a.unanswered.CompareAndSwap(0, now)
-	_, err := a.sock.Load().WriteToUDP(pkt, a.dst.Load())
+	_, err := sock.WriteToUDP(pkt, a.dst.Load())
 	return err
 }
 
@@ -317,7 +329,20 @@ func (a *Assoc) loseUDP() {
 		a.markLost()
 		return
 	}
-	a.useTunnel() // an error leaves Send failing, like a lost path
+	if a.useTunnel() != nil && (a.cfg.OpenTunnelContext != nil || a.cfg.OpenTunnel != nil) {
+		// Enter tunnel mode and let tunnelLoop keep retrying until the server
+		// returns or the association closes, instead of writing to a closed UDP socket.
+		a.mu.Lock()
+		closed := a.closed
+		if !closed {
+			a.tunnelMode = true
+		}
+		a.mu.Unlock()
+		if !closed {
+			a.wg.Add(1)
+			go a.tunnelLoop(nil)
+		}
+	}
 }
 
 func (a *Assoc) markLost() {
@@ -328,7 +353,7 @@ func (a *Assoc) markLost() {
 func (a *Assoc) Lost() <-chan struct{} { return a.lost }
 
 func randDuration(lo, hi time.Duration) time.Duration {
-	return lo + time.Duration(randRange(0, int(hi-lo)))
+	return time.Duration(randRange64(int64(lo), int64(hi)))
 }
 
 func (a *Assoc) dropSocket(c *net.UDPConn) {
@@ -348,11 +373,18 @@ func (a *Assoc) closeSockets() {
 	}
 }
 
-func (a *Assoc) useTunnel() error {
-	if a.cfg.OpenTunnel == nil {
-		return errors.New("udp: no path: UDP is unavailable and no tunnel is configured")
+func (a *Assoc) openTunnel() (io.ReadWriteCloser, error) {
+	if a.cfg.OpenTunnelContext != nil {
+		return a.cfg.OpenTunnelContext(a.ctx)
 	}
-	t, err := a.cfg.OpenTunnel()
+	if a.cfg.OpenTunnel != nil {
+		return a.cfg.OpenTunnel()
+	}
+	return nil, errors.New("udp: no path: UDP is unavailable and no tunnel is configured")
+}
+
+func (a *Assoc) useTunnel() error {
+	t, err := a.openTunnel()
 	if err != nil {
 		return err
 	}
@@ -371,6 +403,7 @@ func (a *Assoc) setTunnel(t io.ReadWriteCloser) bool {
 	if a.closed {
 		return false
 	}
+	a.tunnelMode = true
 	a.tunnel = t
 	return true
 }
@@ -382,22 +415,30 @@ func (a *Assoc) tunnelLoop(t io.ReadWriteCloser) {
 	defer a.wg.Done()
 	buf := make([]byte, 0x10000)
 	for {
-		src, body, err := readTunnelFrame(t, buf)
-		if err == ErrBadPacket {
-			continue
+		if t != nil {
+			src, body, err := readTunnelFrame(t, buf)
+			if err == ErrBadPacket {
+				continue
+			}
+			if err == nil {
+				a.cfg.Recv(src, body)
+				continue
+			}
+			t.Close()
+			t = nil
+			a.mu.Lock()
+			if a.tunnel != nil {
+				a.tunnel = nil
+			}
+			a.mu.Unlock()
 		}
-		if err == nil {
-			a.cfg.Recv(src, body)
-			continue
-		}
-		t.Close()
 		for {
 			select {
 			case <-a.done:
 				return
 			case <-time.After(tunnelRetry):
 			}
-			next, err := a.cfg.OpenTunnel()
+			next, err := a.openTunnel()
 			if err != nil {
 				if a.cfg.ReportLoss {
 					// OpenTunnel already tried to reach the server.
@@ -448,7 +489,7 @@ func (a *Assoc) Ping(n int, wait time.Duration) (answered int, rtt time.Duration
 // Send sends one datagram right away.
 func (a *Assoc) Send(dst mux.Addr, payload []byte) error {
 	a.mu.Lock()
-	closed, tunnel := a.closed, a.tunnel
+	closed, tunnel, tunnelMode := a.closed, a.tunnel, a.tunnelMode
 	a.mu.Unlock()
 	select {
 	case <-a.lost:
@@ -460,10 +501,15 @@ func (a *Assoc) Send(dst mux.Addr, payload []byte) error {
 		return ErrClosed
 	case tunnel != nil:
 		return writeTunnelFrame(tunnel, dst, payload)
+	case tunnelMode:
+		return ErrLost
 	}
 	b, err := appendAddr(make([]byte, 0, 24+len(payload)), dst)
 	if err != nil {
 		return err
+	}
+	if len(b)+len(payload) > maxDatagram-Overhead-dialect.MaxUDPPrefix {
+		return ErrBadPacket
 	}
 	return a.write(a.send.seal(typeData, append(b, payload...)))
 }
@@ -477,8 +523,9 @@ func (a *Assoc) Close() error {
 	}
 	a.closed = true
 	tunnel := a.tunnel
-	onUDP := a.socks != nil && tunnel == nil
+	onUDP := a.socks != nil && !a.tunnelMode && tunnel == nil
 	a.mu.Unlock()
+	a.cancel()
 	close(a.done)
 	if onUDP {
 		a.write(a.send.seal(typeClose, nil))

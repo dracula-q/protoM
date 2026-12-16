@@ -96,15 +96,23 @@ func newSender(d *dialect.Dialect, k handshake.UDPDirection) (*sender, error) {
 	return &sender{d: d, cipher: c, tagKey: k.TagKey}, nil
 }
 
-func randRange(lo, hi int) int {
+func randRange64(lo, hi int64) int64 {
 	if hi <= lo {
 		return lo
 	}
-	var b [4]byte
+	span := uint64(hi-lo) + 1
+	var b [8]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		return lo
 	}
-	return lo + int(binary.LittleEndian.Uint32(b[:])%uint32(hi-lo+1))
+	if span == 0 {
+		return lo + int64(binary.LittleEndian.Uint64(b[:]))
+	}
+	return lo + int64(binary.LittleEndian.Uint64(b[:])%span)
+}
+
+func randRange(lo, hi int) int {
+	return int(randRange64(int64(lo), int64(hi)))
 }
 
 // seal builds one packet. Safe for concurrent use.
@@ -120,10 +128,15 @@ func (s *sender) sealSize(typ byte, payload []byte, size int) []byte {
 	if counter < prefixedPackets {
 		prefixLen = randRange(s.d.UDPPrefix.Lo, s.d.UDPPrefix.Hi)
 	}
+	if len(payload) > 0xFFFF {
+		payload = payload[:0xFFFF]
+	}
 	base := prefixLen + Overhead + len(payload)
 	pad := size - base
 	if size == 0 {
 		pad = min(randRange(s.d.UDPPad.Lo, s.d.UDPPad.Hi), max(0, padMTU-base))
+	} else if pad < 0 {
+		pad = 0
 	}
 
 	pt := make([]byte, innerHeader+len(payload)+pad)
@@ -218,7 +231,9 @@ func (r *receiver) remove() {
 	r.t.mu.Lock()
 	defer r.t.mu.Unlock()
 	for _, tag := range r.tags {
-		delete(r.t.m, tag)
+		if cur, ok := r.t.m[tag]; ok && cur.r == r {
+			delete(r.t.m, tag)
+		}
 	}
 	r.tags = nil
 }

@@ -20,6 +20,7 @@
 package mux
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -291,9 +292,13 @@ type udpBoundMsg struct {
 type Options struct {
 	// WriteBatch, if its upper bound is set, overrides Params.WriteBatch.
 	WriteBatch [2]int
-	// Dial connects a stream target (server side). A nil Dial makes the
-	// Conn refuse every OPEN.
+	// Dial connects a stream target (server side). A nil Dial (and nil
+	// DialContext) makes the Conn refuse every OPEN.
 	Dial func(Addr) (io.ReadWriteCloser, error)
+
+	// DialContext, when set, is preferred over Dial so server-side dials
+	// cancel promptly on dial timeout or connection teardown.
+	DialContext func(context.Context, Addr) (io.ReadWriteCloser, error)
 
 	// UDPBind registers a UDP association and returns the UDP port range
 	// (server side). A nil UDPBind or an error tells the client there is no

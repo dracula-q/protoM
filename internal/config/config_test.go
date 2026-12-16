@@ -125,3 +125,111 @@ func TestUnknownSettingsAndTrailingData(t *testing.T) {
 		t.Fatalf("valid client hold_ms: %v", err)
 	}
 }
+
+func TestDuplicateJSONKeysRejected(t *testing.T) {
+	cases := []struct {
+		name string
+		fn   func(string) error
+		body string
+	}{
+		{
+			"server top-level",
+			func(p string) error { _, err := LoadServer(p); return err },
+			`{"listen":":443","epoch":"e","epoch":"e2"}`,
+		},
+		{
+			"server case-variant",
+			func(p string) error { _, err := LoadServer(p); return err },
+			`{"listen":":443","Listen":":444","epoch":"e"}`,
+		},
+		{
+			"server nested rotation",
+			func(p string) error { _, err := LoadServer(p); return err },
+			`{"listen":":443","epoch":"e","rotation":{"streams":4,"streams":8}}`,
+		},
+		{
+			"client top-level",
+			func(p string) error { _, err := LoadClient(p); return err },
+			`{"socks5":"127.0.0.1:1080","socks5":"127.0.0.1:1081","links":["` + testLink().String() + `"]}`,
+		},
+		{
+			"users entry",
+			func(p string) error { _, err := LoadUsers(p); return err },
+			`[{"id":"0011223344556677","id":"0011223344556678","psk":"` + okHex + `"}]`,
+		},
+	}
+	for _, tc := range cases {
+		err := tc.fn(write(t, "dup.json", tc.body))
+		if err == nil || !strings.Contains(err.Error(), "duplicate JSON key") {
+			t.Errorf("%s: got %v, want duplicate JSON key error", tc.name, err)
+		}
+	}
+}
+
+func TestNumericUpperBounds(t *testing.T) {
+	serverBad := []string{
+		`{"listen":":443","epoch":"e","epoch_days":99999}`,
+		`{"listen":":443","epoch":"e","max_conns":999999}`,
+		`{"listen":":443","epoch":"e","max_pending":999999}`,
+		`{"listen":":443","epoch":"e","dial_timeout_sec":9999}`,
+		`{"listen":":443","epoch":"e","idle_junk_sec":999999}`,
+		`{"listen":":443","epoch":"e","rotation":{"streams":99999}}`,
+		`{"listen":":443","epoch":"e","rotation":{"bytes":2000000000}}`,
+		`{"listen":":443","epoch":"e","rotation":{"sec":99999999}}`,
+		`{"listen":":443","epoch":"e","rotation":{"grace_sec":999999}}`,
+	}
+	for _, body := range serverBad {
+		if _, err := LoadServer(write(t, "s.json", body)); err == nil {
+			t.Errorf("server accepted out-of-range config: %s", body)
+		}
+	}
+	clientBad := []string{
+		clientBody(`,"balance":{"active":99999}`),
+		clientBody(`,"idle_reap_sec":999999`),
+		clientBody(`,"idle_junk_sec":999999`),
+		clientBody(`,"rotation":{"hold_ms":99999}`),
+	}
+	for _, body := range clientBad {
+		if _, err := LoadClient(write(t, "c.json", body)); err == nil {
+			t.Errorf("client accepted out-of-range config: %s", body)
+		}
+	}
+}
+
+func TestClientAuthAndListenConflicts(t *testing.T) {
+	// Username with ':' is incompatible with HTTP Basic Auth.
+	if _, err := LoadClient(write(t, "c.json", clientBody(`,"socks5_auth":{"username":"bad:user","password":"pw"}`))); err == nil {
+		t.Fatal("username with ':' accepted")
+	}
+	if _, err := LoadClient(write(t, "c.json", clientBody(`,"socks5_auth":{"username":"okuser","password":"ok:pw"}`))); err != nil {
+		t.Fatalf("password with ':' should be allowed: %v", err)
+	}
+
+	// Conflicting socks5 and http listen addresses.
+	conflicts := [][2]string{
+		{"127.0.0.1:1080", "127.0.0.1:1080"},
+		{"[::1]:1080", "[0:0:0:0:0:0:0:1]:1080"},
+		{":1080", "127.0.0.1:1080"},
+		{"0.0.0.0:1080", "127.0.0.1:1080"},
+		{"[::]:1080", "127.0.0.1:1080"},
+	}
+	for _, pair := range conflicts {
+		body := `{"socks5":"` + pair[0] + `","http":"` + pair[1] + `","links":["` + testLink().String() + `"]}`
+		if _, err := LoadClient(write(t, "c.json", body)); err == nil {
+			t.Errorf("conflict not detected for socks5=%s http=%s", pair[0], pair[1])
+		}
+	}
+
+	// Non-conflicting pairs must succeed.
+	okPairs := [][2]string{
+		{"127.0.0.1:1080", "127.0.0.1:8080"},
+		{"127.0.0.1:0", "127.0.0.1:0"},
+		{"127.0.0.1:1080", "[::1]:1080"},
+	}
+	for _, pair := range okPairs {
+		body := `{"socks5":"` + pair[0] + `","http":"` + pair[1] + `","links":["` + testLink().String() + `"]}`
+		if _, err := LoadClient(write(t, "c.json", body)); err != nil {
+			t.Errorf("valid pair rejected (%s, %s): %v", pair[0], pair[1], err)
+		}
+	}
+}

@@ -19,6 +19,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	mrand "math/rand/v2"
 
 	"protom/internal/aead"
 	"protom/internal/dialect"
@@ -83,6 +84,15 @@ type Writer struct {
 	cipher  *aead.Cipher
 	counter uint64
 
+	// Per-writer ChaCha8 CSPRNG seeded from crypto/rand once at creation.
+	// Used for chunk/padding sizing, filler bits and inner plaintext padding
+	// (which is encrypted under XChaCha20-Poly1305) without per-frame syscalls.
+	rng *mrand.ChaCha8
+
+	// Reusable scratch buffers (safe: Writer is single-goroutine).
+	ptBuf   []byte
+	junkBuf []byte
+
 	// This writer's own shape within the dialect: frame and junk sizes are the
 	// sender's choice alone (the receiver reads lengths from headers), so each
 	// writer reweights the dialect's size mixture and narrows its ranges, and
@@ -105,20 +115,41 @@ func NewSessionWriter(d *dialect.Dialect, p *dialect.ConnParams, cipher *aead.Ci
 
 // shaped draws the writer's own shape inside the dialect's ranges.
 func shaped(w *Writer) *Writer {
+	var seed [32]byte
+	if _, err := rand.Read(seed[:]); err != nil {
+		panic("frame: crypto/rand failed: " + err.Error())
+	}
+	w.rng = mrand.NewChaCha8(seed)
 	for _, c := range w.d.Sizes {
 		// Weight scaled by 1/4..4, range narrowed to a random sub-range of at
 		// least a quarter of its width.
-		weight := c.Weight * (1 << randInt(0, 4)) / 4
+		weight := c.Weight * (1 << w.randInt(0, 4)) / 4
 		width := c.Hi - c.Lo
-		keep := randInt(width/4, width)
-		lo := c.Lo + randInt(0, width-keep)
+		keep := w.randInt(width/4, width)
+		lo := c.Lo + w.randInt(0, width-keep)
 		w.sizes = append(w.sizes, dialect.SizeComponent{Range: dialect.Range{Lo: lo, Hi: lo + keep}, Weight: max(1, weight)})
 	}
 	width := w.d.JunkSize.Hi - w.d.JunkSize.Lo
-	keep := randInt(width/4, width)
-	w.junkLo = w.d.JunkSize.Lo + randInt(0, width-keep)
+	keep := w.randInt(width/4, width)
+	w.junkLo = w.d.JunkSize.Lo + w.randInt(0, width-keep)
 	w.junkHi = w.junkLo + keep
 	return w
+}
+
+func (w *Writer) randInt(lo, hi int) int {
+	if hi <= lo {
+		return lo
+	}
+	span := uint64(hi - lo + 1)
+	return lo + int(w.rng.Uint64()%span)
+}
+
+func (w *Writer) fillerByte() byte {
+	return byte(w.rng.Uint64())
+}
+
+func (w *Writer) fillFlags(flags uint8) byte {
+	return flags | (w.fillerByte() &^ flagMask)
 }
 
 func (w *Writer) padBounds() (lo, hi int) {
@@ -139,73 +170,100 @@ func hasFiller(l dialect.Layout) bool { return l == dialect.L3 || l == dialect.L
 // bound to the ciphertext as associated data, so any in-flight tampering
 // with the clear part of the frame is detected on decode.
 func (w *Writer) Encode(streamID uint32, flags uint8, payload []byte, padLen int) ([]byte, error) {
+	return w.EncodeAppend(nil, streamID, flags, payload, padLen)
+}
+
+// EncodeAppend appends one encoded wire frame to dst, reusing internal scratch
+// storage to avoid per-frame allocations on the hot path.
+func (w *Writer) EncodeAppend(dst []byte, streamID uint32, flags uint8, payload []byte, padLen int) ([]byte, error) {
 	if padLen < 0 {
 		lo, hi := w.padBounds()
-		padLen = randInt(lo, hi)
+		padLen = w.randInt(lo, hi)
 	}
+	ptLen := ptHeaderLen + len(payload) + padLen
 	if len(payload) > MaxPlaintext-ptHeaderLen-padLen {
-		return nil, ErrTooLarge
+		return dst, ErrTooLarge
 	}
 
-	pt := make([]byte, ptHeaderLen+len(payload)+padLen)
+	if cap(w.ptBuf) < ptLen {
+		w.ptBuf = make([]byte, ptLen)
+	}
+	pt := w.ptBuf[:ptLen]
 	binary.LittleEndian.PutUint32(pt[0:4], streamID)
 	binary.LittleEndian.PutUint16(pt[4:6], uint16(len(payload)))
 	copy(pt[ptHeaderLen:], payload)
-	if _, err := rand.Read(pt[ptHeaderLen+len(payload):]); err != nil {
-		return nil, err
+	if padLen > 0 {
+		w.rng.Read(pt[ptHeaderLen+len(payload):])
 	}
 
 	d := w.d
-	lenField, err := encodeLen(d, len(pt)+aead.Overhead)
+	var lenBuf [3]byte
+	lenField, err := encodeLenBuf(&lenBuf, d, ptLen+aead.Overhead)
 	if err != nil {
-		return nil, err
+		return dst, err
 	}
 
 	mask := w.cipher.HeaderMask(w.counter)
 	for i := range lenField {
 		lenField[i] ^= mask[i]
 	}
-	flagByte := fillFlags(flags) ^ mask[d.LenSize]
-	filler2 := fillerByte() ^ mask[d.LenSize+1]
+	flagByte := w.fillFlags(flags) ^ mask[d.LenSize]
+	var filler2 byte
+	useFiller := hasFiller(d.Layout)
+	if useFiller {
+		filler2 = w.fillerByte() ^ mask[d.LenSize+1]
+	}
 
-	// Canonical AAD: every wire byte outside the ciphertext.
-	aad := make([]byte, 0, len(lenField)+2)
+	// Canonical AAD on stack: every wire byte outside the ciphertext.
+	var aadBuf [5]byte
+	aad := aadBuf[:0]
 	aad = append(aad, lenField...)
 	aad = append(aad, flagByte)
-	if hasFiller(d.Layout) {
+	if useFiller {
 		aad = append(aad, filler2)
 	}
 
-	ct := w.cipher.Seal(w.counter, pt, aad)
+	counter := w.counter
 	w.counter++
 
-	wire := make([]byte, 0, len(lenField)+len(ct)+2)
+	need := len(lenField) + ptLen + aead.Overhead + 2
+	if cap(dst)-len(dst) < need {
+		grown := make([]byte, len(dst), max(len(dst)+need, cap(dst)*2))
+		copy(grown, dst)
+		dst = grown
+	}
+
 	switch d.Layout {
 	case dialect.L0:
-		wire = append(wire, lenField...)
-		wire = append(wire, flagByte)
-		wire = append(wire, ct...)
+		dst = append(dst, lenField...)
+		dst = append(dst, flagByte)
+		dst = w.cipher.SealTo(dst, counter, pt, aad)
 	case dialect.L1:
-		wire = append(wire, lenField...)
-		wire = append(wire, ct...)
-		wire = append(wire, flagByte)
+		dst = append(dst, lenField...)
+		dst = w.cipher.SealTo(dst, counter, pt, aad)
+		dst = append(dst, flagByte)
 	case dialect.L2:
-		wire = append(wire, flagByte)
-		wire = append(wire, lenField...)
-		wire = append(wire, ct...)
+		dst = append(dst, flagByte)
+		dst = append(dst, lenField...)
+		dst = w.cipher.SealTo(dst, counter, pt, aad)
 	case dialect.L3, dialect.L4:
-		wire = append(wire, flagByte, filler2)
-		wire = append(wire, lenField...)
-		wire = append(wire, ct...)
+		dst = append(dst, flagByte, filler2)
+		dst = append(dst, lenField...)
+		dst = w.cipher.SealTo(dst, counter, pt, aad)
 	default:
-		return nil, fmt.Errorf("frame: unknown layout %d", d.Layout)
+		return dst, fmt.Errorf("frame: unknown layout %d", d.Layout)
 	}
-	return wire, nil
+	return dst, nil
 }
 
 // EncodeJunk produces one junk frame. Its ciphertext length is sampled from
 // this writer's part of the dialect's junk size range.
 func (w *Writer) EncodeJunk() ([]byte, error) {
+	return w.EncodeJunkAppend(nil)
+}
+
+// EncodeJunkAppend appends one junk frame to dst.
+func (w *Writer) EncodeJunkAppend(dst []byte) ([]byte, error) {
 	lo := w.junkLo - minCT
 	if lo < 0 {
 		lo = 0
@@ -214,11 +272,15 @@ func (w *Writer) EncodeJunk() ([]byte, error) {
 	if hi < lo {
 		hi = lo
 	}
-	payload := make([]byte, randInt(lo, hi))
-	if _, err := rand.Read(payload); err != nil {
-		return nil, err
+	n := w.randInt(lo, hi)
+	if cap(w.junkBuf) < n {
+		w.junkBuf = make([]byte, n)
 	}
-	return w.Encode(StreamJunk, 0, payload, 0)
+	payload := w.junkBuf[:n]
+	if n > 0 {
+		w.rng.Read(payload)
+	}
+	return w.EncodeAppend(dst, StreamJunk, 0, payload, 0)
 }
 
 // SampleChunkSize returns a target payload chunk size drawn from the
@@ -229,10 +291,10 @@ func (w *Writer) SampleChunkSize() int {
 	for _, c := range w.sizes {
 		total += c.Weight
 	}
-	pick := randInt(0, total-1)
+	pick := w.randInt(0, total-1)
 	for _, c := range w.sizes {
 		if pick < c.Weight {
-			return randInt(c.Lo, c.Hi)
+			return w.randInt(c.Lo, c.Hi)
 		}
 		pick -= c.Weight
 	}
@@ -248,6 +310,14 @@ type Reader struct {
 	d       *dialect.Dialect
 	cipher  *aead.Cipher
 	counter uint64
+
+	// Cached header mask for the current counter so FrameLen followed by
+	// Decode computes ChaCha20 once instead of three times.
+	maskValid bool
+	maskCtr   uint64
+	mask      [aead.HeaderMaskSize]byte
+
+	ptBuf []byte // reusable plaintext buffer for DecodeReuse
 }
 
 // NewReader returns a reader for one direction of a connection. The
@@ -255,6 +325,15 @@ type Reader struct {
 // in their keys.
 func NewReader(d *dialect.Dialect, cipher *aead.Cipher) *Reader {
 	return &Reader{d: d, cipher: cipher}
+}
+
+func (r *Reader) headerMask() [aead.HeaderMaskSize]byte {
+	if !r.maskValid || r.maskCtr != r.counter {
+		r.mask = r.cipher.HeaderMask(r.counter)
+		r.maskCtr = r.counter
+		r.maskValid = true
+	}
+	return r.mask
 }
 
 // HeaderLen returns the number of bytes that must be buffered before the
@@ -279,9 +358,10 @@ func (r *Reader) FrameLen(header []byte) (int, error) {
 	if len(header) < hl {
 		return 0, ErrNotFrame
 	}
-	field := make([]byte, r.d.LenSize)
+	var fieldBuf [3]byte
+	field := fieldBuf[:r.d.LenSize]
 	copy(field, header[hl-r.d.LenSize:hl])
-	mask := r.cipher.HeaderMask(r.counter)
+	mask := r.headerMask()
 	for i := range field {
 		field[i] ^= mask[i]
 	}
@@ -303,16 +383,31 @@ func (r *Reader) FrameLen(header []byte) (int, error) {
 // FrameLen(bytes) bytes; trailing bytes beyond the frame are ignored by
 // the decoder (the caller slices them off).
 func (r *Reader) Decode(wire []byte) (*Frame, error) {
-	hl := r.HeaderLen()
-	if len(wire) < hl {
-		return nil, ErrNotFrame
-	}
-	total, err := r.FrameLen(wire[:hl])
+	f, err := r.decode(wire, false)
 	if err != nil {
 		return nil, err
 	}
+	return &f, nil
+}
+
+// DecodeReuse parses and opens one complete frame into an internal reusable
+// buffer. The returned Frame.Payload is valid only until the next DecodeReuse
+// call on this Reader.
+func (r *Reader) DecodeReuse(wire []byte) (Frame, error) {
+	return r.decode(wire, true)
+}
+
+func (r *Reader) decode(wire []byte, reuse bool) (Frame, error) {
+	hl := r.HeaderLen()
+	if len(wire) < hl {
+		return Frame{}, ErrNotFrame
+	}
+	total, err := r.FrameLen(wire[:hl])
+	if err != nil {
+		return Frame{}, err
+	}
 	if len(wire) < total {
-		return nil, ErrNotFrame
+		return Frame{}, ErrNotFrame
 	}
 
 	lenBytes := wire[hl-r.d.LenSize : hl]
@@ -329,34 +424,43 @@ func (r *Reader) Decode(wire []byte) (*Frame, error) {
 		flagByte = wire[0]
 		ct = wire[hl:total]
 	default:
-		return nil, ErrNotFrame
+		return Frame{}, ErrNotFrame
 	}
 
-	// Rebuild the canonical AAD from the wire bytes outside the ciphertext.
-	aad := make([]byte, 0, len(lenBytes)+2)
+	// Rebuild the canonical AAD on stack from the wire bytes outside the ciphertext.
+	var aadBuf [5]byte
+	aad := aadBuf[:0]
 	aad = append(aad, lenBytes...)
 	aad = append(aad, flagByte)
 	if hasFiller(r.d.Layout) {
 		aad = append(aad, wire[1])
 	}
 
-	pt, err := r.cipher.Open(r.counter, ct, aad)
-	if err != nil {
-		return nil, ErrAuth
+	var pt []byte
+	if reuse {
+		pt, err = r.cipher.OpenTo(r.ptBuf[:0], r.counter, ct, aad)
+		if err == nil {
+			r.ptBuf = pt
+		}
+	} else {
+		pt, err = r.cipher.Open(r.counter, ct, aad)
 	}
-	mask := r.cipher.HeaderMask(r.counter)
+	if err != nil {
+		return Frame{}, ErrAuth
+	}
+	mask := r.headerMask()
 	r.counter++
 
 	if len(pt) < ptHeaderLen {
-		return nil, ErrNotFrame
+		return Frame{}, ErrNotFrame
 	}
 	streamID := binary.LittleEndian.Uint32(pt[0:4])
 	payloadLen := int(binary.LittleEndian.Uint16(pt[4:6]))
 	if ptHeaderLen+payloadLen > len(pt) {
-		return nil, ErrNotFrame
+		return Frame{}, ErrNotFrame
 	}
 
-	return &Frame{
+	return Frame{
 		StreamID: streamID,
 		Flags:    flagByte ^ mask[r.d.LenSize],
 		Payload:  pt[ptHeaderLen : ptHeaderLen+payloadLen],
@@ -367,8 +471,8 @@ func (r *Reader) Decode(wire []byte) (*Frame, error) {
 // Counter returns the number of frames decoded so far (diagnostics).
 func (r *Reader) Counter() uint64 { return r.counter }
 
-// encodeLen encodes a ciphertext length under the dialect's rules.
-func encodeLen(d *dialect.Dialect, n int) ([]byte, error) {
+// encodeLenBuf encodes a ciphertext length into caller-provided stack storage.
+func encodeLenBuf(buf *[3]byte, d *dialect.Dialect, n int) ([]byte, error) {
 	if n < minCT || n > MaxCiphertext {
 		return nil, ErrTooLarge
 	}
@@ -378,7 +482,7 @@ func encodeLen(d *dialect.Dialect, n int) ([]byte, error) {
 	case dialect.LenOffsetLE, dialect.LenOffsetBE:
 		v = (n + int(d.LenOff)) & mask
 	}
-	field := make([]byte, d.LenSize)
+	field := buf[:d.LenSize]
 	switch d.LenEnc {
 	case dialect.LenPlainLE, dialect.LenOffsetLE, dialect.LenSubst:
 		for i := range field {
@@ -399,12 +503,13 @@ func encodeLen(d *dialect.Dialect, n int) ([]byte, error) {
 	return field, nil
 }
 
-// decodeLen inverts encodeLen.
+// decodeLen inverts encodeLenBuf.
 func decodeLen(d *dialect.Dialect, field []byte) (int, error) {
 	if len(field) != d.LenSize {
 		return 0, ErrNotFrame
 	}
-	f := make([]byte, len(field))
+	var fBuf [3]byte
+	f := fBuf[:len(field)]
 	copy(f, field)
 	if d.LenEnc == dialect.LenSubst {
 		for i := range f {
@@ -436,29 +541,3 @@ func decodeLen(d *dialect.Dialect, field []byte) (int, error) {
 
 // flagMask is the set of defined flag bits; everything else is filler.
 const flagMask = FlagFIN
-
-func fillFlags(flags uint8) byte {
-	return flags | (fillerByte() &^ flagMask)
-}
-
-func fillerByte() byte {
-	var b [1]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return 0
-	}
-	return b[0]
-}
-
-// randInt returns a uniform random int in [lo, hi] (inclusive) from
-// crypto/rand. The 32-bit draw makes modulo bias negligible (<= range/2^32).
-func randInt(lo, hi int) int {
-	if hi <= lo {
-		return lo
-	}
-	var b [4]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return lo
-	}
-	span := uint32(hi - lo + 1)
-	return lo + int(binary.LittleEndian.Uint32(b[:])%span)
-}

@@ -114,7 +114,7 @@ On Linux the executable and configuration can share a directory. In the example,
 curl --socks5-hostname 127.0.0.1:1080 https://example.com/
 ```
 
-Browser proxy settings use SOCKS5 at `127.0.0.1`, port `1080`. DNS over SOCKS passes the hostname to the client. Local DNS can bypass the proxy and leave the balancer without the original domain name. The SOCKS5 listener has no password, so binding to loopback limits access to the device. Applications without SOCKS support require separate system routing. Client and server clocks can differ by up to ten minutes regardless of time zone.
+Browser proxy settings use SOCKS5 at `127.0.0.1`, port `1080`. DNS over SOCKS passes the hostname to the client. Local DNS can bypass the proxy and leave the balancer without the original domain name. By default the SOCKS5 listener has no password, so binding to loopback limits access to the device; optional authentication can be enabled with `socks5_auth` (binding a non-loopback address without auth logs a startup warning). Applications without SOCKS support require separate system routing. Client and server clocks can differ by up to ten minutes regardless of time zone.
 
 ### Connection checks and Android
 
@@ -275,6 +275,8 @@ The server and client reject unknown JSON fields. The example enables direct UDP
 | Field | Default | Purpose |
 |---|---|---|
 | `socks5` | required | Local SOCKS5 listener, for example 127.0.0.1:1080. |
+| `http` | disabled | Optional local HTTP/HTTPS proxy listener (CONNECT and plain HTTP), for example 127.0.0.1:8080. |
+| `socks5_auth` | disabled | Optional object with `username` (must not contain `:`) and `password` fields enabling SOCKS5 (RFC 1929) and HTTP Basic auth. |
 | `links` | required | List of complete exit-server links. |
 | `balance.mode` | `site` | Exit selection policy: single, site or random. |
 | `balance.active` | `0` | Number of active exits in site and random modes. Zero includes all exits. |
@@ -306,9 +308,9 @@ Each server sets its own `opening_shield` value. With `false`, client links incl
 
 | Program | Options |
 |---|---|
-| `protom-server` | `-init` creates the configuration and keys. `-add-user` and `-remove-user` update user records. `-link` prints connection links, `-user` selects a user, and `-name` labels the server in the link. `-config` selects the configuration file, `-service` prints a systemd unit, and `-version` reports the version. |
-| `protom-client` | `-config` selects the configuration file, `-check` tests the path to each server, and `-version` reports the version. |
-| `protom-relay` | `-listen` sets the listener address, `-to` selects the exit server, and `-max-conns` limits concurrent connections. |
+| `protom-server` | `-init` creates the configuration and keys. `-add-user`, `-remove-user` and `-list-users` manage user records. `-test-config` validates the config and keys without starting. `-link` prints connection links, `-user` selects a user, and `-name` labels the server in the link. `-config` selects the configuration file, `-service` prints a systemd unit, and `-version` reports the version. `SIGUSR1` logs a runtime status snapshot. |
+| `protom-client` | `-config` selects the configuration file, `-test-config` validates the config without starting, `-check` tests the path to each server, and `-version` reports the version. `SIGUSR1` (on Unix) logs pool and balancer status. |
+| `protom-relay` | `-listen` sets the TCP listener address, `-to` selects the TCP exit server, `-udp-listen` and `-udp-to` enable optional blind UDP forwarding, `-max-conns` limits concurrent TCP connections, `-max-conns-per-ip` optionally caps TCP connections per source IP, `-idle-timeout` sets the silent TCP timeout, and `-version` reports the version. |
 
 ## Troubleshooting
 

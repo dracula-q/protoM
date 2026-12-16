@@ -314,7 +314,12 @@ func TestFragmentedPath(t *testing.T) {
 				c.StrangerMin, c.StrangerMax = time.Minute, time.Minute
 			})
 			echo := startEcho(t)
-			cli := NewClient(newClientCfg(chunkProxy(t, srv.Addr().String(), chunk), user, secret))
+			cfg := newClientCfg(chunkProxy(t, srv.Addr().String(), chunk), user, secret)
+			// The client needs the same real window: at about 1 ms per byte a
+			// large flight pair takes up to ~10 s, which hit the default 10 s
+			// connect timeout now and then (also on the committed version).
+			cfg.ConnectTimeout = time.Minute
+			cli := NewClient(cfg)
 			dialEcho(t, cli, echo)
 			cli.Close()
 		}

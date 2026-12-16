@@ -423,10 +423,19 @@ func TestSampleChunkSize(t *testing.T) {
 }
 
 // Writers of one dialect do not share one shape: their size mixtures differ.
+//
+// The dialect's size mixture is set explicitly: about 15% of generated dialects
+// have a single narrow component, and no writer reshaping can spread those by
+// 10%. That made this test fail about one run in eight (also on the committed
+// version); the property under test is the per-writer reshaping itself.
 func TestWritersDifferInShape(t *testing.T) {
 	var secret [32]byte
 	rand.Read(secret[:])
 	d := dialect.FromServerSecret(secret, "shape")
+	d.Sizes = []dialect.SizeComponent{
+		{Range: dialect.Range{Lo: 300, Hi: 1400}, Weight: 60},
+		{Range: dialect.Range{Lo: 1500, Hi: 3000}, Weight: 30},
+	}
 	c := testCipher(t)
 	mean := func() float64 {
 		w := NewSessionWriter(d, d.ConnectionParams([16]byte{1}), c)

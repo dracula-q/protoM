@@ -72,8 +72,8 @@ func ParseLink(s string) (Link, error) {
 	if u.Scheme != LinkScheme {
 		return l, fmt.Errorf("link: scheme must be %s", LinkScheme)
 	}
-	if _, _, err := net.SplitHostPort(u.Host); err != nil {
-		return l, errors.New("link: server must be host:port")
+	if err := validateHostPort(u.Host); err != nil {
+		return l, errors.New("link: server must be host:port with a valid port")
 	}
 	if u.User == nil {
 		return l, errors.New("link: missing user ID and PSK")
@@ -85,40 +85,67 @@ func ParseLink(s string) (Link, error) {
 	if l.PSK, err = ParseHex32(psk); err != nil {
 		return l, fmt.Errorf("link: PSK: %w", err)
 	}
-	q := u.Query()
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return l, errors.New("link: malformed query parameters")
+	}
+	for key, vals := range q {
+		switch key {
+		case "secret", "epoch", "via", "ports", "days", "shield":
+		default:
+			return l, fmt.Errorf("link: unknown parameter %q", key)
+		}
+		if len(vals) > 1 {
+			return l, fmt.Errorf("link: duplicate parameter %q", key)
+		}
+		if vals[0] == "" {
+			return l, fmt.Errorf("link: parameter %q must not be empty", key)
+		}
+	}
 	if l.DialectSecret, err = ParseHex32(q.Get("secret")); err != nil {
 		return l, fmt.Errorf("link: secret: %w", err)
 	}
 	if l.Epoch = q.Get("epoch"); l.Epoch == "" {
 		return l, errors.New("link: epoch is required")
 	}
-	if via := q.Get("via"); via != "" {
-		for _, v := range strings.Split(via, ",") {
-			if _, _, err := net.SplitHostPort(v); err != nil {
-				return l, errors.New("link: via entries must be host:port")
+	if via, ok := q["via"]; ok {
+		for _, v := range strings.Split(via[0], ",") {
+			if err := validateHostPort(v); err != nil {
+				return l, errors.New("link: via entries must be host:port with a valid port")
 			}
 			l.Via = append(l.Via, v)
 		}
 	}
-	if ports := q.Get("ports"); ports != "" {
-		_, lo, hi, err := netx.SplitPortRange("h:" + ports)
+	if ports, ok := q["ports"]; ok {
+		_, lo, hi, err := netx.SplitPortRange("h:" + ports[0])
 		if err != nil || lo == 0 {
 			return l, errors.New("link: ports must be a range like 20000-20100")
 		}
 		l.PortLow, l.PortHigh = lo, hi
 	}
-	if days := q.Get("days"); days != "" {
-		if l.EpochDays, err = strconv.Atoi(days); err != nil || l.EpochDays < 0 {
+	if days, ok := q["days"]; ok {
+		if l.EpochDays, err = strconv.Atoi(days[0]); err != nil || l.EpochDays < 0 {
 			return l, errors.New("link: days must be a non-negative number")
 		}
 	}
-	switch q.Get("shield") {
-	case "":
-	case "off":
+	if shield, ok := q["shield"]; ok {
+		if shield[0] != "off" {
+			return l, errors.New(`link: shield can only be "off"`)
+		}
 		l.NoShield = true
-	default:
-		return l, errors.New(`link: shield can only be "off"`)
 	}
 	l.Server, l.Name = u.Host, u.Fragment
 	return l, nil
+}
+
+func validateHostPort(addr string) error {
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil || host == "" {
+		return errors.New("bad host:port")
+	}
+	p, err := strconv.Atoi(portStr)
+	if err != nil || p < 1 || p > 65535 {
+		return errors.New("bad port")
+	}
+	return nil
 }

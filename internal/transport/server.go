@@ -14,6 +14,7 @@ package transport
 
 import (
 	"container/list"
+	"context"
 	"crypto/rand"
 	"errors"
 	"io"
@@ -77,7 +78,19 @@ type ServerConfig struct {
 	StrangerMax time.Duration
 }
 
+type serverState uint8
+
+const (
+	stateRunning serverState = iota
+	stateDraining
+	stateClosed
+)
+
 // Server accepts protoM connections.
+//
+// Lock order: Server.mu must not be held while calling into mux.Conn,
+// replayCache, udp.Server, or blocking socket I/O (collect targets under mu,
+// release mu, then close/revoke).
 type Server struct {
 	cfg    ServerConfig
 	d      *dialect.Dialect // the dialect in force at start
@@ -87,12 +100,13 @@ type Server struct {
 	replay *replayCache
 	udp    *udp.Server
 
-	mu      sync.Mutex
-	closed  bool
-	conns   map[*serverConn]struct{}
-	pending *list.List // unauthenticated connections, oldest first
-	nConns  int        // authenticated connections
-	accepts atomic.Int64
+	mu       sync.Mutex
+	state    serverState
+	closedCh chan struct{}
+	conns    map[*serverConn]struct{}
+	pending  *list.List // unauthenticated connections, oldest first
+	nConns   int        // authenticated connections
+	accepts  atomic.Int64
 }
 
 type serverConn struct {
@@ -125,13 +139,14 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	src := newDialectSource(cfg.DialectSecret, cfg.Epoch, cfg.EpochDays, cfg.NoShield)
 	cfg.Users = slices.Clone(cfg.Users)
 	return &Server{
-		cfg:     cfg,
-		d:       src.current(time.Now()),
-		src:     src,
-		policy:  exitpolicy.New(cfg.AllowPrivate),
-		replay:  replay,
-		conns:   make(map[*serverConn]struct{}),
-		pending: list.New(),
+		cfg:      cfg,
+		d:        src.current(time.Now()),
+		src:      src,
+		policy:   exitpolicy.New(cfg.AllowPrivate),
+		replay:   replay,
+		closedCh: make(chan struct{}),
+		conns:    make(map[*serverConn]struct{}),
+		pending:  list.New(),
 	}, nil
 }
 
@@ -139,6 +154,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 func (s *Server) Listen() error {
 	host, lo, hi, err := netx.SplitPortRange(s.cfg.Listen)
 	if err != nil {
+		s.replay.Close()
 		return err
 	}
 	closeAll := func() {
@@ -146,6 +162,7 @@ func (s *Server) Listen() error {
 			ln.Close()
 		}
 		s.lns = nil
+		s.replay.Close()
 	}
 	for port := lo; port <= hi; port++ {
 		ln, err := net.Listen("tcp", netx.JoinPortRange(host, port, port))
@@ -179,6 +196,32 @@ func (s *Server) Addr() net.Addr { return s.lns[0].Addr() }
 // Accepts reports how many TCP connections were accepted (diagnostics).
 func (s *Server) Accepts() int64 { return s.accepts.Load() }
 
+// ServerStatus is a snapshot of runtime counters for diagnostics.
+type ServerStatus struct {
+	Conns       int
+	Pending     int
+	UDPSessions int
+	Users       int
+	Accepts     int64
+}
+
+// Status returns a snapshot of the server's runtime counters.
+func (s *Server) Status() ServerStatus {
+	s.mu.Lock()
+	st := ServerStatus{
+		Conns:   s.nConns,
+		Pending: s.pending.Len(),
+		Users:   len(s.cfg.Users),
+		Accepts: s.accepts.Load(),
+	}
+	udpSrv := s.udp
+	s.mu.Unlock()
+	if udpSrv != nil {
+		st.UDPSessions = udpSrv.Sessions()
+	}
+	return st
+}
+
 // Serve accepts connections on every port until Close. Each connection is
 // handled in its own goroutine.
 func (s *Server) Serve() error {
@@ -201,9 +244,9 @@ func (s *Server) serveListener(ln net.Listener) error {
 		conn, err := netx.Accept(ln)
 		if err != nil {
 			s.mu.Lock()
-			closed := s.closed
+			stopping := s.state != stateRunning
 			s.mu.Unlock()
-			if closed {
+			if stopping {
 				return nil
 			}
 			return err
@@ -214,7 +257,7 @@ func (s *Server) serveListener(ln net.Listener) error {
 		// eviction's earlier deadline is never overwritten.
 		conn.SetReadDeadline(time.Now().Add(s.strangerWait()))
 		s.mu.Lock()
-		if s.closed {
+		if s.state != stateRunning {
 			s.mu.Unlock()
 			conn.Close()
 			return nil
@@ -230,14 +273,63 @@ func (s *Server) serveListener(ln net.Listener) error {
 	}
 }
 
+// Shutdown stops accepting new connections, sends GOAWAY to active sessions,
+// waits up to grace for them to drain, and then force-closes anything left.
+// A concurrent Close aborts the wait immediately.
+func (s *Server) Shutdown(grace time.Duration) error {
+	if grace <= 0 {
+		return s.Close()
+	}
+	s.mu.Lock()
+	if s.state != stateRunning {
+		s.mu.Unlock()
+		<-s.closedCh
+		return nil
+	}
+	s.state = stateDraining
+	var sessions []*mux.Conn
+	var pending []net.Conn
+	for sc := range s.conns {
+		if sc.sess != nil {
+			sessions = append(sessions, sc.sess)
+		} else {
+			pending = append(pending, sc.c)
+		}
+	}
+	s.mu.Unlock()
+
+	for _, ln := range s.lns {
+		ln.Close()
+	}
+	for _, c := range pending {
+		c.Close()
+	}
+	for _, mc := range sessions {
+		mc.GoAway(mux.GoAwayIdle)
+	}
+	deadline := time.NewTimer(grace)
+	defer deadline.Stop()
+	for _, mc := range sessions {
+		select {
+		case <-mc.Dying():
+		case <-s.closedCh:
+			return nil
+		case <-deadline.C:
+			return s.Close()
+		}
+	}
+	return s.Close()
+}
+
 // Close stops accepting and tears down live connections.
 func (s *Server) Close() error {
 	s.mu.Lock()
-	if s.closed {
+	if s.state == stateClosed {
 		s.mu.Unlock()
 		return nil
 	}
-	s.closed = true
+	s.state = stateClosed
+	close(s.closedCh)
 	defer s.replay.Close()
 	if s.udp != nil {
 		defer s.udp.Close()
@@ -308,7 +400,7 @@ func (s *Server) addPendingLocked(sc *serverConn) {
 func (s *Server) admit(sc *serverConn, user handshake.User) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed || s.nConns >= s.cfg.MaxConns || !slices.Contains(s.cfg.Users, user) {
+	if s.state != stateRunning || s.nConns >= s.cfg.MaxConns || !slices.Contains(s.cfg.Users, user) {
 		return false
 	}
 	s.nConns++
@@ -435,14 +527,14 @@ func (s *Server) serveConn(sc *serverConn) {
 	}
 	p := muxParams(result.Session.ConnParams)
 	opt := mux.Options{
-		Dial: s.exitDial,
+		DialContext: s.exitDialContext,
 		UDPBind: func(id [8]byte) (uint16, uint16, error) {
 			if s.udp == nil {
 				return 0, 0, errors.New("transport: UDP is off")
 			}
 			s.mu.Lock()
 			defer s.mu.Unlock()
-			if sc.revoked || s.closed {
+			if sc.revoked || s.state != stateRunning {
 				return 0, 0, net.ErrClosed
 			}
 			if err := s.udp.Bind(sc.user.ID, id, d, result.Session.UDPKeys(id)); err != nil {
@@ -462,7 +554,7 @@ func (s *Server) serveConn(sc *serverConn) {
 	// Publish and start together: Close must never see a session that has
 	// not started, and no session may start after Close.
 	s.mu.Lock()
-	if s.closed || sc.revoked {
+	if s.state != stateRunning || sc.revoked {
 		s.mu.Unlock()
 		return
 	}
@@ -472,9 +564,8 @@ func (s *Server) serveConn(sc *serverConn) {
 	<-mc.Dying()
 }
 
-// exitDial connects a stream target. Errors are mapped to the mux open
-// failure reasons by the mux layer.
-func (s *Server) exitDial(a mux.Addr) (io.ReadWriteCloser, error) {
+// exitDialContext connects a stream target, canceling promptly with ctx.
+func (s *Server) exitDialContext(ctx context.Context, a mux.Addr) (io.ReadWriteCloser, error) {
 	if udp.IsTunnelAddr(a) {
 		return udp.ServeTunnel(s.policy)
 	}
@@ -482,7 +573,7 @@ func (s *Server) exitDial(a mux.Addr) (io.ReadWriteCloser, error) {
 		return serveCheck(), nil
 	}
 	dialer := net.Dialer{Timeout: s.cfg.DialTimeout, Control: s.policy.Control}
-	conn, err := dialer.Dial("tcp", a.String())
+	conn, err := dialer.DialContext(ctx, "tcp", a.String())
 	if err == nil {
 		return conn, nil
 	}

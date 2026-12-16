@@ -84,5 +84,26 @@ class ShieldUpgradeTest(unittest.TestCase):
                     self.assertIsNone(install.upgrade_config(self.cfg, self.stage))
 
 
+class ConfigureIPv6Test(unittest.TestCase):
+    def test_ipv6_public_host_binds_ipv6(self):
+        with TemporaryDirectory() as directory:
+            stage = Path(directory)
+
+            def fake_init(cmd, **kwargs):
+                cfg_path = Path(cmd[2])
+                install.write_json(cfg_path, {"listen": "0.0.0.0:443", "udp_listen": "0.0.0.0:8443", "epoch": "2026-12"})
+                install.write_json(stage / "users.json", [{"name": "default", "id": "0011223344556677", "psk": "11" * 32}])
+
+            with patch.object(install.subprocess, "run", side_effect=fake_init), \
+                 patch.object(install.subprocess, "check_output", return_value="protom://0011223344556677:" + "11" * 32 + "@[2001:db8::1]:443?epoch=2026-12&secret=" + "22" * 32 + "&shield=off\n"), \
+                 patch("builtins.input", side_effect=["443", "8443", "2001:db8::1", "default", ""]), \
+                 patch.object(install.getpass, "getpass", return_value=""):
+                install.configure(stage)
+
+            cfg = json.loads((stage / "server.json").read_text())
+            self.assertEqual(cfg["listen"], "[::]:443")
+            self.assertEqual(cfg["udp_listen"], "[::]:8443")
+
+
 if __name__ == "__main__":
     unittest.main()
