@@ -13,11 +13,13 @@
 package socks5
 
 import (
+	"context"
 	"crypto/subtle"
 	"errors"
 	"io"
 	"log"
 	"net"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -53,6 +55,15 @@ type Config struct {
 	// OnTraffic, if set, receives application payload byte deltas (tx, rx)
 	// forwarded through this SOCKS5 server.
 	OnTraffic func(tx, rx int64)
+	// ShouldBypass, if set, reports whether traffic to host (domain or IP
+	// literal) should bypass the protoM tunnel and dial directly.
+	ShouldBypass func(host string) bool
+	// DirectDial, if set, dials bypassed TCP connections directly without the
+	// protoM tunnel. If nil when ShouldBypass returns true, net.Dialer is used.
+	DirectDial func(ctx context.Context, network, addr string) (net.Conn, error)
+	// DirectUDP, if set, opens direct UDP sockets for bypassed UDP ASSOCIATE
+	// datagrams. If nil when ShouldBypass returns true, net.ListenUDP is used.
+	DirectUDP func(ctx context.Context, network, addr string) (*net.UDPConn, error)
 }
 
 // Association is one datagram association.
@@ -63,8 +74,9 @@ type Association interface {
 
 // Server is the local SOCKS5 listener.
 type Server struct {
-	cfg Config
-	ln  net.Listener
+	cfg     Config
+	ln      net.Listener
+	closeCh chan struct{}
 
 	mu     sync.Mutex
 	closed bool
@@ -76,7 +88,11 @@ func New(cfg Config) *Server {
 	if cfg.HandshakeTimeout <= 0 {
 		cfg.HandshakeTimeout = 30 * time.Second
 	}
-	return &Server{cfg: cfg, conns: make(map[net.Conn]struct{})}
+	return &Server{
+		cfg:     cfg,
+		closeCh: make(chan struct{}),
+		conns:   make(map[net.Conn]struct{}),
+	}
 }
 
 // Listen binds the configured address.
@@ -134,6 +150,7 @@ func (s *Server) Close() error {
 		return nil
 	}
 	s.closed = true
+	close(s.closeCh)
 	conns := make([]net.Conn, 0, len(s.conns))
 	for c := range s.conns {
 		conns = append(conns, c)
@@ -241,6 +258,11 @@ func (s *Server) serveConn(conn net.Conn) {
 		return
 	}
 
+	if s.shouldBypass(addr.Host) {
+		s.connectDirect(conn, addr)
+		return
+	}
+
 	if s.cfg.FirstDataWait > 0 {
 		s.connectOptimistic(conn, addr)
 		return
@@ -305,6 +327,87 @@ func (s *Server) wrapStream(st *mux.Stream) netx.TunnelStream {
 	}
 	return &netx.CountingStream{TunnelStream: st, OnTraffic: s.cfg.OnTraffic}
 }
+
+func (s *Server) shouldBypass(host string) bool {
+	return s.cfg.ShouldBypass != nil && host != "" && s.cfg.ShouldBypass(host)
+}
+
+func (s *Server) dialDirectTCP(addr mux.Addr) (net.Conn, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), s.cfg.HandshakeTimeout)
+	defer cancel()
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-s.closeCh:
+			cancel()
+		case <-done:
+		}
+	}()
+	target := net.JoinHostPort(addr.Host, strconv.Itoa(int(addr.Port)))
+	if s.cfg.DirectDial != nil {
+		return s.cfg.DirectDial(ctx, "tcp", target)
+	}
+	d := net.Dialer{Timeout: s.cfg.HandshakeTimeout}
+	return d.DialContext(ctx, "tcp", target)
+}
+
+func (s *Server) connectDirect(conn net.Conn, addr mux.Addr) {
+	direct, err := s.dialDirectTCP(addr)
+	if err != nil {
+		s.reply(conn, directReplyCode(err))
+		return
+	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		direct.Close()
+		return
+	}
+	s.conns[direct] = struct{}{}
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		delete(s.conns, direct)
+		s.mu.Unlock()
+		direct.Close()
+	}()
+
+	if err := s.reply(conn, 0x00); err != nil {
+		return
+	}
+	conn.SetDeadline(time.Time{})
+
+	var st netx.TunnelStream = &directStream{conn: direct, dying: s.closeCh}
+	if s.cfg.OnTraffic != nil {
+		st = &netx.CountingStream{TunnelStream: st, OnTraffic: s.cfg.OnTraffic}
+	}
+	netx.Bridge(conn, nil, st, nil)
+}
+
+func directReplyCode(err error) byte {
+	var ne net.Error
+	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout()) {
+		return 0x04 // host unreachable
+	}
+	return 0x05 // connection refused / failed
+}
+
+type directStream struct {
+	conn  net.Conn
+	dying <-chan struct{}
+}
+
+func (d *directStream) Read(p []byte) (int, error)  { return d.conn.Read(p) }
+func (d *directStream) Write(p []byte) (int, error) { return d.conn.Write(p) }
+func (d *directStream) Close() error {
+	if cw, ok := d.conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return d.conn.Close()
+}
+func (d *directStream) Reset()                     { _ = d.conn.Close() }
+func (d *directStream) ConnDying() <-chan struct{} { return d.dying }
 
 // authUserPass performs RFC 1929 username/password subnegotiation.
 func (s *Server) authUserPass(conn net.Conn) bool {
@@ -402,6 +505,66 @@ func (s *Server) serveAssociate(conn net.Conn) {
 	}
 	conn.SetDeadline(time.Time{})
 
+	var (
+		directMu   sync.Mutex
+		directSock *net.UDPConn
+		directDone bool
+	)
+	defer func() {
+		directMu.Lock()
+		directDone = true
+		sock := directSock
+		directSock = nil
+		directMu.Unlock()
+		if sock != nil {
+			_ = sock.Close()
+		}
+	}()
+	getDirectUDP := func() (*net.UDPConn, error) {
+		directMu.Lock()
+		defer directMu.Unlock()
+		if directDone {
+			return nil, net.ErrClosed
+		}
+		if directSock != nil {
+			return directSock, nil
+		}
+		var (
+			sock *net.UDPConn
+			uerr error
+		)
+		if s.cfg.DirectUDP != nil {
+			sock, uerr = s.cfg.DirectUDP(context.Background(), "udp", "")
+		} else {
+			sock, uerr = net.ListenUDP("udp", nil)
+		}
+		if uerr != nil {
+			return nil, uerr
+		}
+		directSock = sock
+		go func(u *net.UDPConn) {
+			rbuf := make([]byte, 65535)
+			for {
+				rn, rfrom, rerr := u.ReadFromUDP(rbuf)
+				if rerr != nil {
+					return
+				}
+				to := client.Load()
+				if to == nil {
+					continue
+				}
+				if s.cfg.OnTraffic != nil && rn > 0 {
+					s.cfg.OnTraffic(0, int64(rn))
+				}
+				srcAddr := udpAddrToMux(rfrom)
+				if b, perr := packUDP(srcAddr, rbuf[:rn]); perr == nil {
+					_, _ = relay.WriteToUDP(b, to)
+				}
+			}
+		}(sock)
+		return sock, nil
+	}
+
 	go func() {
 		buf := make([]byte, 65535)
 		for {
@@ -420,12 +583,33 @@ func (s *Server) serveAssociate(conn net.Conn) {
 			if s.cfg.DropUDP != nil && s.cfg.DropUDP(dst) {
 				continue
 			}
+			if s.shouldBypass(dst.Host) {
+				sock, uerr := getDirectUDP()
+				if uerr != nil {
+					continue
+				}
+				target, rerr := net.ResolveUDPAddr("udp", net.JoinHostPort(dst.Host, strconv.Itoa(int(dst.Port))))
+				if rerr != nil {
+					continue
+				}
+				if wn, werr := sock.WriteToUDP(body, target); werr == nil && wn > 0 && s.cfg.OnTraffic != nil {
+					s.cfg.OnTraffic(int64(wn), 0)
+				}
+				continue
+			}
 			assoc.Send(dst, body)
 		}
 	}()
 
 	// RFC 1928: the association ends with its TCP connection.
 	io.Copy(io.Discard, conn)
+}
+
+func udpAddrToMux(a *net.UDPAddr) mux.Addr {
+	if ip4 := a.IP.To4(); ip4 != nil {
+		return mux.Addr{ATYP: 1, Host: ip4.String(), Port: uint16(a.Port)}
+	}
+	return mux.Addr{ATYP: 4, Host: a.IP.To16().String(), Port: uint16(a.Port)}
 }
 
 // packUDP builds the RFC 1928 UDP request header around a datagram.

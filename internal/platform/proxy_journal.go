@@ -20,11 +20,13 @@ var errJournalNotFound = errors.New("platform: proxy recovery journal not found"
 // ProxyJournal records original and applied proxy state atomically on disk so
 // crashes never strand the OS pointing at a dead local proxy.
 type ProxyJournal struct {
-	Version   int        `json:"version"`
-	OwnerID   string     `json:"owner_id"`
-	CreatedAt time.Time  `json:"created_at"`
-	Original  ProxyState `json:"original"`
-	Applied   ProxyState `json:"applied"`
+	Version            int                   `json:"version"`
+	OwnerID            string                `json:"owner_id"`
+	CreatedAt          time.Time             `json:"created_at"`
+	Original           ProxyState            `json:"original"`
+	Applied            ProxyState            `json:"applied"`
+	MechanismOriginals map[string]ProxyState `json:"mechanism_originals,omitempty"`
+	MechanismApplied   map[string]ProxyState `json:"mechanism_applied,omitempty"`
 }
 
 func proxyJournalPath(stateDir string) string {
@@ -94,6 +96,20 @@ func readProxyJournal(path string) (*ProxyJournal, error) {
 	}
 	j.Original = j.Original.Normalize()
 	j.Applied = j.Applied.Normalize()
+	if len(j.MechanismOriginals) > 0 {
+		norm := make(map[string]ProxyState, len(j.MechanismOriginals))
+		for k, v := range j.MechanismOriginals {
+			norm[k] = v.Normalize()
+		}
+		j.MechanismOriginals = norm
+	}
+	if len(j.MechanismApplied) > 0 {
+		norm := make(map[string]ProxyState, len(j.MechanismApplied))
+		for k, v := range j.MechanismApplied {
+			norm[k] = v.Normalize()
+		}
+		j.MechanismApplied = norm
+	}
 	return &j, nil
 }
 

@@ -8,6 +8,7 @@ import (
 	"io"
 	mrand "math/rand/v2"
 	"net"
+	"net/netip"
 	"slices"
 	"strconv"
 	"sync"
@@ -69,6 +70,7 @@ type ClientConfig struct {
 	DialContext func(ctx context.Context, network, addr string) (net.Conn, error)
 	ListenUDP   func(ctx context.Context, network, addr string) (*net.UDPConn, error)
 	ResolveIP   func(ctx context.Context, host string) (net.IP, error)
+	ResolveIPs  func(ctx context.Context, host string) ([]net.IP, error)
 }
 
 // Client is a pool of protoM connections. Dial opens a stream on the
@@ -88,6 +90,9 @@ type Client struct {
 
 	mu          sync.Mutex
 	closed      bool
+	gen         uint64
+	dialCtx     context.Context
+	dialCancel  context.CancelFunc
 	pool        []*poolEntry
 	flights     []*dialFlight // connections being opened
 	peerCap     int           // the server's stream cap, once a connection revealed it
@@ -171,14 +176,71 @@ func NewClient(cfg ClientConfig) *Client {
 		cfg.ConnectTimeout = 10 * time.Second
 	}
 	closeCtx, closeCancel := context.WithCancel(context.Background())
+	dialCtx, dialCancel := context.WithCancel(closeCtx)
 	c := &Client{
 		cfg:         cfg,
 		src:         newDialectSource(cfg.DialectSecret, cfg.Epoch, cfg.EpochDays, cfg.NoShield),
 		closeCtx:    closeCtx,
 		closeCancel: closeCancel,
+		dialCtx:     dialCtx,
+		dialCancel:  dialCancel,
 	}
 	go c.maintain()
 	return c
+}
+
+// ResetConnections proactively closes and discards all pooled transport
+// connections, cancels any in-flight dials from before the reset, and clears
+// learned cutoff backoff state so the next request dials fresh immediately
+// (for example, after system sleep/wake or a network interface switch).
+func (c *Client) ResetConnections() {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	c.gen++
+	oldCancel := c.dialCancel
+	c.dialCtx, c.dialCancel = context.WithCancel(c.closeCtx)
+	pool := c.pool
+	c.pool = nil
+	c.flights = nil
+	for _, e := range pool {
+		ms := e.conn.Stats()
+		c.retiredSent += ms.BytesSent
+		c.retiredRecv += ms.BytesRecv
+	}
+	c.mu.Unlock()
+
+	if oldCancel != nil {
+		oldCancel()
+	}
+	for _, e := range pool {
+		e.conn.Close()
+	}
+	c.cutoff.reset()
+}
+
+// ResolvedRemoteIPs returns the unique remote IP addresses currently reached by
+// pooled transport connections.
+func (c *Client) ResolvedRemoteIPs() []netip.Addr {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	seen := make(map[netip.Addr]struct{}, len(c.pool))
+	out := make([]netip.Addr, 0, len(c.pool))
+	for _, e := range c.pool {
+		if e.remoteIP == "" {
+			continue
+		}
+		if ip, err := netip.ParseAddr(e.remoteIP); err == nil {
+			ip = ip.Unmap()
+			if _, ok := seen[ip]; !ok {
+				seen[ip] = struct{}{}
+				out = append(out, ip)
+			}
+		}
+	}
+	return out
 }
 
 // Close tears down every connection; Dial fails afterwards.
@@ -186,14 +248,20 @@ func (c *Client) Close() {
 	c.closeCancel()
 	c.mu.Lock()
 	c.closed = true
+	oldCancel := c.dialCancel
+	c.dialCancel = nil
 	pool := c.pool
 	c.pool = nil
+	c.flights = nil
 	for _, e := range pool {
 		ms := e.conn.Stats()
 		c.retiredSent += ms.BytesSent
 		c.retiredRecv += ms.BytesRecv
 	}
 	c.mu.Unlock()
+	if oldCancel != nil {
+		oldCancel()
+	}
 	for _, e := range pool {
 		e.conn.Close()
 	}
@@ -217,6 +285,10 @@ func (c *Client) DialWithContext(ctx context.Context, a mux.Addr, first []byte) 
 	for i := 0; i < maxDialAttempts; i++ {
 		e, err := c.entry(ctx)
 		if err != nil {
+			if errors.Is(err, errPoolReset) {
+				last = err
+				continue
+			}
 			return nil, err
 		}
 		st, err := e.conn.OpenWith(a, first)
@@ -375,21 +447,33 @@ func (c *Client) entry(ctx context.Context) (*poolEntry, error) {
 	if f == nil {
 		f = &dialFlight{done: make(chan struct{}), slots: perConn}
 		c.flights = append(c.flights, f)
+		gen := c.gen
+		dctx := c.dialCtx
 		go func() {
-			e, err := c.connect(c.closeCtx)
+			e, err := c.connect(dctx)
+			var discard *mux.Conn
 			c.mu.Lock()
 			if err == nil {
-				if c.closed {
-					e.conn.Close()
+				switch {
+				case c.closed:
+					discard = e.conn
 					e, err = nil, ErrClosed
-				} else {
+				case c.gen != gen:
+					discard = e.conn
+					e, err = nil, errPoolReset
+				default:
 					c.pool = append(c.pool, e)
 				}
+			} else if c.gen != gen && !c.closed {
+				err = errPoolReset
 			}
 			f.entry, f.err = e, err
 			c.flights = slices.DeleteFunc(c.flights, func(x *dialFlight) bool { return x == f })
 			close(f.done)
 			c.mu.Unlock()
+			if discard != nil {
+				discard.Close()
+			}
 		}()
 	}
 	f.slots--
@@ -417,6 +501,10 @@ func (c *Client) DialUDP(recv func(src mux.Addr, payload []byte), reportLoss boo
 		var err error
 		e, err = c.entry(c.closeCtx)
 		if err != nil {
+			if errors.Is(err, errPoolReset) {
+				lastErr = err
+				continue
+			}
 			return nil, err
 		}
 		if _, err = rand.Read(id[:]); err != nil {
@@ -502,17 +590,112 @@ func (c *Client) serverAddr() string {
 	return net.JoinHostPort(host, strconv.Itoa(port))
 }
 
+// resolveDialAddrs resolves a non-IP host:port target using c.cfg.ResolveIPs
+// (or c.cfg.ResolveIP) when configured, avoiding system DNS lookups (and TUN
+// DNS loops) while returning all candidate IPs and leaving IP literals and
+// c.cfg.Server untouched.
+func (c *Client) resolveDialAddrs(ctx context.Context, addr string) ([]string, error) {
+	if c.cfg.ResolveIPs == nil && c.cfg.ResolveIP == nil {
+		return []string{addr}, nil
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil || host == "" {
+		return []string{addr}, nil
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return []string{addr}, nil
+	}
+	if c.cfg.ResolveIPs != nil {
+		ips, err := c.cfg.ResolveIPs(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+		targets := make([]string, 0, len(ips))
+		seen := make(map[string]bool, len(ips))
+		for _, ip := range ips {
+			if len(ip) == 0 {
+				continue
+			}
+			if v4 := ip.To4(); v4 != nil {
+				ip = v4
+			}
+			s := ip.String()
+			if seen[s] {
+				continue
+			}
+			seen[s] = true
+			targets = append(targets, net.JoinHostPort(s, port))
+		}
+		if len(targets) == 0 {
+			return nil, fmt.Errorf("transport: ResolveIPs returned empty IP list for %s", host)
+		}
+		return targets, nil
+	}
+	ip, err := c.cfg.ResolveIP(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	if len(ip) == 0 {
+		return nil, fmt.Errorf("transport: ResolveIP returned empty IP for %s", host)
+	}
+	if v4 := ip.To4(); v4 != nil {
+		ip = v4
+	}
+	return []string{net.JoinHostPort(ip.String(), port)}, nil
+}
+
 // dialPath connects to the server directly or through a random working entry.
 // Entries forward to a fixed exit, so the port range does not apply to them.
 func (c *Client) dialPath(ctx context.Context) (net.Conn, error) {
 	dialOne := func(addr string) (net.Conn, error) {
-		if c.cfg.DialContext != nil {
-			dctx, cancel := context.WithTimeout(ctx, c.cfg.ConnectTimeout)
-			defer cancel()
-			return c.cfg.DialContext(dctx, "tcp", addr)
+		dctx, cancel := context.WithTimeout(ctx, c.cfg.ConnectTimeout)
+		defer cancel()
+		targets, err := c.resolveDialAddrs(dctx, addr)
+		if err != nil {
+			return nil, err
 		}
-		dialer := net.Dialer{Timeout: c.cfg.ConnectTimeout}
-		return dialer.DialContext(ctx, "tcp", addr)
+		var lastErr error
+		for idx, target := range targets {
+			if err := dctx.Err(); err != nil {
+				if lastErr != nil {
+					return nil, lastErr
+				}
+				return nil, err
+			}
+			attemptCtx := dctx
+			var attemptCancel context.CancelFunc
+			if remaining := len(targets) - idx; remaining > 1 {
+				if deadline, ok := dctx.Deadline(); ok {
+					left := time.Until(deadline)
+					if left <= 0 {
+						if lastErr != nil {
+							return nil, lastErr
+						}
+						return nil, dctx.Err()
+					}
+					budget := left / time.Duration(remaining)
+					if budget < 250*time.Millisecond && left > 250*time.Millisecond {
+						budget = 250 * time.Millisecond
+					}
+					attemptCtx, attemptCancel = context.WithTimeout(dctx, budget)
+				}
+			}
+			var conn net.Conn
+			if c.cfg.DialContext != nil {
+				conn, err = c.cfg.DialContext(attemptCtx, "tcp", target)
+			} else {
+				dialer := net.Dialer{Timeout: c.cfg.ConnectTimeout}
+				conn, err = dialer.DialContext(attemptCtx, "tcp", target)
+			}
+			if attemptCancel != nil {
+				attemptCancel()
+			}
+			if err == nil {
+				return conn, nil
+			}
+			lastErr = err
+		}
+		return nil, lastErr
 	}
 	if len(c.cfg.Entries) == 0 {
 		return dialOne(c.serverAddr())
@@ -662,3 +845,5 @@ func (c *Client) maintain() {
 
 // ErrClosed is returned by Dial after Close.
 var ErrClosed = errors.New("transport: client is closed")
+
+var errPoolReset = errors.New("transport: connection pool reset")

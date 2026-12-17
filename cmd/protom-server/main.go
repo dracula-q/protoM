@@ -11,6 +11,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -19,7 +20,7 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	osuser "os/user"
@@ -30,8 +31,9 @@ import (
 	"syscall"
 	"time"
 
+	"protom/internal/adminapi"
 	"protom/internal/config"
-	"protom/internal/netx"
+	"protom/internal/metrics"
 	"protom/internal/transport"
 )
 
@@ -46,6 +48,8 @@ func main() {
 	listUsers := flag.Bool("list-users", false, "list configured users without printing keys, then exit")
 	testCfg := flag.Bool("test-config", false, "validate config, secret and users files, then exit")
 	userName := flag.String("user", "", "with -link: print only this named user's link")
+	metricsListenFlag := flag.String("metrics-listen", "", "optional address to expose Prometheus /metrics on (overrides metrics_listen in config)")
+	adminListenFlag := flag.String("admin-listen", "", "optional address for the HTTP/HTTPS Admin API (overrides admin_listen in config)")
 	version := flag.Bool("version", false, "print the version, then exit")
 	flag.Parse()
 
@@ -94,6 +98,18 @@ func main() {
 	if err != nil {
 		log.Fatalf("loading config: %v", err)
 	}
+	if *metricsListenFlag != "" {
+		if err := metrics.ValidateListenAddr(*metricsListenFlag); err != nil {
+			log.Fatalf("-metrics-listen: %v", err)
+		}
+		cfg.MetricsListen = *metricsListenFlag
+	}
+	if *adminListenFlag != "" {
+		if err := metrics.ValidateListenAddr(*adminListenFlag); err != nil {
+			log.Fatalf("-admin-listen: %v", err)
+		}
+		cfg.AdminListen = *adminListenFlag
+	}
 	if *add != "" || *remove != "" {
 		if err := editUsers(cfg.UsersFile, *add, *remove); err != nil {
 			log.Fatal(err)
@@ -122,6 +138,27 @@ func main() {
 		if len(users) == 0 {
 			log.Fatalf("users file (%s) has no users; add one before starting the server", cfg.UsersFile)
 		}
+		if cfg.AdminListen != "" || cfg.SubListen != "" {
+			tok, err := config.LoadAdminToken(cfg)
+			if err != nil {
+				log.Fatalf("admin token: %v", err)
+			}
+			if err := adminapi.ValidateStaticConfig(adminapi.Config{
+				AdminListen:      cfg.AdminListen,
+				Token:            tok,
+				TLSCert:          cfg.AdminTLSCert,
+				TLSKey:           cfg.AdminTLSKey,
+				TLSClientCA:      cfg.AdminTLSClientCA,
+				SubListen:        cfg.SubListen,
+				SubPublicAddr:    cfg.SubPublicAddr,
+				SubTitle:         cfg.SubTitle,
+				SubIntervalHours: cfg.SubIntervalHours,
+				ServerListen:     cfg.Listen,
+				UsersFile:        cfg.UsersFile,
+			}); err != nil {
+				log.Fatalf("admin config: %v", err)
+			}
+		}
 		fmt.Printf("config ok: listen=%s udp=%s epoch=%q users=%d shield=%t\n",
 			cfg.Listen, cfg.UDPListen, cfg.Epoch, len(users), !cfg.NoShield())
 		return
@@ -135,13 +172,13 @@ func main() {
 	reload := make(chan os.Signal, 1)
 	signal.Notify(reload, syscall.SIGHUP)
 	defer signal.Stop(reload)
-	users, err := config.LoadUsers(cfg.UsersFile)
+	namedUsers, err := config.LoadNamedUsers(cfg.UsersFile)
 	if err != nil {
 		log.Fatalf("loading users (%s): %v", cfg.UsersFile, err)
 	}
 
 	srvCfg := transport.ServerConfig{
-		Users:          users,
+		Accounts:       adminapi.AccountsFromUsers(namedUsers),
 		DialectSecret:  secret,
 		Epoch:          cfg.Epoch,
 		Listen:         cfg.Listen,
@@ -169,9 +206,104 @@ func main() {
 	if err := srv.Listen(); err != nil {
 		log.Fatalf("listen: %v", err)
 	}
+
+	var metricsSrv *http.Server
+	if cfg.MetricsListen != "" {
+		reg := metrics.NewRegistry()
+		reg.Register(metrics.ServerCollector(transport.Version, func() metrics.ServerMetrics {
+			snap := srv.MetricsSnapshot()
+			um := make([]metrics.UserMetrics, len(snap.Users))
+			for i, u := range snap.Users {
+				um[i] = metrics.UserMetrics{
+					User:           u.Label,
+					ActiveSessions: u.ActiveSessions,
+					BytesTX:        u.DownloadBytes,
+					BytesRX:        u.UploadBytes,
+					QuotaBytes:     u.QuotaBytes,
+				}
+			}
+			return metrics.ServerMetrics{
+				UptimeSeconds:      snap.UptimeSeconds,
+				ActiveSessions:     int64(snap.ActiveSessions),
+				ActiveStreams:      int64(snap.ActiveStreams),
+				HandshakesOK:       snap.HandshakesOK,
+				HandshakesFailed:   snap.HandshakesFailed,
+				HandshakesRejected: snap.HandshakesRejected,
+				BytesTX:            snap.BytesTX,
+				BytesRX:            snap.BytesRX,
+				UDPPacketsTX:       snap.UDPPacketsTX,
+				UDPPacketsRX:       snap.UDPPacketsRX,
+				Users:              um,
+			}
+		}))
+		ms, mln, err := metrics.StartHTTPServer(cfg.MetricsListen, reg)
+		if err != nil {
+			srv.Close()
+			log.Fatalf("metrics: %v", err)
+		}
+		metricsSrv = ms
+		log.Printf("protoM %s metrics listening on http://%s/metrics", transport.Version, mln.Addr())
+	}
+
+	var adminSvc *adminapi.Service
+	if cfg.AdminListen != "" || cfg.SubListen != "" {
+		tok, err := config.LoadAdminToken(cfg)
+		if err != nil {
+			if metricsSrv != nil {
+				_ = metricsSrv.Close()
+			}
+			srv.Close()
+			log.Fatalf("admin token: %v", err)
+		}
+		svc, err := adminapi.New(adminapi.Config{
+			AdminListen:      cfg.AdminListen,
+			Token:            tok,
+			TLSCert:          cfg.AdminTLSCert,
+			TLSKey:           cfg.AdminTLSKey,
+			TLSClientCA:      cfg.AdminTLSClientCA,
+			SubListen:        cfg.SubListen,
+			SubPublicAddr:    cfg.SubPublicAddr,
+			SubTitle:         cfg.SubTitle,
+			SubIntervalHours: cfg.SubIntervalHours,
+			ServerListen:     cfg.Listen,
+			Epoch:            cfg.Epoch,
+			EpochDays:        cfg.EpochDays,
+			NoShield:         cfg.NoShield(),
+			DialectSecret:    secret,
+			UsersFile:        cfg.UsersFile,
+			Version:          transport.Version,
+			Backend:          srv,
+		})
+		if err != nil {
+			if metricsSrv != nil {
+				_ = metricsSrv.Close()
+			}
+			srv.Close()
+			log.Fatalf("admin api: %v", err)
+		}
+		if err := svc.Start(); err != nil {
+			if metricsSrv != nil {
+				_ = metricsSrv.Close()
+			}
+			srv.Close()
+			log.Fatalf("admin api start: %v", err)
+		}
+		adminSvc = svc
+		if addr := svc.AdminAddr(); addr != nil {
+			scheme := "http"
+			if cfg.AdminTLSCert != "" {
+				scheme = "https"
+			}
+			log.Printf("protoM %s admin API listening on %s://%s", transport.Version, scheme, addr)
+		}
+		if addr := svc.SubAddr(); addr != nil {
+			log.Printf("protoM %s subscription provider listening on http://%s", transport.Version, addr)
+		}
+	}
+
 	udpLo, udpHi := srv.UDPPorts()
 	log.Printf("protoM %s server listening on %s, UDP ports %d-%d (%d users, epoch %q)",
-		transport.Version, cfg.Listen, udpLo, udpHi, len(users), cfg.Epoch)
+		transport.Version, cfg.Listen, udpLo, udpHi, len(namedUsers), cfg.Epoch)
 
 	sig := make(chan os.Signal, 2)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
@@ -189,12 +321,31 @@ func main() {
 				log.Print("shutting down gracefully (send signal again to force)")
 				go func() {
 					defer close(shutdownDone)
+					if adminSvc != nil {
+						ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+						_ = adminSvc.Shutdown(ctx)
+						cancel()
+						if err := adminSvc.FlushTraffic(); err != nil {
+							log.Printf("flushing user traffic: %v", err)
+						}
+					}
+					if metricsSrv != nil {
+						ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+						_ = metricsSrv.Shutdown(ctx)
+						cancel()
+					}
 					srv.Shutdown(5 * time.Second)
 				}()
 				select {
 				case <-shutdownDone:
 				case <-sig:
 					log.Print("forcing shutdown")
+					if adminSvc != nil {
+						_ = adminSvc.Close()
+					}
+					if metricsSrv != nil {
+						_ = metricsSrv.Close()
+					}
 					srv.Close()
 					<-shutdownDone
 				}
@@ -206,13 +357,23 @@ func main() {
 				continue
 			case <-reload:
 			}
-			users, err := config.LoadUsers(cfg.UsersFile)
-			if err != nil {
-				log.Printf("users reload failed, keeping previous list: %v", err)
+			var accounts []transport.UserAccount
+			var reloadErr error
+			if adminSvc != nil {
+				accounts, reloadErr = adminSvc.ReloadFromDisk()
+			} else {
+				var loaded []config.NamedUser
+				loaded, reloadErr = config.LoadNamedUsers(cfg.UsersFile)
+				if reloadErr == nil {
+					accounts = adminapi.AccountsFromUsers(loaded)
+				}
+			}
+			if reloadErr != nil {
+				log.Printf("users reload failed, keeping previous list: %v", reloadErr)
 				continue
 			}
-			srv.ReplaceUsers(users)
-			log.Printf("reloaded %d users", len(users))
+			srv.ReplaceAccounts(accounts)
+			log.Printf("reloaded %d users", len(accounts))
 		}
 	}()
 
@@ -275,28 +436,7 @@ func printLinks(out io.Writer, cfg *config.Server, secret [32]byte, host, server
 // port or range. A bare host takes the ports from listen; host:port is used as
 // given, for a server behind port forwarding.
 func linkAddress(public, listen string) (server string, lo, hi int, err error) {
-	_, lo, hi, err = netx.SplitPortRange(listen)
-	if err != nil {
-		return "", 0, 0, err
-	}
-	if host, port, err := net.SplitHostPort(public); err == nil {
-		if hi > lo {
-			return "", 0, 0, fmt.Errorf("listen is a port range: give only the host, not %s", public)
-		}
-		p, perr := strconv.Atoi(port)
-		if perr != nil || p < 1 || p > 65535 {
-			return "", 0, 0, fmt.Errorf("bad port %q", port)
-		}
-		return net.JoinHostPort(host, port), 0, 0, nil
-	}
-	if lo == 0 {
-		return "", 0, 0, errors.New("listen has no fixed port: give host:port")
-	}
-	server = net.JoinHostPort(strings.Trim(public, "[]"), strconv.Itoa(lo))
-	if hi == lo {
-		return server, 0, 0, nil
-	}
-	return server, lo, hi, nil
+	return config.LinkAddress(public, listen)
 }
 
 // starterConfig is the server.json -init writes when there is none.

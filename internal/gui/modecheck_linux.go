@@ -10,7 +10,7 @@ import (
 	"protom/internal/platform"
 )
 
-func checkPlatformTunAvailability(_ string) ModeAvailability {
+func checkPlatformTunAvailability(_, helperIPC string) ModeAvailability {
 	if _, err := os.Stat("/dev/net/tun"); err != nil {
 		return ModeAvailability{
 			Available: false,
@@ -26,7 +26,18 @@ func checkPlatformTunAvailability(_ string) ModeAvailability {
 		if strings.Contains(msg, "/dev/net/tun") {
 			return ModeAvailability{Available: false, Reason: "/dev/net/tun missing"}
 		}
+		if isHelperAvailable(helperIPC) {
+			return ModeAvailability{Available: true}
+		}
 		return ModeAvailability{Available: false, Reason: "helper not installed"}
 	}
 	return ModeAvailability{Available: false, Reason: "TUN unavailable on this host"}
+}
+
+func recoverPlatformResolvConf() error {
+	return platform.RecoverLinuxResolvConf()
+}
+
+func recoverPlatformTunBypassRoutes() error {
+	return platform.RecoverPlatformTunBypassRoutes()
 }

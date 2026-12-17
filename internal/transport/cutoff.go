@@ -74,3 +74,13 @@ func (t *cutoffTracker) current(now time.Time) int {
 	}
 	return t.limit
 }
+
+// reset clears learned volume-cutoff state (e.g. after wake from sleep or a
+// network change where previous path characteristics no longer apply).
+func (t *cutoffTracker) reset() {
+	t.mu.Lock()
+	t.deaths = nil
+	t.limit = 0
+	t.limitAt = time.Time{}
+	t.mu.Unlock()
+}

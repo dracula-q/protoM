@@ -3,6 +3,7 @@ package tunnel
 import (
 	"context"
 	"io"
+	"net"
 	"sync"
 
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -17,6 +18,8 @@ type activeTCP struct {
 	ep     tcpip.Endpoint
 	conn   *gonet.TCPConn
 	stream *mux.Stream
+	direct net.Conn
+	isDNS  bool
 	once   sync.Once
 }
 
@@ -24,6 +27,9 @@ func (a *activeTCP) abort() {
 	a.once.Do(func() {
 		if a.stream != nil {
 			a.stream.Reset()
+		}
+		if a.direct != nil {
+			_ = a.direct.Close()
 		}
 		if a.ep != nil {
 			a.ep.Abort()
@@ -86,11 +92,50 @@ func (st *Stack) handleTCP(r *tcp.ForwarderRequest) {
 		return
 	}
 
-	var dst mux.Addr
-	if up, ok := st.dns.match(dstAddrPort); ok {
-		dst = up
-		st.dnsQueriesTCP.Add(1)
-	} else {
+	var (
+		dst   mux.Addr
+		isDNS bool
+	)
+	if !st.isDNSBypassed(dstAddrPort.Addr()) {
+		if up, ok := st.dns.match(dstAddrPort); ok {
+			dst = up
+			isDNS = true
+			st.dnsQueriesTCP.Add(1)
+		}
+	}
+
+	if !isDNS && st.shouldDirect(dstAddrPort.Addr()) {
+		directConn, err := st.dialDirectTCP(st.ctx, dstAddrPort.String())
+		if err != nil {
+			r.Complete(true)
+			return
+		}
+		var wq waiter.Queue
+		ep, tcperr := r.CreateEndpoint(&wq)
+		if tcperr != nil {
+			_ = directConn.Close()
+			r.Complete(true)
+			return
+		}
+		r.Complete(false)
+
+		conn := gonet.NewTCPConn(&wq, ep)
+		active := &activeTCP{ep: ep, conn: conn, direct: directConn, isDNS: dstAddrPort.Port() == 53}
+		if !st.registerTCP(active) {
+			active.abort()
+			return
+		}
+		st.directTCP.Add(1)
+		defer func() {
+			st.unregisterTCP(active)
+			_ = directConn.Close()
+			_ = conn.Close()
+		}()
+		st.bridgeDirectTCP(active)
+		return
+	}
+
+	if !isDNS {
 		var err error
 		dst, err = addrPortToMux(dstAddrPort)
 		if err != nil {
@@ -122,7 +167,7 @@ func (st *Stack) handleTCP(r *tcp.ForwarderRequest) {
 	r.Complete(false)
 
 	conn := gonet.NewTCPConn(&wq, ep)
-	active := &activeTCP{ep: ep, conn: conn, stream: stream}
+	active := &activeTCP{ep: ep, conn: conn, stream: stream, isDNS: isDNS}
 	if !st.registerTCP(active) {
 		active.abort()
 		return
@@ -183,8 +228,15 @@ func (st *Stack) bridgeTCP(a *activeTCP) {
 	// stream -> local TCPConn
 	go func() {
 		defer wg.Done()
+		var dstWriter io.Writer = a.conn
+		if a.isDNS && st.split != nil && st.split.Active() {
+			dstWriter = &dnsSniffWriter{
+				w:       a.conn,
+				sniffer: tcpDNSSniffer{onMsg: st.inspectDNSResponse},
+			}
+		}
 		buf := make([]byte, defaultTCPCopyBufSize)
-		if _, err := io.CopyBuffer(a.conn, a.stream, buf); err != nil {
+		if _, err := io.CopyBuffer(dstWriter, a.stream, buf); err != nil {
 			a.ep.Abort()
 			_ = a.conn.Close()
 			return
@@ -221,4 +273,67 @@ func (st *Stack) bridgeTCP(a *activeTCP) {
 		_ = a.conn.CloseRead()
 		<-done
 	}
+}
+
+func (st *Stack) bridgeDirectTCP(a *activeTCP) {
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	// direct -> local TCPConn
+	go func() {
+		defer wg.Done()
+		var dstWriter io.Writer = a.conn
+		if a.isDNS && st.split != nil && st.split.Active() {
+			dstWriter = &dnsSniffWriter{
+				w:       a.conn,
+				sniffer: tcpDNSSniffer{onMsg: st.inspectDNSResponse},
+			}
+		}
+		buf := make([]byte, defaultTCPCopyBufSize)
+		if _, err := io.CopyBuffer(dstWriter, a.direct, buf); err != nil {
+			a.ep.Abort()
+			_ = a.conn.Close()
+			return
+		}
+		_ = a.conn.CloseWrite()
+	}()
+
+	// local TCPConn -> direct
+	go func() {
+		defer wg.Done()
+		buf := make([]byte, defaultTCPCopyBufSize)
+		if _, err := io.CopyBuffer(a.direct, a.conn, buf); err != nil {
+			_ = a.direct.Close()
+			return
+		}
+		if cw, ok := a.direct.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		}
+	}()
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-st.ctx.Done():
+		a.abort()
+		<-done
+	}
+}
+
+// dnsSniffWriter feeds TCP DNS response bytes to tcpDNSSniffer BEFORE writing
+// them to the local TUN socket so resolved IPs are cached in SplitMatcher
+// before the application receives the DNS reply.
+type dnsSniffWriter struct {
+	w       io.Writer
+	sniffer tcpDNSSniffer
+}
+
+func (d *dnsSniffWriter) Write(p []byte) (int, error) {
+	d.sniffer.Feed(p)
+	return d.w.Write(p)
 }

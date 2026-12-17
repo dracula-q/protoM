@@ -239,21 +239,22 @@ func queryWinINetConnection(connName string) (wininetConnSnapshot, error) {
 		return wininetConnSnapshot{}, callErr
 	}
 
-	readAndFree := func(val uint64) string {
-		if val == 0 {
+	readAndFree := func(val *uint64) string {
+		if *val == 0 {
 			return ""
 		}
-		ptr := uintptr(val)
-		s := windows.UTF16PtrToString((*uint16)(unsafe.Pointer(ptr)))
-		_, _, _ = procGlobalFree.Call(ptr)
+		p := *(**uint16)(unsafe.Pointer(val))
+		s := windows.UTF16PtrToString(p)
+		_, _, _ = procGlobalFree.Call(uintptr(unsafe.Pointer(p)))
+		*val = 0
 		return s
 	}
 
 	return wininetConnSnapshot{
 		Flags:         flags,
-		ProxyServer:   readAndFree(opts[0].value),
-		ProxyBypass:   readAndFree(opts[1].value),
-		AutoconfigURL: readAndFree(opts[2].value),
+		ProxyServer:   readAndFree(&opts[0].value),
+		ProxyBypass:   readAndFree(&opts[1].value),
+		AutoconfigURL: readAndFree(&opts[2].value),
 	}, nil
 }
 

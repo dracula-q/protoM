@@ -15,3 +15,8 @@ func AdoptTunFD(fd int, mtu int) (TunDevice, error) {
 func openPlatformTun(TunConfig) (TunDevice, error) {
 	return nil, fmt.Errorf("%w: Android TUN must be opened via VpnService.Builder.establish() and passed to AdoptTunFD", ErrUnsupported)
 }
+
+// RecoverPlatformTunBypassRoutes is a no-op on Android (VpnService manages routes).
+func RecoverPlatformTunBypassRoutes() error {
+	return nil
+}

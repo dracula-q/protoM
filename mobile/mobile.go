@@ -8,18 +8,26 @@ package mobile
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"protom/core"
+	"protom/internal/logbuf"
 	"protom/internal/platform"
 	"protom/internal/profiles"
+	"protom/internal/settings"
+	"protom/internal/subscriptions"
 	"protom/internal/tunnel"
+	"protom/internal/updater"
 )
 
 const (
@@ -33,9 +41,15 @@ const (
 	defaultAndroidDNS         = "198.18.0.2"
 	defaultUpstreamDNS        = "1.1.1.1:53"
 	defaultNetworkMinInterval = 1500 * time.Millisecond
+	defaultPowerMinInterval   = 1000 * time.Millisecond
 	defaultStopTimeout        = 8 * time.Second
 	defaultProbeTimeout       = 10 * time.Second
 	defaultDiagnoseTimeout    = 45 * time.Second
+	defaultSubSyncTimeout     = 30 * time.Second
+	defaultSubSyncAllTimeout  = 60 * time.Second
+	defaultUpdateCheckTimeout = 20 * time.Second
+	defaultUpdateDLTimeout    = 10 * time.Minute
+	defaultThroughputInterval = 1 * time.Second
 )
 
 // Version returns the protoM mobile library version string.
@@ -114,43 +128,106 @@ func (a *secretBridgeAdapter) Persistent() bool {
 	return a.bridge.Persistent()
 }
 
+// mobileKillSwitchHook tracks fail-closed kill-switch state on mobile and
+// satisfies core.KillSwitchHook so Engine engages it on unexpected failure
+// and disengages it on intentional Stop / DisengageKillSwitch / reconnect.
+type mobileKillSwitchHook struct {
+	mu        sync.RWMutex
+	active    bool
+	bypassIPs []netip.Addr
+}
+
+func (h *mobileKillSwitchHook) Engage(bypassIPs []netip.Addr) error {
+	h.mu.Lock()
+	h.active = true
+	h.bypassIPs = slices.Clone(bypassIPs)
+	h.mu.Unlock()
+	return nil
+}
+
+func (h *mobileKillSwitchHook) Disengage() error {
+	h.mu.Lock()
+	h.active = false
+	h.bypassIPs = nil
+	h.mu.Unlock()
+	return nil
+}
+
+func (h *mobileKillSwitchHook) Active() bool {
+	if h == nil {
+		return false
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.active
+}
+
+func (h *mobileKillSwitchHook) BypassIPs() []netip.Addr {
+	if h == nil {
+		return nil
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return slices.Clone(h.bypassIPs)
+}
+
 // Controller is the single gobind-exported entry point owning protoM's profile
-// store, core.Engine, active Android TUN session, and network-change handling.
+// store, settings store, subscription scheduler, core.Engine, active Android
+// TUN session, and network/power-change handling.
 type Controller struct {
-	dataDir  string
-	bridge   PlatformBridge
-	listener EventListener
-	engine   *core.Engine
+	dataDir    string
+	bridge     PlatformBridge
+	listener   EventListener
+	engine     *core.Engine
+	ksHook     *mobileKillSwitchHook
+	httpClient *http.Client
+	logs       *logbuf.Ring
+	throughput *logbuf.ThroughputHistory
 
-	storeMu sync.RWMutex
-	store   *profiles.Store
+	storeMu       sync.RWMutex
+	store         *profiles.Store
+	settingsStore *settings.Store
+	scheduler     *subscriptions.Scheduler
 
-	mu             sync.Mutex
-	closed         bool
-	activeTracker  *socketTracker
-	activeMTU      int32
-	activeDNS      string
-	activeIPv6     string
-	lastNetChange  time.Time
-	netMinInterval time.Duration
-	netChangeCount int64
-	lastSnap       mobileSnapshot
+	mu               sync.Mutex
+	closed           bool
+	activeSessionID  uint64
+	endedSessionID   uint64
+	activeTracker    *socketTracker
+	activeMTU        int32
+	activeDNS        string
+	activeIPv6       string
+	lastNetChange    time.Time
+	netMinInterval   time.Duration
+	netChangeCount   int64
+	lastPowerResume  time.Time
+	powerMinInterval time.Duration
+	powerResumeCount int64
+	lastSnap         mobileSnapshot
 
 	diagMu     sync.Mutex
 	diagCancel context.CancelFunc
 
-	unsubEvents func()
-	quitCh      chan struct{}
-	eventDone   chan struct{}
-	closeOnce   sync.Once
+	unsubEvents    func()
+	quitCh         chan struct{}
+	eventDone      chan struct{}
+	samplerDone    chan struct{}
+	sampleInterval time.Duration
+	closeOnce      sync.Once
 }
 
 // NewController initializes a Controller backed by dataDir and the supplied
 // SecretBridge, PlatformBridge, and EventListener. If secrets is nil or not
 // persistent, the controller explicitly starts in volatile memory-only mode
-// (never writing plaintext secrets to disk) and surfaces that state in SnapshotJSON.
+// (never writing plaintext secrets or settings to disk) and surfaces that state
+// in SnapshotJSON.
 func NewController(dataDir string, secrets SecretBridge, bridge PlatformBridge, listener EventListener) (*Controller, error) {
 	store, err := openProfileStore(dataDir, secrets)
+	if err != nil {
+		return nil, errors.New(profiles.RedactError(err))
+	}
+
+	settingsStore, err := settings.Open(dataDir, store.InMemoryOnly())
 	if err != nil {
 		return nil, errors.New(profiles.RedactError(err))
 	}
@@ -159,27 +236,53 @@ func NewController(dataDir string, secrets SecretBridge, bridge PlatformBridge, 
 	evCh, unsub := eng.Subscribe()
 
 	c := &Controller{
-		dataDir:        dataDir,
-		bridge:         bridge,
-		listener:       listener,
-		engine:         eng,
-		store:          store,
-		netMinInterval: defaultNetworkMinInterval,
-		unsubEvents:    unsub,
-		quitCh:         make(chan struct{}),
-		eventDone:      make(chan struct{}),
+		dataDir:          dataDir,
+		bridge:           bridge,
+		listener:         listener,
+		engine:           eng,
+		ksHook:           &mobileKillSwitchHook{},
+		logs:             logbuf.NewRing(logbuf.DefaultCapacity),
+		throughput:       logbuf.NewThroughputHistory(logbuf.DefaultSampleCapacity),
+		store:            store,
+		settingsStore:    settingsStore,
+		netMinInterval:   defaultNetworkMinInterval,
+		powerMinInterval: defaultPowerMinInterval,
+		unsubEvents:      unsub,
+		quitCh:           make(chan struct{}),
+		eventDone:        make(chan struct{}),
+		samplerDone:      make(chan struct{}),
+		sampleInterval:   defaultThroughputInterval,
 	}
+	c.logs.Addf(logbuf.LevelInfo, "mobile", "controller initialized (storage=%s memory_only=%t)", store.BackendName(), store.InMemoryOnly())
+
+	sched, err := c.newSchedulerLocked(settingsStore, store)
+	if err != nil {
+		unsub()
+		return nil, errors.New(profiles.RedactError(err))
+	}
+	c.scheduler = sched
 
 	go c.forwardEvents(evCh)
+	go c.sampleThroughputLoop()
 	return c, nil
+}
+
+func (c *Controller) newSchedulerLocked(ss *settings.Store, ps *profiles.Store) (*subscriptions.Scheduler, error) {
+	return subscriptions.NewScheduler(subscriptions.SchedulerOptions{
+		Settings: ss,
+		Profiles: ps,
+		Fetcher:  subscriptions.NewFetcher(c.httpClient),
+	})
 }
 
 func openProfileStore(dataDir string, secrets SecretBridge) (*profiles.Store, error) {
 	var backend profiles.SecretBackend
 	allowInMem := false
+	memOnly := false
 	if secrets == nil || !secrets.Persistent() {
 		backend = profiles.NewMemorySecretBackend()
 		allowInMem = true
+		memOnly = true
 	} else {
 		backend = &secretBridgeAdapter{bridge: secrets}
 	}
@@ -187,12 +290,15 @@ func openProfileStore(dataDir string, secrets SecretBridge) (*profiles.Store, er
 		Dir:               dataDir,
 		Backend:           backend,
 		AllowInMemoryOnly: allowInMem,
+		MemoryOnly:        memOnly,
 	})
 }
 
 // RebindSecrets switches the profile store to a new SecretBridge (for example,
-// when retrying Android Keystore after a memory-only fallback). Fails if a
-// session is currently active.
+// when retrying Android Keystore after a memory-only fallback). Profiles from
+// the existing store are migrated while preserving their IDs and metadata; if
+// opening or migration fails, the original store remains intact and accessible.
+// Fails if a session is currently active.
 func (c *Controller) RebindSecrets(secrets SecretBridge) error {
 	if c == nil {
 		return errors.New("mobile: nil controller")
@@ -201,13 +307,63 @@ func (c *Controller) RebindSecrets(secrets SecretBridge) error {
 	if snap.State != core.StateIdle && snap.State != core.StateFailed {
 		return errors.New("mobile: stop active VPN session before rebinding storage")
 	}
+
+	c.storeMu.Lock()
+	defer c.storeMu.Unlock()
+
 	store, err := openProfileStore(c.dataDir, secrets)
 	if err != nil {
 		return errors.New(profiles.RedactError(err))
 	}
-	c.storeMu.Lock()
+	if c.store != nil {
+		if err := store.MigrateFrom(c.store); err != nil {
+			return errors.New(profiles.RedactError(err))
+		}
+	}
+
+	newSettings, err := settings.Open(c.dataDir, store.InMemoryOnly())
+	if err != nil {
+		return errors.New(profiles.RedactError(err))
+	}
+	if c.settingsStore != nil && c.settingsStore.MemoryOnly() && !newSettings.MemoryOnly() {
+		prev := c.settingsStore.Get()
+		_, _ = newSettings.Update(func(s *settings.Settings) error {
+			if s.SelectedProfileID == "" && prev.SelectedProfileID != "" {
+				s.SelectedProfileID = prev.SelectedProfileID
+			}
+			if prev.Autostart {
+				s.Autostart = true
+			}
+			if prev.AutoConnect {
+				s.AutoConnect = true
+			}
+			if prev.KillSwitch {
+				s.KillSwitch = true
+			}
+			if prev.Language != "" && prev.Language != settings.LangAuto {
+				s.Language = prev.Language
+			}
+			if prev.SplitTunnel.Mode != "" && prev.SplitTunnel.Mode != settings.SplitTunnelDisabled {
+				s.SplitTunnel = prev.SplitTunnel.Clone()
+			}
+			if len(prev.Subscriptions) > 0 && len(s.Subscriptions) == 0 {
+				s.Subscriptions = slices.Clone(prev.Subscriptions)
+			}
+			return nil
+		})
+	}
+
+	newSched, err := c.newSchedulerLocked(newSettings, store)
+	if err != nil {
+		return errors.New(profiles.RedactError(err))
+	}
+	oldSched := c.scheduler
 	c.store = store
-	c.storeMu.Unlock()
+	c.settingsStore = newSettings
+	c.scheduler = newSched
+	if oldSched != nil {
+		_ = oldSched.Close()
+	}
 	return nil
 }
 
@@ -232,11 +388,13 @@ func (c *Controller) StorageMode() string {
 }
 
 type mobileEvent struct {
-	Version int    `json:"version"`
-	Session int64  `json:"session"`
-	State   string `json:"state"`
-	Server  string `json:"server"`
-	Error   string `json:"error"`
+	Version          int    `json:"version"`
+	Session          int64  `json:"session"`
+	State            string `json:"state"`
+	Server           string `json:"server"`
+	Error            string `json:"error"`
+	KillSwitchActive bool   `json:"kill_switch_active"`
+	Notice           string `json:"notice,omitempty"`
 }
 
 func (c *Controller) forwardEvents(ch <-chan core.Event) {
@@ -254,22 +412,190 @@ func (c *Controller) forwardEvents(ch <-chan core.Event) {
 	}
 }
 
+func (c *Controller) clearSessionTracker(sid uint64) {
+	if sid == 0 {
+		return
+	}
+	c.mu.Lock()
+	if sid > c.endedSessionID {
+		c.endedSessionID = sid
+	}
+	var tr *socketTracker
+	if c.activeSessionID == sid {
+		tr = c.activeTracker
+		c.activeTracker = nil
+		c.activeSessionID = 0
+	}
+	c.mu.Unlock()
+	if tr != nil {
+		tr.ResetAll()
+	}
+}
+
 func (c *Controller) dispatchEvent(ev core.Event) {
+	if ev.State == core.StateFailed || ev.State == core.StateIdle {
+		c.clearSessionTracker(ev.SessionID)
+	}
+	if c.logs != nil {
+		lvl := logbuf.LevelInfo
+		if ev.State == core.StateFailed {
+			lvl = logbuf.LevelError
+		}
+		if ev.Error != "" {
+			c.logs.Addf(lvl, "engine", "session %d -> %s (%s)", ev.SessionID, ev.State, ev.Error)
+		} else {
+			c.logs.Addf(lvl, "engine", "session %d -> %s", ev.SessionID, ev.State)
+		}
+		if ev.KillSwitchActive {
+			c.logs.Add(logbuf.LevelWarn, "killswitch", "Kill Switch engaged; traffic blocked")
+		}
+		if ev.Notice != "" {
+			c.logs.Add(logbuf.LevelInfo, "engine", ev.Notice)
+		}
+	}
 	if c.listener == nil {
 		return
 	}
 	me := mobileEvent{
-		Version: SchemaVersion,
-		Session: int64(ev.SessionID),
-		State:   string(ev.State),
-		Server:  string(ev.ServerState),
-		Error:   profiles.SanitizeText(ev.Error),
+		Version:          SchemaVersion,
+		Session:          int64(ev.SessionID),
+		State:            string(ev.State),
+		Server:           string(ev.ServerState),
+		Error:            profiles.SanitizeText(ev.Error),
+		KillSwitchActive: ev.KillSwitchActive || c.ksHook.Active(),
+		Notice:           profiles.SanitizeText(ev.Notice),
 	}
 	b, err := json.Marshal(me)
 	if err != nil {
 		return
 	}
 	c.listener.OnEvent(string(b))
+}
+
+func mobileTrafficBytes(cnt core.Counters) (tx, rx int64) {
+	tx, rx = cnt.PayloadTxBytes, cnt.PayloadRxBytes
+	if tx == 0 && rx == 0 {
+		tx = cnt.TransportTxBytes + cnt.DirectUDPTxBytes
+		rx = cnt.TransportRxBytes + cnt.DirectUDPRxBytes
+	}
+	return tx, rx
+}
+
+func (c *Controller) sampleThroughputLoop() {
+	defer close(c.samplerDone)
+	interval := c.sampleInterval
+	if interval <= 0 {
+		interval = defaultThroughputInterval
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-c.quitCh:
+			return
+		case now := <-ticker.C:
+			snap := c.engine.Snapshot()
+			if snap.State != core.StateRunning {
+				continue
+			}
+			tx, rx := mobileTrafficBytes(snap.Counters)
+			c.throughput.Record(now, tx, rx)
+		}
+	}
+}
+
+type mobileTrafficSample struct {
+	TimestampMs int64   `json:"timestamp_ms"`
+	TxBps       float64 `json:"tx_bps"`
+	RxBps       float64 `json:"rx_bps"`
+}
+
+type mobileLogEntry struct {
+	Seq       uint64 `json:"seq"`
+	Time      string `json:"time"`
+	Level     string `json:"level"`
+	Component string `json:"component"`
+	Message   string `json:"message"`
+}
+
+// GetTrafficHistoryJSON returns the retained live TX/RX throughput samples
+// (up to 60 1-second points) as a JSON array.
+func (c *Controller) GetTrafficHistoryJSON() string {
+	if c == nil || c.throughput == nil {
+		return "[]"
+	}
+	samples := c.throughput.Samples()
+	out := make([]mobileTrafficSample, len(samples))
+	for i, s := range samples {
+		out[i] = mobileTrafficSample{
+			TimestampMs: s.Time.UTC().UnixMilli(),
+			TxBps:       s.TxBps,
+			RxBps:       s.RxBps,
+		}
+	}
+	return mustMarshalJSON(out)
+}
+
+// GetLogsJSON returns secret-redacted client log entries filtered by optional
+// level ("", "all", "info", "warn", "error") and substring query as a JSON array.
+func (c *Controller) GetLogsJSON(level, query string) string {
+	if c == nil || c.logs == nil {
+		return "[]"
+	}
+	entries := c.logs.List(level, query)
+	out := make([]mobileLogEntry, len(entries))
+	for i, e := range entries {
+		ts := ""
+		if !e.Time.IsZero() {
+			ts = e.Time.UTC().Format(time.RFC3339)
+		}
+		out[i] = mobileLogEntry{
+			Seq:       e.Seq,
+			Time:      ts,
+			Level:     string(e.Level),
+			Component: e.Component,
+			Message:   e.Message,
+		}
+	}
+	return mustMarshalJSON(out)
+}
+
+// ClearLogs removes all entries from the in-memory redacted log buffer.
+func (c *Controller) ClearLogs() {
+	if c == nil || c.logs == nil {
+		return
+	}
+	c.logs.Clear()
+}
+
+// ExportDiagnosticBundleJSON generates a strictly secret-redacted JSON
+// diagnostic bundle containing client metadata, sanitized session snapshot,
+// diagnostic report text, and redacted log entries.
+func (c *Controller) ExportDiagnosticBundleJSON(diagText string) string {
+	if c == nil {
+		return `{"error":"controller is nil"}`
+	}
+	snap := c.engine.Snapshot()
+	var entries []logbuf.Entry
+	if c.logs != nil {
+		entries = c.logs.List("", "")
+	}
+	meta := logbuf.BundleMeta{
+		App:         "protom-android",
+		Version:     VersionString,
+		OS:          "android",
+		Mode:        "tun",
+		MemoryOnly:  c.InMemoryOnly(),
+		GeneratedAt: time.Now().UTC(),
+	}
+	data, err := logbuf.BuildBundle(meta, snap, entries, diagText)
+	if err != nil {
+		return mustMarshalJSON(map[string]string{"error": profiles.RedactError(err)})
+	}
+	if c.logs != nil {
+		c.logs.Add(logbuf.LevelInfo, "diag", "diagnostic bundle exported")
+	}
+	return string(data)
 }
 
 // ValidateProfile validates raw profile bytes (single protom:// link,
@@ -293,6 +619,7 @@ func (c *Controller) ValidateProfileWithOptions(raw []byte, allowExternal bool) 
 type profileItem struct {
 	ID                  string   `json:"id"`
 	Name                string   `json:"name"`
+	SubscriptionID      string   `json:"subscription_id,omitempty"`
 	ServerCount         int      `json:"server_count"`
 	ServerNames         []string `json:"server_names"`
 	BalanceMode         string   `json:"balance_mode"`
@@ -322,6 +649,7 @@ func toProfileItem(meta profiles.ProfileMeta) profileItem {
 	return profileItem{
 		ID:                  meta.ID,
 		Name:                profiles.SanitizeText(meta.Name),
+		SubscriptionID:      meta.SubscriptionID,
 		ServerCount:         meta.ServerCount,
 		ServerNames:         names,
 		BalanceMode:         balMode,
@@ -361,14 +689,12 @@ func (c *Controller) ImportProfileWithOptions(name string, raw []byte, allowExte
 	}
 
 	c.storeMu.RLock()
-	store := c.store
-	c.storeMu.RUnlock()
-
-	meta, err := store.ImportAndSave(raw, opts, profiles.ModeDefaults{
+	meta, err := c.store.ImportAndSave(raw, opts, profiles.ModeDefaults{
 		DefaultMode:         balMode,
 		AllowExternalListen: allowExternal,
 		AllowEmptySOCKS5:    true,
 	})
+	c.storeMu.RUnlock()
 	if err != nil {
 		return mustMarshalJSON(validationImportError(err))
 	}
@@ -402,10 +728,8 @@ func (c *Controller) ListProfiles() string {
 		return "[]"
 	}
 	c.storeMu.RLock()
-	store := c.store
+	list := c.store.List()
 	c.storeMu.RUnlock()
-
-	list := store.List()
 	items := make([]profileItem, 0, len(list))
 	for _, meta := range list {
 		items = append(items, toProfileItem(meta))
@@ -423,10 +747,9 @@ func (c *Controller) RenameProfile(id string, newName string) error {
 		return errors.New("mobile: profile name cannot be empty")
 	}
 	c.storeMu.RLock()
-	store := c.store
-	c.storeMu.RUnlock()
+	defer c.storeMu.RUnlock()
 
-	loaded, err := store.Load(id)
+	loaded, err := c.store.Load(id)
 	if err != nil {
 		return errors.New(profiles.RedactError(err))
 	}
@@ -436,8 +759,9 @@ func (c *Controller) RenameProfile(id string, newName string) error {
 	}
 	defer clear(raw)
 
-	_, err = store.Update(id, raw, profiles.ImportOptions{
+	_, err = c.store.Update(id, raw, profiles.ImportOptions{
 		Name:                cleanName,
+		SubscriptionID:      loaded.Meta.SubscriptionID,
 		AllowEmptySOCKS5:    true,
 		AllowExternalListen: loaded.Meta.ModeDefaults.AllowExternalListen,
 	}, &loaded.Meta.ModeDefaults)
@@ -457,11 +781,19 @@ func (c *Controller) DeleteProfile(id string) error {
 		return errors.New("mobile: disconnect active session before deleting this profile")
 	}
 	c.storeMu.RLock()
-	store := c.store
+	err := c.store.Delete(id)
+	ss := c.settingsStore
 	c.storeMu.RUnlock()
-
-	if err := store.Delete(id); err != nil {
+	if err != nil {
 		return errors.New(profiles.RedactError(err))
+	}
+	if ss != nil {
+		_, _ = ss.Update(func(s *settings.Settings) error {
+			if s.SelectedProfileID == id {
+				s.SelectedProfileID = ""
+			}
+			return nil
+		})
 	}
 	return nil
 }
@@ -532,16 +864,25 @@ func (c *Controller) StartVPN(profileID string, tunFD int32, mtu int32, tunCIDR 
 	}
 
 	c.storeMu.RLock()
-	store := c.store
+	loaded, err := c.store.Load(profileID)
+	var curSettings settings.Settings
+	if c.settingsStore != nil {
+		curSettings = c.settingsStore.Get()
+	} else {
+		curSettings = settings.Default()
+	}
 	c.storeMu.RUnlock()
-
-	loaded, err := store.Load(profileID)
 	if err != nil {
 		return errors.New(profiles.RedactError(err))
 	}
 
 	// Reject strict domain pins in TUN mode with a clear reason (never fake with rDNS).
 	if err := tunnel.ValidateTunnelPolicy(loaded.Config, loaded.Servers); err != nil {
+		return errors.New(profiles.RedactError(err))
+	}
+
+	splitCfg := toCoreSplitTunnel(curSettings.SplitTunnel)
+	if err := core.ValidateSplitTunnel(splitCfg); err != nil {
 		return errors.New(profiles.RedactError(err))
 	}
 
@@ -558,14 +899,14 @@ func (c *Controller) StartVPN(profileID string, tunFD int32, mtu int32, tunCIDR 
 		},
 	}
 
-	c.mu.Lock()
-	c.activeTracker = tracker
-	c.activeMTU = int32(effectiveMTU)
-	c.activeDNS = parsedDNS.String()
-	c.activeIPv6 = string(policy)
-	c.mu.Unlock()
+	if c.throughput != nil {
+		c.throughput.Reset()
+	}
+	if c.logs != nil {
+		c.logs.Addf(logbuf.LevelInfo, "vpn", "starting VPN session for profile %q (mtu=%d kill_switch=%t)", loaded.Meta.Name, effectiveMTU, curSettings.KillSwitch)
+	}
 
-	_, err = c.engine.Start(context.Background(), core.StartRequest{
+	sid, err := c.engine.Start(context.Background(), core.StartRequest{
 		Mode:                core.ModeTUN,
 		ProfileID:           loaded.Meta.ID,
 		ProfileName:         loaded.Meta.Name,
@@ -574,15 +915,45 @@ func (c *Controller) StartVPN(profileID string, tunFD int32, mtu int32, tunCIDR 
 		AllowExternalListen: true,
 		Hooks:               hooks,
 		TunHook:             tunHook,
+		SplitTunnel:         splitCfg,
+		DisableDNSHijack:    false,
+		KillSwitch:          curSettings.KillSwitch,
+		KillSwitchHook:      c.ksHook,
 	})
 	if err != nil {
 		tracker.ResetAll()
-		c.mu.Lock()
-		if c.activeTracker == tracker {
-			c.activeTracker = nil
+		if c.logs != nil {
+			c.logs.AddError("vpn", "start failed", err)
+		}
+		return errors.New(profiles.RedactError(err))
+	}
+	if c.throughput != nil {
+		c.throughput.Record(time.Now().UTC(), 0, 0)
+	}
+
+	snap := c.engine.Snapshot()
+	c.mu.Lock()
+	if c.closed || sid <= c.endedSessionID || snap.SessionID != sid || snap.State != core.StateRunning {
+		if sid > c.endedSessionID {
+			c.endedSessionID = sid
 		}
 		c.mu.Unlock()
-		return errors.New(profiles.RedactError(err))
+		tracker.ResetAll()
+		return nil
+	}
+	var oldTracker *socketTracker
+	if c.activeTracker != nil && c.activeTracker != tracker {
+		oldTracker = c.activeTracker
+	}
+	c.activeSessionID = sid
+	c.activeTracker = tracker
+	c.activeMTU = int32(effectiveMTU)
+	c.activeDNS = parsedDNS.String()
+	c.activeIPv6 = string(policy)
+	c.mu.Unlock()
+
+	if oldTracker != nil {
+		oldTracker.ResetAll()
 	}
 	return nil
 }
@@ -601,11 +972,17 @@ func (h *mobileTunHook) Start(_ context.Context, req core.TunStartRequest) (core
 		onPayload: req.OnPayload,
 	}
 	st, err := tunnel.New(counting, req.Balancer, tunnel.Config{
-		MTU:         h.mtu,
-		BlockQUIC:   req.Config.QUICBlocked(),
-		IPv6Policy:  h.ipv6Policy,
-		DNSAddr:     h.dnsAddr,
-		UpstreamDNS: defaultUpstreamDNS,
+		MTU:              h.mtu,
+		BlockQUIC:        req.Config.QUICBlocked(),
+		IPv6Policy:       h.ipv6Policy,
+		DNSAddr:          h.dnsAddr,
+		UpstreamDNS:      defaultUpstreamDNS,
+		HijackDNS:        req.HijackDNS,
+		DisableDNSHijack: !req.HijackDNS,
+		SplitMatcher:     req.SplitMatcher,
+		DirectDial:       req.DirectDial,
+		DirectUDP:        req.DirectUDP,
+		OnFatal:          req.OnFatal,
 	})
 	if err != nil {
 		return nil, err
@@ -636,13 +1013,14 @@ func (c *Controller) Stop() error {
 
 	err := c.engine.Stop(ctx)
 
-	c.mu.Lock()
-	tr := c.activeTracker
-	c.activeTracker = nil
-	c.mu.Unlock()
-	if tr != nil {
-		tr.ResetAll()
+	post := c.engine.Snapshot()
+	var stoppedSID uint64
+	if post.State == core.StateIdle && post.SessionID > 0 {
+		stoppedSID = post.SessionID
+	} else if pre.SessionID > 0 && pre.State != string(core.StateIdle) {
+		stoppedSID = uint64(pre.SessionID)
 	}
+	c.clearSessionTracker(stoppedSID)
 
 	if err != nil {
 		return errors.New(profiles.RedactError(err))
@@ -667,22 +1045,23 @@ type mobileServerSnapshot struct {
 }
 
 type mobileSnapshot struct {
-	Version      int                    `json:"version"`
-	SessionID    int64                  `json:"session_id"`
-	State        string                 `json:"state"`
-	Mode         string                 `json:"mode"`
-	ProfileID    string                 `json:"profile_id"`
-	ProfileName  string                 `json:"profile_name"`
-	ServerState  string                 `json:"server_state"`
-	LastError    string                 `json:"last_error"`
-	UptimeSec    int64                  `json:"uptime_sec"`
-	MTU          int32                  `json:"mtu"`
-	DNSAddr      string                 `json:"dns_addr"`
-	IPv6Policy   string                 `json:"ipv6_policy"`
-	StorageMode  string                 `json:"storage_mode"`
-	InMemoryOnly bool                   `json:"in_memory_only"`
-	Counters     core.Counters          `json:"counters"`
-	Servers      []mobileServerSnapshot `json:"servers"`
+	Version          int                    `json:"version"`
+	SessionID        int64                  `json:"session_id"`
+	State            string                 `json:"state"`
+	Mode             string                 `json:"mode"`
+	ProfileID        string                 `json:"profile_id"`
+	ProfileName      string                 `json:"profile_name"`
+	ServerState      string                 `json:"server_state"`
+	LastError        string                 `json:"last_error"`
+	UptimeSec        int64                  `json:"uptime_sec"`
+	MTU              int32                  `json:"mtu"`
+	DNSAddr          string                 `json:"dns_addr"`
+	IPv6Policy       string                 `json:"ipv6_policy"`
+	StorageMode      string                 `json:"storage_mode"`
+	InMemoryOnly     bool                   `json:"in_memory_only"`
+	KillSwitchActive bool                   `json:"kill_switch_active"`
+	Counters         core.Counters          `json:"counters"`
+	Servers          []mobileServerSnapshot `json:"servers"`
 }
 
 func (c *Controller) buildSnapshot() mobileSnapshot {
@@ -711,22 +1090,23 @@ func (c *Controller) buildSnapshot() mobileSnapshot {
 	}
 
 	out := mobileSnapshot{
-		Version:      SchemaVersion,
-		SessionID:    int64(snap.SessionID),
-		State:        string(snap.State),
-		Mode:         string(snap.Mode),
-		ProfileID:    snap.ProfileID,
-		ProfileName:  profiles.SanitizeText(snap.ProfileName),
-		ServerState:  string(snap.ServerState),
-		LastError:    profiles.SanitizeText(snap.LastError),
-		UptimeSec:    snap.UptimeSec,
-		MTU:          mtu,
-		DNSAddr:      dnsAddr,
-		IPv6Policy:   ipv6,
-		StorageMode:  storageMode,
-		InMemoryOnly: inMem,
-		Counters:     snap.Counters,
-		Servers:      make([]mobileServerSnapshot, 0, len(snap.Servers)),
+		Version:          SchemaVersion,
+		SessionID:        int64(snap.SessionID),
+		State:            string(snap.State),
+		Mode:             string(snap.Mode),
+		ProfileID:        snap.ProfileID,
+		ProfileName:      profiles.SanitizeText(snap.ProfileName),
+		ServerState:      string(snap.ServerState),
+		LastError:        profiles.SanitizeText(snap.LastError),
+		UptimeSec:        snap.UptimeSec,
+		MTU:              mtu,
+		DNSAddr:          dnsAddr,
+		IPv6Policy:       ipv6,
+		StorageMode:      storageMode,
+		InMemoryOnly:     inMem,
+		KillSwitchActive: snap.KillSwitchActive || c.ksHook.Active(),
+		Counters:         snap.Counters,
+		Servers:          make([]mobileServerSnapshot, 0, len(snap.Servers)),
 	}
 
 	// Preserve last session's final byte totals after Stop until a new session starts.
@@ -774,10 +1154,8 @@ func (c *Controller) Probe(profileID string, serverIndex int32) string {
 		return mustMarshalJSON(core.ProbeResult{ServerIndex: int(serverIndex), Error: "controller is nil"})
 	}
 	c.storeMu.RLock()
-	store := c.store
+	loaded, err := c.store.Load(profileID)
 	c.storeMu.RUnlock()
-
-	loaded, err := store.Load(profileID)
 	if err != nil {
 		return mustMarshalJSON(core.ProbeResult{
 			ServerIndex: int(serverIndex),
@@ -808,10 +1186,8 @@ func (c *Controller) DiagnoseWithProgress(profileID string, serverIndex int32, p
 		return mustMarshalJSON(core.DiagnoseResult{ServerIndex: int(serverIndex), Error: "controller is nil"})
 	}
 	c.storeMu.RLock()
-	store := c.store
+	loaded, err := c.store.Load(profileID)
 	c.storeMu.RUnlock()
-
-	loaded, err := store.Load(profileID)
 	if err != nil {
 		return mustMarshalJSON(core.DiagnoseResult{
 			ServerIndex: int(serverIndex),
@@ -882,9 +1258,9 @@ func (c *Controller) CancelDiagnose() {
 }
 
 // NotifyNetworkChanged handles Wi-Fi <-> cellular transitions by closing stale
-// underlying transport connections so protoM immediately reconnects over the
-// new physical network without spawning a duplicate tunnel. Calls are
-// rate-limited (debounced with a minimum 1.5s interval).
+// underlying transport connections and resetting engine transport pools so
+// protoM immediately reconnects over the new physical network without spawning
+// a duplicate tunnel. Calls are rate-limited (debounced with a minimum 1.5s interval).
 func (c *Controller) NotifyNetworkChanged() {
 	if c == nil {
 		return
@@ -896,7 +1272,7 @@ func (c *Controller) NotifyNetworkChanged() {
 
 	now := time.Now()
 	c.mu.Lock()
-	if c.closed {
+	if c.closed || c.activeSessionID != snap.SessionID || c.activeTracker == nil {
 		c.mu.Unlock()
 		return
 	}
@@ -909,13 +1285,761 @@ func (c *Controller) NotifyNetworkChanged() {
 	tr := c.activeTracker
 	c.mu.Unlock()
 
-	if tr != nil {
-		tr.ResetAll()
+	tr.ResetAll()
+	c.engine.OnNetworkOrPowerChange()
+	if c.logs != nil {
+		c.logs.Add(logbuf.LevelInfo, "network", "underlying network changed; resetting transport pools")
 	}
 }
 
-// Close shuts down any active VPN session, cancels diagnostics, and releases
-// controller resources cleanly.
+// NotifyPowerResume handles Android Doze/sleep wake-up events by resetting
+// stale transport sockets and engine connection pools/cooldowns so traffic
+// resumes immediately without spawning a duplicate tunnel. Safe in any state.
+func (c *Controller) NotifyPowerResume() {
+	if c == nil {
+		return
+	}
+	snap := c.engine.Snapshot()
+	if snap.State != core.StateRunning {
+		return
+	}
+
+	now := time.Now()
+	c.mu.Lock()
+	if c.closed || c.activeSessionID != snap.SessionID || c.activeTracker == nil {
+		c.mu.Unlock()
+		return
+	}
+	if !c.lastPowerResume.IsZero() && now.Sub(c.lastPowerResume) < c.powerMinInterval {
+		c.mu.Unlock()
+		return
+	}
+	c.lastPowerResume = now
+	c.powerResumeCount++
+	tr := c.activeTracker
+	c.mu.Unlock()
+
+	tr.ResetAll()
+	c.engine.OnNetworkOrPowerChange()
+	if c.logs != nil {
+		c.logs.Add(logbuf.LevelInfo, "power", "device wake detected; resetting transport pools")
+	}
+}
+
+// --- Settings, Split Tunneling, Kill Switch, Subscriptions & Updater ---
+
+type settingsPatch struct {
+	SelectedProfileID *string                       `json:"selected_profile_id,omitempty"`
+	SelectedMode      *string                       `json:"selected_mode,omitempty"`
+	Autostart         *bool                         `json:"autostart,omitempty"`
+	AutoConnect       *bool                         `json:"auto_connect,omitempty"`
+	MinimizeToTray    *bool                         `json:"minimize_to_tray,omitempty"`
+	KillSwitch        *bool                         `json:"kill_switch,omitempty"`
+	Language          *string                       `json:"language,omitempty"`
+	SplitTunnel       *settings.SplitTunnelSettings `json:"split_tunnel,omitempty"`
+	Subscriptions     *[]settings.SubscriptionMeta  `json:"subscriptions,omitempty"`
+	AutoUpdateCheck   *bool                         `json:"auto_update_check,omitempty"`
+	UpdateRepo        *string                       `json:"update_repo,omitempty"`
+	UpdateEndpoint    *string                       `json:"update_endpoint,omitempty"`
+	SkippedVersion    *string                       `json:"skipped_version,omitempty"`
+}
+
+func normalizeSplitTunnelSettings(st settings.SplitTunnelSettings) settings.SplitTunnelSettings {
+	out := st.Clone()
+	switch strings.ToLower(strings.TrimSpace(out.Mode)) {
+	case "", settings.SplitTunnelDisabled, settings.SplitTunnelOff:
+		out.Mode = settings.SplitTunnelDisabled
+	case settings.SplitTunnelExclude, settings.SplitTunnelBypass:
+		out.Mode = settings.SplitTunnelExclude
+	case settings.SplitTunnelInclude, settings.SplitTunnelOnly:
+		out.Mode = settings.SplitTunnelInclude
+	default:
+		out.Mode = strings.ToLower(strings.TrimSpace(out.Mode))
+	}
+	out.Domains = cleanStringSlice(out.Domains)
+	out.CIDRs = cleanStringSlice(out.CIDRs)
+	out.Apps = cleanStringSlice(out.Apps)
+	return out
+}
+
+func cleanStringSlice(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, raw := range in {
+		v := strings.TrimSpace(raw)
+		if v == "" {
+			continue
+		}
+		if _, dup := seen[v]; dup {
+			continue
+		}
+		seen[v] = struct{}{}
+		out = append(out, v)
+	}
+	return out
+}
+
+func toCoreSplitTunnel(st settings.SplitTunnelSettings) core.SplitTunnelConfig {
+	norm := normalizeSplitTunnelSettings(st)
+	return core.SplitTunnelConfig{
+		Mode:    core.SplitTunnelMode(norm.Mode),
+		Domains: slices.Clone(norm.Domains),
+		CIDRs:   slices.Clone(norm.CIDRs),
+		Apps:    slices.Clone(norm.Apps),
+	}
+}
+
+func redactSubForUI(sub settings.SubscriptionMeta) settings.SubscriptionMeta {
+	cp := sub
+	cp.URL = subscriptions.RedactURL(cp.URL)
+	cp.LastError = profiles.SanitizeText(cp.LastError)
+	return cp
+}
+
+// GetSettingsJSON returns the persisted application settings as JSON with
+// subscription URL credentials redacted for UI display.
+func (c *Controller) GetSettingsJSON() string {
+	if c == nil {
+		return mustMarshalJSON(settings.Default())
+	}
+	c.storeMu.RLock()
+	ss := c.settingsStore
+	c.storeMu.RUnlock()
+	if ss == nil {
+		return mustMarshalJSON(settings.Default())
+	}
+	cfg := ss.Get()
+	for i := range cfg.Subscriptions {
+		cfg.Subscriptions[i] = redactSubForUI(cfg.Subscriptions[i])
+	}
+	return mustMarshalJSON(cfg)
+}
+
+// UpdateSettingsJSON applies a partial JSON patch to application settings,
+// validates all fields (including split-tunnel rules), and persists atomically
+// (unless running in memory-only mode).
+func (c *Controller) UpdateSettingsJSON(patchJSON string) error {
+	if c == nil {
+		return errors.New("mobile: nil controller")
+	}
+	var patch settingsPatch
+	if err := json.Unmarshal([]byte(patchJSON), &patch); err != nil {
+		return fmt.Errorf("mobile: invalid settings patch JSON: %s", profiles.RedactError(err))
+	}
+	if patch.SplitTunnel != nil {
+		norm := normalizeSplitTunnelSettings(*patch.SplitTunnel)
+		if err := core.ValidateSplitTunnel(toCoreSplitTunnel(norm)); err != nil {
+			return errors.New(profiles.RedactError(err))
+		}
+		patch.SplitTunnel = &norm
+	}
+
+	c.storeMu.RLock()
+	ss := c.settingsStore
+	c.storeMu.RUnlock()
+	if ss == nil {
+		return errors.New("mobile: settings store unavailable")
+	}
+
+	_, err := ss.Update(func(s *settings.Settings) error {
+		if patch.SelectedProfileID != nil {
+			s.SelectedProfileID = strings.TrimSpace(*patch.SelectedProfileID)
+		}
+		if patch.SelectedMode != nil {
+			s.SelectedMode = *patch.SelectedMode
+		}
+		if patch.Autostart != nil {
+			s.Autostart = *patch.Autostart
+		}
+		if patch.AutoConnect != nil {
+			s.AutoConnect = *patch.AutoConnect
+		}
+		if patch.MinimizeToTray != nil {
+			s.MinimizeToTray = *patch.MinimizeToTray
+		}
+		if patch.KillSwitch != nil {
+			s.KillSwitch = *patch.KillSwitch
+		}
+		if patch.Language != nil {
+			s.Language = *patch.Language
+		}
+		if patch.SplitTunnel != nil {
+			s.SplitTunnel = patch.SplitTunnel.Clone()
+		}
+		if patch.Subscriptions != nil {
+			existingURLs := make(map[string]string, len(s.Subscriptions))
+			for _, cur := range s.Subscriptions {
+				existingURLs[cur.ID] = cur.URL
+			}
+			nextSubs := slices.Clone(*patch.Subscriptions)
+			for i := range nextSubs {
+				if orig, ok := existingURLs[nextSubs[i].ID]; ok {
+					if nextSubs[i].URL == "" || nextSubs[i].URL == subscriptions.RedactURL(orig) {
+						nextSubs[i].URL = orig
+					}
+				}
+			}
+			s.Subscriptions = nextSubs
+		}
+		if patch.AutoUpdateCheck != nil {
+			s.AutoUpdateCheck = *patch.AutoUpdateCheck
+		}
+		if patch.UpdateRepo != nil {
+			s.UpdateRepo = *patch.UpdateRepo
+		}
+		if patch.UpdateEndpoint != nil {
+			s.UpdateEndpoint = *patch.UpdateEndpoint
+		}
+		if patch.SkippedVersion != nil {
+			s.SkippedVersion = *patch.SkippedVersion
+		}
+		return nil
+	})
+	if err != nil {
+		return errors.New(profiles.RedactError(err))
+	}
+
+	if patch.KillSwitch != nil {
+		if c.engine != nil {
+			c.engine.SetKillSwitchPolicy(*patch.KillSwitch, c.ksHook)
+		}
+		if !*patch.KillSwitch {
+			return c.DisengageKillSwitch()
+		}
+	}
+	return nil
+}
+
+// SetSelectedProfile persists the selected profile ID in settings.
+func (c *Controller) SetSelectedProfile(profileID string) error {
+	if c == nil {
+		return errors.New("mobile: nil controller")
+	}
+	c.storeMu.RLock()
+	ss := c.settingsStore
+	c.storeMu.RUnlock()
+	if ss == nil {
+		return errors.New("mobile: settings store unavailable")
+	}
+	_, err := ss.Update(func(s *settings.Settings) error {
+		s.SelectedProfileID = strings.TrimSpace(profileID)
+		return nil
+	})
+	if err != nil {
+		return errors.New(profiles.RedactError(err))
+	}
+	return nil
+}
+
+// SetSplitTunnelJSON validates and persists split-tunnel rules.
+func (c *Controller) SetSplitTunnelJSON(splitJSON string) error {
+	if c == nil {
+		return errors.New("mobile: nil controller")
+	}
+	var st settings.SplitTunnelSettings
+	if err := json.Unmarshal([]byte(splitJSON), &st); err != nil {
+		return fmt.Errorf("mobile: invalid split tunnel JSON: %s", profiles.RedactError(err))
+	}
+	norm := normalizeSplitTunnelSettings(st)
+	if err := core.ValidateSplitTunnel(toCoreSplitTunnel(norm)); err != nil {
+		return errors.New(profiles.RedactError(err))
+	}
+
+	c.storeMu.RLock()
+	ss := c.settingsStore
+	c.storeMu.RUnlock()
+	if ss == nil {
+		return errors.New("mobile: settings store unavailable")
+	}
+	_, err := ss.Update(func(s *settings.Settings) error {
+		s.SplitTunnel = norm.Clone()
+		return nil
+	})
+	if err != nil {
+		return errors.New(profiles.RedactError(err))
+	}
+	return nil
+}
+
+// SetKillSwitch persists the Kill Switch preference and immediately updates
+// the active session's policy. When disabled, any currently engaged kill-switch
+// state is immediately disengaged.
+func (c *Controller) SetKillSwitch(enabled bool) error {
+	if c == nil {
+		return errors.New("mobile: nil controller")
+	}
+	c.storeMu.RLock()
+	ss := c.settingsStore
+	c.storeMu.RUnlock()
+	if ss == nil {
+		return errors.New("mobile: settings store unavailable")
+	}
+	_, err := ss.Update(func(s *settings.Settings) error {
+		s.KillSwitch = enabled
+		return nil
+	})
+	if err != nil {
+		return errors.New(profiles.RedactError(err))
+	}
+	if c.engine != nil {
+		c.engine.SetKillSwitchPolicy(enabled, c.ksHook)
+	}
+	if !enabled {
+		return c.DisengageKillSwitch()
+	}
+	return nil
+}
+
+// ReportKillSwitchFailure clears the Go-side Kill Switch active state when the
+// Android VpnService fails to establish a blocking TUN interface, keeping Go
+// snapshots, UI, tile, and notifications consistent.
+func (c *Controller) ReportKillSwitchFailure(reason string) {
+	if c == nil {
+		return
+	}
+	clean := profiles.SanitizeText(strings.TrimSpace(reason))
+	if clean == "" {
+		clean = "failed to establish blocking Kill Switch VPN interface"
+	}
+	if c.ksHook != nil {
+		_ = c.ksHook.Disengage()
+	}
+	if c.engine != nil {
+		c.engine.FailKillSwitch(clean)
+	}
+	if c.logs != nil {
+		c.logs.Add(logbuf.LevelError, "killswitch", clean)
+	}
+}
+
+// DisengageKillSwitch manually disengages an active Kill Switch state without
+// starting a new session. Safe and idempotent when not active.
+func (c *Controller) DisengageKillSwitch() error {
+	if c == nil {
+		return nil
+	}
+	if err := c.engine.DisengageKillSwitch(); err != nil {
+		return errors.New(profiles.RedactError(err))
+	}
+	if c.ksHook != nil {
+		_ = c.ksHook.Disengage()
+	}
+	if c.logs != nil {
+		c.logs.Add(logbuf.LevelInfo, "killswitch", "Kill Switch disengaged")
+	}
+	return nil
+}
+
+type subscriptionSyncSummary struct {
+	Added      int      `json:"added"`
+	Updated    int      `json:"updated"`
+	Removed    int      `json:"removed"`
+	Total      int      `json:"total"`
+	ProfileIDs []string `json:"profile_ids,omitempty"`
+}
+
+type subscriptionOpResult struct {
+	OK           bool                       `json:"ok"`
+	Subscription *settings.SubscriptionMeta `json:"subscription,omitempty"`
+	Sync         *subscriptionSyncSummary   `json:"sync,omitempty"`
+	Error        string                     `json:"error,omitempty"`
+}
+
+func newSubscriptionID() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("sub-%d", time.Now().UnixNano())
+	}
+	return "sub-" + hex.EncodeToString(b[:])
+}
+
+func toSyncSummary(res subscriptions.SyncResult) *subscriptionSyncSummary {
+	return &subscriptionSyncSummary{
+		Added:      res.Added,
+		Updated:    res.Updated,
+		Removed:    res.Removed,
+		Total:      res.Total,
+		ProfileIDs: slices.Clone(res.ProfileIDs),
+	}
+}
+
+// AddSubscriptionJSON validates rawURL, persists a new subscription entry, and
+// runs an immediate sync via the controller's subscription Scheduler.
+func (c *Controller) AddSubscriptionJSON(name, rawURL string, autoUpdate bool, intervalHours int) string {
+	if c == nil {
+		return mustMarshalJSON(subscriptionOpResult{OK: false, Error: "controller is nil"})
+	}
+	trimmedURL := strings.TrimSpace(rawURL)
+	if _, err := subscriptions.ValidateURL(trimmedURL); err != nil {
+		return mustMarshalJSON(subscriptionOpResult{OK: false, Error: profiles.RedactError(err)})
+	}
+	if intervalHours <= 0 {
+		intervalHours = subscriptions.DefaultIntervalHours
+	}
+	sub := settings.SubscriptionMeta{
+		ID:            newSubscriptionID(),
+		Name:          strings.TrimSpace(profiles.SanitizeText(name)),
+		URL:           trimmedURL,
+		AutoUpdate:    autoUpdate,
+		IntervalHours: intervalHours,
+	}
+
+	c.storeMu.RLock()
+	ss := c.settingsStore
+	sched := c.scheduler
+	c.storeMu.RUnlock()
+	if ss == nil || sched == nil {
+		return mustMarshalJSON(subscriptionOpResult{OK: false, Error: "subscription store unavailable"})
+	}
+
+	if _, err := ss.Update(func(s *settings.Settings) error {
+		s.Subscriptions = append(s.Subscriptions, sub)
+		return nil
+	}); err != nil {
+		return mustMarshalJSON(subscriptionOpResult{OK: false, Error: profiles.RedactError(err)})
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultSubSyncTimeout)
+	defer cancel()
+	res, updated, err := sched.TriggerNow(ctx, sub.ID)
+	redacted := redactSubForUI(updated)
+	if err != nil {
+		return mustMarshalJSON(subscriptionOpResult{
+			OK:           false,
+			Subscription: &redacted,
+			Sync:         toSyncSummary(res),
+			Error:        profiles.RedactError(err),
+		})
+	}
+	return mustMarshalJSON(subscriptionOpResult{
+		OK:           true,
+		Subscription: &redacted,
+		Sync:         toSyncSummary(res),
+	})
+}
+
+// ListSubscriptionsJSON returns all configured subscriptions as a JSON array
+// with URL credentials redacted for UI display.
+func (c *Controller) ListSubscriptionsJSON() string {
+	if c == nil {
+		return "[]"
+	}
+	c.storeMu.RLock()
+	ss := c.settingsStore
+	c.storeMu.RUnlock()
+	if ss == nil {
+		return "[]"
+	}
+	subs := ss.Get().Subscriptions
+	if len(subs) == 0 {
+		return "[]"
+	}
+	out := make([]settings.SubscriptionMeta, len(subs))
+	for i, sub := range subs {
+		out[i] = redactSubForUI(sub)
+	}
+	return mustMarshalJSON(out)
+}
+
+// SetSubscriptionAutoUpdate toggles periodic auto-update for a subscription ID.
+func (c *Controller) SetSubscriptionAutoUpdate(id string, enabled bool) error {
+	if c == nil {
+		return errors.New("mobile: nil controller")
+	}
+	subID := strings.TrimSpace(id)
+	c.storeMu.RLock()
+	ss := c.settingsStore
+	c.storeMu.RUnlock()
+	if ss == nil {
+		return errors.New("mobile: settings store unavailable")
+	}
+	_, err := ss.Update(func(s *settings.Settings) error {
+		for i := range s.Subscriptions {
+			if s.Subscriptions[i].ID == subID {
+				s.Subscriptions[i].AutoUpdate = enabled
+				return nil
+			}
+		}
+		return subscriptions.ErrSubscriptionNotFound
+	})
+	if err != nil {
+		return errors.New(profiles.RedactError(err))
+	}
+	return nil
+}
+
+// UpdateSubscriptionJSON triggers an immediate sync of a single subscription.
+func (c *Controller) UpdateSubscriptionJSON(id string) string {
+	if c == nil {
+		return mustMarshalJSON(subscriptionOpResult{OK: false, Error: "controller is nil"})
+	}
+	c.storeMu.RLock()
+	sched := c.scheduler
+	c.storeMu.RUnlock()
+	if sched == nil {
+		return mustMarshalJSON(subscriptionOpResult{OK: false, Error: "subscription scheduler unavailable"})
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), defaultSubSyncTimeout)
+	defer cancel()
+	res, updated, err := sched.TriggerNow(ctx, strings.TrimSpace(id))
+	if err != nil {
+		var subPtr *settings.SubscriptionMeta
+		if updated.ID != "" {
+			redacted := redactSubForUI(updated)
+			subPtr = &redacted
+		}
+		return mustMarshalJSON(subscriptionOpResult{
+			OK:           false,
+			Subscription: subPtr,
+			Sync:         toSyncSummary(res),
+			Error:        profiles.RedactError(err),
+		})
+	}
+	redacted := redactSubForUI(updated)
+	return mustMarshalJSON(subscriptionOpResult{
+		OK:           true,
+		Subscription: &redacted,
+		Sync:         toSyncSummary(res),
+	})
+}
+
+// UpdateAllSubscriptionsJSON triggers an immediate sync of all subscriptions.
+func (c *Controller) UpdateAllSubscriptionsJSON() string {
+	if c == nil {
+		return mustMarshalJSON(subscriptionOpResult{OK: false, Error: "controller is nil"})
+	}
+	c.storeMu.RLock()
+	sched := c.scheduler
+	c.storeMu.RUnlock()
+	if sched == nil {
+		return mustMarshalJSON(subscriptionOpResult{OK: false, Error: "subscription scheduler unavailable"})
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), defaultSubSyncAllTimeout)
+	defer cancel()
+	res, _, err := sched.TriggerNow(ctx, "")
+	if err != nil {
+		return mustMarshalJSON(subscriptionOpResult{
+			OK:    false,
+			Sync:  toSyncSummary(res),
+			Error: profiles.RedactError(err),
+		})
+	}
+	return mustMarshalJSON(subscriptionOpResult{
+		OK:   true,
+		Sync: toSyncSummary(res),
+	})
+}
+
+// RemoveSubscription deletes a subscription entry and optionally removes all
+// profiles imported by that subscription.
+func (c *Controller) RemoveSubscription(id string, deleteProfiles bool) error {
+	if c == nil {
+		return errors.New("mobile: nil controller")
+	}
+	subID := strings.TrimSpace(id)
+	if subID == "" {
+		return subscriptions.ErrSubscriptionNotFound
+	}
+
+	c.storeMu.RLock()
+	ss := c.settingsStore
+	ps := c.store
+	sched := c.scheduler
+	c.storeMu.RUnlock()
+	if ss == nil || ps == nil {
+		return errors.New("mobile: stores unavailable")
+	}
+
+	doRemove := func() error {
+		snap := c.engine.Snapshot()
+		sessionActive := snap.State == core.StateStarting || snap.State == core.StateRunning || snap.State == core.StateStopping
+
+		var toDelete []string
+		if deleteProfiles {
+			for _, meta := range ps.List() {
+				if meta.SubscriptionID == subID {
+					if sessionActive && snap.ProfileID == meta.ID {
+						return errors.New("mobile: disconnect active session before removing subscription profiles")
+					}
+					toDelete = append(toDelete, meta.ID)
+				}
+			}
+		}
+
+		found := false
+		_, err := ss.Update(func(s *settings.Settings) error {
+			kept := make([]settings.SubscriptionMeta, 0, len(s.Subscriptions))
+			for _, sub := range s.Subscriptions {
+				if sub.ID == subID {
+					found = true
+					continue
+				}
+				kept = append(kept, sub)
+			}
+			if !found {
+				return subscriptions.ErrSubscriptionNotFound
+			}
+			s.Subscriptions = kept
+			for _, pid := range toDelete {
+				if s.SelectedProfileID == pid {
+					s.SelectedProfileID = ""
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return errors.New(profiles.RedactError(err))
+		}
+
+		var delErrs []error
+		for _, pid := range toDelete {
+			if derr := ps.Delete(pid); derr != nil && !errors.Is(derr, profiles.ErrProfileNotFound) {
+				delErrs = append(delErrs, fmt.Errorf("mobile: delete profile %s: %w", pid, derr))
+			}
+		}
+		if err := errors.Join(delErrs...); err != nil {
+			return errors.New(profiles.RedactError(err))
+		}
+		return nil
+	}
+
+	if sched != nil {
+		return sched.WithSubscriptionLock(subID, true, doRemove)
+	}
+	return doRemove()
+}
+
+type updateCheckResult struct {
+	OK      bool                 `json:"ok"`
+	Release *updater.ReleaseInfo `json:"release,omitempty"`
+	Error   string               `json:"error,omitempty"`
+}
+
+type updateDownloadResult struct {
+	OK    bool   `json:"ok"`
+	Path  string `json:"path,omitempty"`
+	Error string `json:"error,omitempty"`
+}
+
+func (c *Controller) newUpdateChecker() *updater.Checker {
+	c.storeMu.RLock()
+	ss := c.settingsStore
+	hc := c.httpClient
+	c.storeMu.RUnlock()
+
+	var repo, endpoint string
+	if ss != nil {
+		cfg := ss.Get()
+		repo = cfg.UpdateRepo
+		endpoint = cfg.UpdateEndpoint
+	}
+	chk := updater.NewChecker(repo, endpoint, hc)
+	chk.TargetOS = "android"
+	chk.TargetArch = "arm64"
+	chk.AssetKind = "android"
+	return chk
+}
+
+// CheckForUpdateJSON checks GitHub Releases (or configured custom endpoint)
+// for a newer Android arm64 APK release.
+func (c *Controller) CheckForUpdateJSON(currentVersion string) string {
+	if c == nil {
+		return mustMarshalJSON(updateCheckResult{OK: false, Error: "controller is nil"})
+	}
+	ver := strings.TrimSpace(currentVersion)
+	if ver == "" {
+		ver = VersionString
+	}
+	chk := c.newUpdateChecker()
+	ctx, cancel := context.WithTimeout(context.Background(), defaultUpdateCheckTimeout)
+	defer cancel()
+
+	info, err := chk.Check(ctx, ver)
+	if err != nil {
+		return mustMarshalJSON(updateCheckResult{
+			OK:    false,
+			Error: profiles.RedactError(err),
+		})
+	}
+
+	c.storeMu.RLock()
+	ss := c.settingsStore
+	c.storeMu.RUnlock()
+	if ss != nil {
+		_, _ = ss.Update(func(s *settings.Settings) error {
+			s.LastUpdateCheck = time.Now().UTC()
+			return nil
+		})
+	}
+	return mustMarshalJSON(updateCheckResult{
+		OK:      true,
+		Release: info,
+	})
+}
+
+// DownloadUpdateJSON downloads the release APK specified by releaseJSON into
+// destDir and strictly verifies its SHA-256 digest against SHA256SUMS.
+func (c *Controller) DownloadUpdateJSON(releaseJSON, destDir string) string {
+	if c == nil {
+		return mustMarshalJSON(updateDownloadResult{OK: false, Error: "controller is nil"})
+	}
+	var info updater.ReleaseInfo
+	if err := json.Unmarshal([]byte(releaseJSON), &info); err != nil {
+		return mustMarshalJSON(updateDownloadResult{
+			OK:    false,
+			Error: fmt.Sprintf("mobile: invalid release JSON: %s", profiles.RedactError(err)),
+		})
+	}
+	// Also accept wrapped CheckForUpdateJSON payloads {"ok":true,"release":{...}}.
+	if info.AssetURL == "" && info.Version == "" {
+		var wrapped updateCheckResult
+		if err := json.Unmarshal([]byte(releaseJSON), &wrapped); err == nil && wrapped.Release != nil {
+			info = *wrapped.Release
+		}
+	}
+
+	chk := c.newUpdateChecker()
+	ctx, cancel := context.WithTimeout(context.Background(), defaultUpdateDLTimeout)
+	defer cancel()
+
+	stagedPath, err := chk.DownloadAndVerify(ctx, &info, destDir, nil)
+	if err != nil {
+		return mustMarshalJSON(updateDownloadResult{
+			OK:    false,
+			Error: profiles.RedactError(err),
+		})
+	}
+	return mustMarshalJSON(updateDownloadResult{
+		OK:   true,
+		Path: stagedPath,
+	})
+}
+
+// setHTTPClientForTest swaps the HTTP client used by subscriptions and updater
+// and restarts the scheduler with the new client (for unit tests).
+func (c *Controller) setHTTPClientForTest(hc *http.Client) error {
+	c.storeMu.Lock()
+	defer c.storeMu.Unlock()
+	c.httpClient = hc
+	if c.settingsStore != nil && c.store != nil {
+		newSched, err := c.newSchedulerLocked(c.settingsStore, c.store)
+		if err != nil {
+			return err
+		}
+		old := c.scheduler
+		c.scheduler = newSched
+		if old != nil {
+			_ = old.Close()
+		}
+	}
+	return nil
+}
+
+// Close shuts down any active VPN session, cancels diagnostics, stops the
+// subscription scheduler, and releases controller resources cleanly.
 func (c *Controller) Close() error {
 	if c == nil {
 		return nil
@@ -927,12 +2051,32 @@ func (c *Controller) Close() error {
 		c.mu.Unlock()
 
 		c.CancelDiagnose()
+
+		c.storeMu.Lock()
+		sched := c.scheduler
+		c.scheduler = nil
+		c.storeMu.Unlock()
+		if sched != nil {
+			_ = sched.Close()
+		}
+
 		closeErr = c.Stop()
+		c.mu.Lock()
+		tr := c.activeTracker
+		c.activeTracker = nil
+		c.activeSessionID = 0
+		c.mu.Unlock()
+		if tr != nil {
+			tr.ResetAll()
+		}
 		if c.unsubEvents != nil {
 			c.unsubEvents()
 		}
 		close(c.quitCh)
 		<-c.eventDone
+		if c.samplerDone != nil {
+			<-c.samplerDone
+		}
 	})
 	return closeErr
 }

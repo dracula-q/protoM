@@ -6,8 +6,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * Clean Kotlin boundary over Go's mobile.Controller so ClientViewModel and
- * JSON parsers are fully unit-testable without native JNI libraries.
+ * Clean Kotlin boundary over Go's mobile.Controller so ClientStateController
+ * and JSON parsers are fully unit-testable without native JNI libraries.
  */
 interface ControllerGateway {
     fun listProfiles(): List<ProfileMetaUi>
@@ -27,6 +27,44 @@ interface ControllerGateway {
     fun storageMode(): String
     fun retrySecureStorage(): Boolean
     fun version(): String
+
+    // Settings, Split Tunneling & Kill Switch
+    fun getSettings(): SettingsUi = SettingsUi()
+    fun updateSettingsPatch(patchJson: String) {}
+    fun setSelectedProfile(profileId: String) {}
+    fun setSplitTunnel(splitTunnel: SplitTunnelUi) {}
+    fun setKillSwitch(enabled: Boolean) {}
+    fun disengageKillSwitch() {}
+
+    // Subscriptions
+    fun listSubscriptions(): List<SubscriptionUi> = emptyList()
+    fun addSubscription(
+        name: String,
+        rawUrl: String,
+        autoUpdate: Boolean,
+        intervalHours: Int,
+    ): SubscriptionOpResult = SubscriptionOpResult(ok = false, error = "Unsupported")
+    fun updateSubscription(id: String): SubscriptionOpResult =
+        SubscriptionOpResult(ok = false, error = "Unsupported")
+    fun updateAllSubscriptions(): SubscriptionOpResult =
+        SubscriptionOpResult(ok = false, error = "Unsupported")
+    fun setSubscriptionAutoUpdate(id: String, enabled: Boolean) {}
+    fun removeSubscription(id: String, deleteProfiles: Boolean) {}
+
+    // Updater
+    fun checkForUpdate(currentVersion: String): UpdateCheckCallResult =
+        UpdateCheckCallResult(ok = false, error = "Unsupported")
+    fun downloadUpdate(releaseJson: String, destDir: String): UpdateDownloadCallResult =
+        UpdateDownloadCallResult(ok = false, error = "Unsupported")
+
+    // Power / Wake
+    fun notifyPowerResume() {}
+
+    // Live throughput sparkline, redacted logs, and diagnostic bundle export
+    fun getTrafficHistory(): List<TrafficSampleUi> = emptyList()
+    fun getLogs(level: String = "", query: String = ""): List<LogEntryUi> = emptyList()
+    fun clearLogs() {}
+    fun exportDiagnosticBundle(diagText: String): String = ""
 }
 
 data class ImportCallResult(
@@ -34,6 +72,33 @@ data class ImportCallResult(
     val profile: ProfileMetaUi? = null,
     val code: String = "",
     val field: String = "",
+    val error: String = "",
+)
+
+data class SubscriptionSyncSummary(
+    val added: Int = 0,
+    val updated: Int = 0,
+    val removed: Int = 0,
+    val total: Int = 0,
+    val profileIds: List<String> = emptyList(),
+)
+
+data class SubscriptionOpResult(
+    val ok: Boolean,
+    val subscription: SubscriptionUi? = null,
+    val sync: SubscriptionSyncSummary? = null,
+    val error: String = "",
+)
+
+data class UpdateCheckCallResult(
+    val ok: Boolean,
+    val release: ReleaseInfoUi? = null,
+    val error: String = "",
+)
+
+data class UpdateDownloadCallResult(
+    val ok: Boolean,
+    val path: String = "",
     val error: String = "",
 )
 
@@ -61,6 +126,7 @@ object MobileJsonParser {
                     balanceMode = obj.optString("balance_mode", "site").ifEmpty { "site" },
                     hasAuth = obj.optBoolean("has_auth", false),
                     allowExternalListen = obj.optBoolean("allow_external_listen", false),
+                    subscriptionId = obj.optString("subscription_id"),
                 )
             )
         }
@@ -164,6 +230,7 @@ object MobileJsonParser {
             ipv6Policy = obj.optString("ipv6_policy", "block"),
             storageMode = obj.optString("storage_mode", "keystore"),
             inMemoryOnly = obj.optBoolean("in_memory_only", false),
+            killSwitchActive = obj.optBoolean("kill_switch_active", false),
             counters = counters,
             servers = servers,
         )
@@ -179,6 +246,8 @@ object MobileJsonParser {
             state = SessionState.fromWire(obj.optString("state")),
             server = ServerHealth.fromWire(obj.optString("server")),
             error = Formatters.sanitizeText(obj.optString("error")),
+            killSwitchActive = obj.optBoolean("kill_switch_active", false),
+            notice = Formatters.sanitizeText(obj.optString("notice")),
         )
     }
 
@@ -209,6 +278,175 @@ object MobileJsonParser {
             error = err,
             cancelled = cancelled,
         )
+    }
+
+    fun parseSettings(jsonText: String): SettingsUi {
+        val obj = runCatching { JSONObject(jsonText) }.getOrNull() ?: return SettingsUi()
+        val splitObj = obj.optJSONObject("split_tunnel")
+        val split = if (splitObj != null) {
+            SplitTunnelUi(
+                mode = SplitTunnelMode.fromWire(splitObj.optString("mode")),
+                domains = readStringList(splitObj.optJSONArray("domains")),
+                cidrs = readStringList(splitObj.optJSONArray("cidrs")),
+                apps = readStringList(splitObj.optJSONArray("apps")),
+            )
+        } else {
+            SplitTunnelUi()
+        }
+        return SettingsUi(
+            selectedProfileId = obj.optString("selected_profile_id"),
+            startOnBoot = obj.optBoolean("autostart", false),
+            autoConnect = obj.optBoolean("auto_connect", false),
+            killSwitch = obj.optBoolean("kill_switch", false),
+            language = BootPreferences.normalizeLanguageCode(obj.optString("language", "auto")),
+            splitTunnel = split,
+            autoUpdateCheck = obj.optBoolean("auto_update_check", true),
+            updateRepo = obj.optString("update_repo", "protom-vpn/protom").ifEmpty { "protom-vpn/protom" },
+            updateEndpoint = obj.optString("update_endpoint"),
+            skippedVersion = obj.optString("skipped_version"),
+        )
+    }
+
+    fun serializeSplitTunnel(splitTunnel: SplitTunnelUi): String {
+        return JSONObject().apply {
+            put("mode", splitTunnel.mode.wireValue)
+            put("domains", JSONArray(splitTunnel.domains.map { it.trim() }.filter { it.isNotEmpty() }))
+            put("cidrs", JSONArray(splitTunnel.cidrs.map { it.trim() }.filter { it.isNotEmpty() }))
+            put("apps", JSONArray(splitTunnel.apps.map { it.trim() }.filter { it.isNotEmpty() }))
+        }.toString()
+    }
+
+    fun parseSubscriptions(jsonText: String): List<SubscriptionUi> {
+        val arr = runCatching { JSONArray(jsonText) }.getOrNull() ?: return emptyList()
+        val out = ArrayList<SubscriptionUi>(arr.length())
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            parseSubscriptionObject(obj)?.let { out.add(it) }
+        }
+        return out
+    }
+
+    fun parseSubscriptionOpResult(jsonText: String): SubscriptionOpResult {
+        val obj = runCatching { JSONObject(jsonText) }.getOrNull()
+            ?: return SubscriptionOpResult(ok = false, error = "Invalid subscription response")
+        val sub = obj.optJSONObject("subscription")?.let { parseSubscriptionObject(it) }
+        val syncObj = obj.optJSONObject("sync")
+        val sync = if (syncObj != null) {
+            SubscriptionSyncSummary(
+                added = syncObj.optInt("added", 0),
+                updated = syncObj.optInt("updated", 0),
+                removed = syncObj.optInt("removed", 0),
+                total = syncObj.optInt("total", 0),
+                profileIds = readStringList(syncObj.optJSONArray("profile_ids")),
+            )
+        } else {
+            null
+        }
+        return SubscriptionOpResult(
+            ok = obj.optBoolean("ok", false),
+            subscription = sub,
+            sync = sync,
+            error = Formatters.sanitizeText(obj.optString("error")),
+        )
+    }
+
+    fun parseUpdateCheckResult(jsonText: String): UpdateCheckCallResult {
+        val obj = runCatching { JSONObject(jsonText) }.getOrNull()
+            ?: return UpdateCheckCallResult(ok = false, error = "Invalid update response")
+        val relObj = obj.optJSONObject("release")
+        val release = if (relObj != null) {
+            ReleaseInfoUi(
+                updateAvailable = relObj.optBoolean("update_available", false),
+                currentVersion = relObj.optString("current_version"),
+                version = relObj.optString("version"),
+                releaseNotes = relObj.optString("release_notes"),
+                publishedAt = relObj.optString("published_at"),
+                assetName = relObj.optString("asset_name"),
+                assetUrl = relObj.optString("asset_url"),
+                assetSize = relObj.optLong("asset_size", 0L),
+                checksumsUrl = relObj.optString("checksums_url"),
+                htmlUrl = relObj.optString("html_url"),
+                rawJson = relObj.toString(),
+            )
+        } else {
+            null
+        }
+        return UpdateCheckCallResult(
+            ok = obj.optBoolean("ok", false),
+            release = release,
+            error = Formatters.sanitizeText(obj.optString("error")),
+        )
+    }
+
+    fun parseUpdateDownloadResult(jsonText: String): UpdateDownloadCallResult {
+        val obj = runCatching { JSONObject(jsonText) }.getOrNull()
+            ?: return UpdateDownloadCallResult(ok = false, error = "Invalid download response")
+        return UpdateDownloadCallResult(
+            ok = obj.optBoolean("ok", false),
+            path = obj.optString("path"),
+            error = Formatters.sanitizeText(obj.optString("error")),
+        )
+    }
+
+    fun parseTrafficHistory(jsonText: String): List<TrafficSampleUi> {
+        val arr = runCatching { JSONArray(jsonText) }.getOrNull() ?: return emptyList()
+        val out = ArrayList<TrafficSampleUi>(arr.length())
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val ts = obj.optLong("timestamp_ms", 0L)
+            val tx = obj.optDouble("tx_bps", 0.0).takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
+            val rx = obj.optDouble("rx_bps", 0.0).takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
+            out.add(TrafficSampleUi(timestampMs = ts, txBps = tx, rxBps = rx))
+        }
+        return out
+    }
+
+    fun parseLogs(jsonText: String): List<LogEntryUi> {
+        val arr = runCatching { JSONArray(jsonText) }.getOrNull() ?: return emptyList()
+        val out = ArrayList<LogEntryUi>(arr.length())
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            out.add(
+                LogEntryUi(
+                    seq = obj.optLong("seq", 0L),
+                    time = obj.optString("time"),
+                    level = obj.optString("level", "info").ifEmpty { "info" },
+                    component = Formatters.sanitizeText(obj.optString("component")),
+                    message = Formatters.sanitizeText(obj.optString("message")),
+                )
+            )
+        }
+        return out
+    }
+
+    private fun parseSubscriptionObject(obj: JSONObject): SubscriptionUi? {
+        val id = obj.optString("id")
+        if (id.isEmpty()) return null
+        val rawLastUpdated = obj.optString("last_updated")
+        val cleanLastUpdated = if (rawLastUpdated.startsWith("0001-01-01")) "" else rawLastUpdated
+        return SubscriptionUi(
+            id = id,
+            name = Formatters.sanitizeText(obj.optString("name")),
+            url = Formatters.sanitizeText(obj.optString("url")),
+            autoUpdate = obj.optBoolean("auto_update", true),
+            intervalHours = obj.optInt("interval_hours", 24),
+            lastUpdated = cleanLastUpdated,
+            lastError = Formatters.sanitizeText(obj.optString("last_error")),
+            uploadBytes = obj.optLong("upload", 0L),
+            downloadBytes = obj.optLong("download", 0L),
+            totalBytes = obj.optLong("total", 0L),
+            expireUnix = obj.optLong("expire", 0L),
+        )
+    }
+
+    private fun readStringList(arr: JSONArray?): List<String> {
+        if (arr == null) return emptyList()
+        val out = ArrayList<String>(arr.length())
+        for (i in 0 until arr.length()) {
+            val s = arr.optString(i).trim()
+            if (s.isNotEmpty()) out.add(s)
+        }
+        return out
     }
 }
 
@@ -265,4 +503,77 @@ class MobileControllerGateway(
     override fun retrySecureStorage(): Boolean = retryStorageFn()
 
     override fun version(): String = runCatching { mobile.Mobile.version() }.getOrDefault("1.0.0")
+
+    override fun getSettings(): SettingsUi =
+        MobileJsonParser.parseSettings(ctrl().getSettingsJSON())
+
+    override fun updateSettingsPatch(patchJson: String) {
+        ctrl().updateSettingsJSON(patchJson)
+    }
+
+    override fun setSelectedProfile(profileId: String) {
+        ctrl().setSelectedProfile(profileId)
+    }
+
+    override fun setSplitTunnel(splitTunnel: SplitTunnelUi) {
+        ctrl().setSplitTunnelJSON(MobileJsonParser.serializeSplitTunnel(splitTunnel))
+    }
+
+    override fun setKillSwitch(enabled: Boolean) {
+        ctrl().setKillSwitch(enabled)
+    }
+
+    override fun disengageKillSwitch() {
+        ctrl().disengageKillSwitch()
+    }
+
+    override fun listSubscriptions(): List<SubscriptionUi> =
+        MobileJsonParser.parseSubscriptions(ctrl().listSubscriptionsJSON())
+
+    override fun addSubscription(
+        name: String,
+        rawUrl: String,
+        autoUpdate: Boolean,
+        intervalHours: Int,
+    ): SubscriptionOpResult =
+        MobileJsonParser.parseSubscriptionOpResult(
+            ctrl().addSubscriptionJSON(name, rawUrl, autoUpdate, intervalHours.toLong())
+        )
+
+    override fun updateSubscription(id: String): SubscriptionOpResult =
+        MobileJsonParser.parseSubscriptionOpResult(ctrl().updateSubscriptionJSON(id))
+
+    override fun updateAllSubscriptions(): SubscriptionOpResult =
+        MobileJsonParser.parseSubscriptionOpResult(ctrl().updateAllSubscriptionsJSON())
+
+    override fun setSubscriptionAutoUpdate(id: String, enabled: Boolean) {
+        ctrl().setSubscriptionAutoUpdate(id, enabled)
+    }
+
+    override fun removeSubscription(id: String, deleteProfiles: Boolean) {
+        ctrl().removeSubscription(id, deleteProfiles)
+    }
+
+    override fun checkForUpdate(currentVersion: String): UpdateCheckCallResult =
+        MobileJsonParser.parseUpdateCheckResult(ctrl().checkForUpdateJSON(currentVersion))
+
+    override fun downloadUpdate(releaseJson: String, destDir: String): UpdateDownloadCallResult =
+        MobileJsonParser.parseUpdateDownloadResult(ctrl().downloadUpdateJSON(releaseJson, destDir))
+
+    override fun notifyPowerResume() {
+        controllerProvider()?.notifyPowerResume()
+    }
+
+    override fun getTrafficHistory(): List<TrafficSampleUi> =
+        MobileJsonParser.parseTrafficHistory(ctrl().getTrafficHistoryJSON())
+
+    override fun getLogs(level: String, query: String): List<LogEntryUi> =
+        MobileJsonParser.parseLogs(ctrl().getLogsJSON(level, query))
+
+    override fun clearLogs() {
+        ctrl().clearLogs()
+    }
+
+    override fun exportDiagnosticBundle(diagText: String): String =
+        ctrl().exportDiagnosticBundleJSON(diagText)
 }

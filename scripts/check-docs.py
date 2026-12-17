@@ -20,7 +20,7 @@ for param in sorted(set(re.findall(r'q\.(?:Set|Get)\("([a-z]+)"', link))):
         missing.append(f"link parameter {param}")
 
 for main in sorted((root / "cmd").glob("*/main.go")):
-    for flag in re.findall(r'flag\.\w+(?:Var)?\((?:&[\w.]+, )?"([a-z-]+)"', main.read_text()):
+    for flag in re.findall(r'\bflag\.(?:String|Bool|Int|Int64|Uint|Uint64|Float64|Duration)(?:Var)?\((?:&[\w.]+, )?"([a-z-]+)"', main.read_text()):
         if f"-{flag}" not in readme:
             missing.append(f"{main.parent.name} flag -{flag}")
 

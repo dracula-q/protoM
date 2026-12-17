@@ -11,21 +11,23 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"path/filepath"
-	"regexp"
+
 	"strings"
 	"time"
 
 	"protom/core"
+	"protom/internal/desktopshared"
 	"protom/internal/platform"
 	"protom/internal/profiles"
+	"protom/internal/subscriptions"
 	"protom/internal/transport"
+	"protom/internal/updater"
 )
 
 const maxProfileInputBytes = 4 << 20 // 4 MiB safety cap for --file and stdin
-
-var reHex64Arg = regexp.MustCompile(`(?i)(?:^|[^0-9a-z])[0-9a-f]{64}(?:$|[^0-9a-z])`)
 
 type appRunner struct {
 	stdin  io.Reader
@@ -34,9 +36,18 @@ type appRunner struct {
 
 	// Injectable hooks for deterministic unit/integration tests without host
 	// keyring, root privileges, or OS proxy mutation. All nil in production.
-	secretBackend profiles.SecretBackend
-	proxyDriver   platform.SystemProxyDriver
-	openTun       func(cfg platform.TunConfig) (platform.TunDevice, error)
+	secretBackend    profiles.SecretBackend
+	proxyDriver      platform.SystemProxyDriver
+	openTun          func(cfg platform.TunConfig) (platform.TunDevice, error)
+	resolveHost      func(ctx context.Context, host string) ([]netip.Addr, error)
+	killSwitchHook   core.KillSwitchHook
+	helperKillSwitch desktopshared.KillSwitchController
+	watchSleepFn     func(ctx context.Context, onResume func())
+	setAutostartFn   func(platform.AutostartOptions, bool) error
+	subFetcher       *subscriptions.Fetcher
+	updateChecker    *updater.Checker
+	currentVersion   string
+	executablePath   string
 
 	// onIPCReady is an optional test notification fired once start/helper binds
 	// its local IPC listener.
@@ -52,6 +63,14 @@ func defaultRunner() *appRunner {
 }
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == desktopshared.AutoHelperCommand {
+		if err := desktopshared.RunAutoHelper(); err != nil {
+			fmt.Fprintln(os.Stderr, profiles.RedactError(err))
+			os.Exit(1)
+		}
+		return
+	}
+	desktopshared.RegisterAutoHelper()
 	code := defaultRunner().run(context.Background(), os.Args[1:])
 	os.Exit(code)
 }
@@ -75,35 +94,9 @@ func (r *appRunner) tunOpener() func(platform.TunConfig) (platform.TunDevice, er
 	return platform.OpenTun
 }
 
-// looksLikeSecretArg detects accidental raw links, JSON configs, or hex keys in
-// process arguments. Matching arguments are rejected immediately without ever
-// echoing their value.
-func looksLikeSecretArg(arg string) bool {
-	s := strings.TrimSpace(arg)
-	if s == "" {
-		return false
-	}
-	lower := strings.ToLower(s)
-	if strings.Contains(lower, "protom://") {
-		return true
-	}
-	if strings.HasPrefix(s, "{") && (strings.Contains(lower, "\"links\"") ||
-		strings.Contains(lower, "\"psk\"") ||
-		strings.Contains(lower, "\"secret\"") ||
-		strings.Contains(lower, "\"dialect_secret\"") ||
-		strings.Contains(lower, "\"socks5\"") ||
-		strings.Contains(lower, "\"servers\"")) {
-		return true
-	}
-	if reHex64Arg.MatchString(s) {
-		return true
-	}
-	return false
-}
-
 func (r *appRunner) run(ctx context.Context, args []string) int {
 	for _, a := range args {
-		if looksLikeSecretArg(a) {
+		if desktopshared.LooksLikeSecretArg(a) {
 			r.logf("error: refusing raw link, JSON config, or secret key in command-line arguments; pass profile data via --file or stdin")
 			return 2
 		}
@@ -140,8 +133,16 @@ func (r *appRunner) run(ctx context.Context, args []string) int {
 		return r.cmdProbe(ctx, rest)
 	case "diagnose":
 		return r.cmdDiagnose(ctx, rest)
+	case "kill-switch":
+		return r.cmdHelperKillSwitch(rest)
 	case "helper":
 		return r.cmdHelper(ctx, rest)
+	case "sub":
+		return r.cmdSub(ctx, rest)
+	case "update":
+		return r.cmdUpdate(ctx, rest)
+	case "settings":
+		return r.cmdSettings(rest)
 	default:
 		r.logf("error: unknown subcommand %q (run 'protom-desktop help')", sub)
 		return 2
@@ -155,11 +156,15 @@ Commands:
   import      Import a profile from --file or stdin into encrypted storage
   validate    Validate a profile from --file or stdin without network or OS changes
   profiles    Manage stored profile metadata (list | show | delete)
+  sub         Manage remote profile subscriptions (add | list | update | remove)
+  settings    View or update persisted desktop settings (show | set)
+  update      Check for or apply verified protoM releases (check | apply)
   start       Start a foreground protoM session (local | system-proxy | tun)
   status      Query the active session snapshot over local IPC
   stop        Stop the active session cleanly over local IPC
   probe       Run a lightweight reachability probe against a profile server
   diagnose    Run an explicit cancellable full diagnostic against a profile server
+  kill-switch Query or release a surviving helper block (status | disengage)
   helper      Run the minimal privileged TUN helper over local IPC
   version     Print protoM version`)
 }
@@ -176,25 +181,29 @@ func resolveStateDir(explicit string) (string, error) {
 }
 
 func (r *appRunner) openStore(stateDirFlag string, memoryOnly bool) (*profiles.Store, string, error) {
-	var dir string
-	if !memoryOnly || strings.TrimSpace(stateDirFlag) != "" {
-		var err error
-		dir, err = resolveStateDir(stateDirFlag)
-		if err != nil && !memoryOnly {
+	if memoryOnly {
+		store, err := profiles.OpenStore(profiles.StoreOptions{
+			Dir:               "",
+			Backend:           profiles.NewMemorySecretBackend(),
+			MemoryOnly:        true,
+			AllowInMemoryOnly: true,
+		})
+		if err != nil {
 			return nil, "", err
 		}
+		return store, "", nil
 	}
-	backend := r.secretBackend
-	if memoryOnly && backend == nil {
-		backend = profiles.NewMemorySecretBackend()
+	dir, err := resolveStateDir(stateDirFlag)
+	if err != nil {
+		return nil, "", err
 	}
 	store, err := profiles.OpenStore(profiles.StoreOptions{
 		Dir:               dir,
-		Backend:           backend,
-		AllowInMemoryOnly: memoryOnly,
+		Backend:           r.secretBackend,
+		AllowInMemoryOnly: false,
 	})
 	if err != nil {
-		if errors.Is(err, profiles.ErrSecretStoreUnavailable) && !memoryOnly {
+		if errors.Is(err, profiles.ErrSecretStoreUnavailable) {
 			return nil, "", fmt.Errorf("OS secret store is unavailable (%s); unlock your system keyring/credential store or pass --memory-only for volatile in-memory storage", profiles.RedactError(err))
 		}
 		return nil, "", err
@@ -204,8 +213,8 @@ func (r *appRunner) openStore(stateDirFlag string, memoryOnly bool) (*profiles.S
 
 func (r *appRunner) readProfileBytes(filePath string) ([]byte, error) {
 	filePath = strings.TrimSpace(filePath)
-	if filePath != "" {
-		if looksLikeSecretArg(filePath) {
+	if filePath != "" && filePath != "-" {
+		if desktopshared.LooksLikeSecretArg(filePath) {
 			return nil, errors.New("--file expects a filesystem path, not inline profile content")
 		}
 		f, err := os.Open(filePath)

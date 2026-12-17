@@ -22,12 +22,17 @@ var (
 
 	// ErrWintunInvalid indicates wintun.dll failed path, architecture, or SHA-256 validation.
 	ErrWintunInvalid = errors.New("platform: wintun.dll validation failed")
+
+	// ErrHelperDisconnected indicates the privileged TUN helper closed or died
+	// unexpectedly while a TUN session was active.
+	ErrHelperDisconnected = errors.New("TUN helper disconnected unexpectedly")
 )
 
 const (
 	DefaultTunName     = "protom-tun"
 	DefaultTunMTU      = 1400
 	DefaultTunIPv4CIDR = "198.18.0.1/30"
+	DefaultTunIPv6CIDR = "fd00:198:18::1/126"
 	DefaultTunDNSIP    = "198.18.0.2"
 )
 
@@ -40,15 +45,66 @@ type TunDevice interface {
 	Close() error
 }
 
+// TunFDProvider is an optional interface implemented by Unix TUN devices backed
+// by an OS file descriptor so a privileged helper can pass a duplicate
+// descriptor to an unprivileged client over local IPC (SCM_RIGHTS).
+type TunFDProvider interface {
+	DupFD() (int, error)
+}
+
+// BypassRouteUpdater is an optional interface implemented by host TUN devices
+// that support dynamically refreshing bypass routes (for example, on network
+// change or server IP re-resolution) without tearing down the TUN interface.
+type BypassRouteUpdater interface {
+	UpdateBypassIPs(ips []netip.Addr) error
+}
+
+// DirectSocketMarker grants split egress to a socket via the live TUN helper.
+type DirectSocketMarker interface {
+	Mark(fd int) error
+	Close() error
+}
+
+// PhysicalEgressInfo describes the host's physical (non-TUN) default egress
+// network interfaces detected when the TUN device was configured.
+type PhysicalEgressInfo struct {
+	IPv4Dev     string
+	IPv6Dev     string
+	IPv4IfIndex int
+	IPv6IfIndex int
+	Marker      DirectSocketMarker
+}
+
+// PhysicalEgressProvider is an optional interface implemented by host TUN
+// devices (and helper TUN wrappers) that expose the physical egress interface
+// used to reach the internet directly when bypassing TUN.
+type PhysicalEgressProvider interface {
+	PhysicalEgress() PhysicalEgressInfo
+}
+
+// BypassEndpoint scopes a VPN server or entry-relay bypass to a specific
+// destination IP, transport protocol ("tcp", "udp", or "" for both), and
+// port or port range so unrelated services on the same IP do not bypass VPN.
+type BypassEndpoint struct {
+	IP       netip.Addr `json:"ip"`
+	PortLow  uint16     `json:"port_low,omitempty"`
+	PortHigh uint16     `json:"port_high,omitempty"`
+	Proto    string     `json:"proto,omitempty"` // "tcp", "udp", or "" (both)
+}
+
 // TunConfig configures a host TUN device, its addressing, DNS, and bypass routes.
 type TunConfig struct {
-	Name         string       // interface name (default "protom-tun")
-	MTU          int          // link MTU in bytes (default 1400)
-	IPv4CIDR     string       // interface IPv4 CIDR (default "198.18.0.1/30")
-	IPv6CIDR     string       // optional interface IPv6 CIDR
-	DNSServers   []string     // DNS server IP literals assigned to the TUN interface
-	BypassIPs    []netip.Addr // server and entry relay IPs that must bypass TUN
-	RouteDefault bool         // route default traffic through TUN
+	Name              string           // interface name (default "protom-tun")
+	MTU               int              // link MTU in bytes (default 1400)
+	IPv4CIDR          string           // interface IPv4 CIDR (default "198.18.0.1/30")
+	IPv6CIDR          string           // optional interface IPv6 CIDR
+	DNSServers        []string         // DNS server IP literals assigned to the TUN interface
+	BypassIPs         []netip.Addr     // server and entry relay IPs that must bypass TUN
+	BypassEndpoints   []BypassEndpoint // scoped server/relay (IP, proto, port) bypasses
+	BypassCIDRs       []netip.Prefix   // subnets/CIDRs that must bypass TUN via physical gateway
+	StrictEgress      bool             // Linux helper has installed the Kill Switch filter
+	AllowDirectBypass bool             // true when split-tunneling requires direct physical socket egress (include / exclude domains)
+	RouteDefault      bool             // route default traffic through TUN
 
 	// Windows Wintun loading constraints: wintun.dll is ONLY loaded by full
 	// absolute path from WintunDLLDir (never via PATH search).
@@ -112,7 +168,38 @@ func (c *TunConfig) Validate() error {
 			return errors.New("platform: invalid bypass IP in TunConfig")
 		}
 	}
+	for _, p := range c.BypassCIDRs {
+		if !p.IsValid() {
+			return errors.New("platform: invalid bypass CIDR in TunConfig")
+		}
+	}
 	return nil
+}
+
+// normalizeBypassPrefix canonicalizes a bypass CIDR prefix (unmapping IPv4-in-IPv6
+// and masking host bits) and reports whether it is safe to install as an OS bypass
+// route. Default (/0), TUN split (/1), loopback, and unspecified prefixes are skipped.
+func normalizeBypassPrefix(p netip.Prefix) (netip.Prefix, bool) {
+	if !p.IsValid() {
+		return netip.Prefix{}, false
+	}
+	addr := p.Addr()
+	bits := p.Bits()
+	if addr.Is4In6() {
+		if bits < 96 {
+			return netip.Prefix{}, false
+		}
+		addr = addr.Unmap()
+		bits -= 96
+	}
+	if bits <= 1 {
+		return netip.Prefix{}, false
+	}
+	norm := netip.PrefixFrom(addr, bits).Masked()
+	if !norm.IsValid() || norm.Addr().IsLoopback() || norm.Addr().IsUnspecified() {
+		return netip.Prefix{}, false
+	}
+	return norm, true
 }
 
 // OpenTun runs conflict preflight checks and opens a host TUN device with

@@ -269,6 +269,69 @@ The server and client reject unknown JSON fields. The example enables direct UDP
 | `dial_timeout_sec` | `10` | Time allowed for the exit to connect to a destination, in seconds. |
 | `idle_junk_sec` | dialect-derived | Cover traffic interval in seconds. An override should match the client. |
 | `rotation` | per field below | Rotation thresholds and draining behavior are described below. |
+| `metrics_listen` | disabled | Prometheus/OpenMetrics HTTP endpoint (`/metrics`), e.g. `127.0.0.1:9100`. |
+| `admin_listen` | disabled | Admin HTTP API (`/api/v1/*`) and (when `sub_listen` is empty) subscription endpoint (`/sub/{token}`). Non-loopback binds require TLS. |
+| `admin_token` | disabled | Bearer token authenticating `/api/v1/*` requests. |
+| `admin_token_file` | disabled | Path to a file containing the Admin API Bearer token. |
+| `admin_tls_cert` | disabled | Path to TLS PEM certificate for the Admin API. |
+| `admin_tls_key` | disabled | Path to TLS PEM private key for the Admin API. |
+| `admin_tls_client_ca` | disabled | Optional client CA PEM bundle enabling mandatory mTLS on the Admin API. |
+| `sub_listen` | disabled | Dedicated HTTP listener for `GET /sub/{token}` with `Profile-Title`, `Profile-Update-Interval`, and `Subscription-Userinfo`. |
+| `sub_public_addr` | disabled | Public `host[:port]` embedded in `protom://` links returned by the Admin API and `/sub/{token}`. |
+| `sub_title` | server name | Display title sent in `Profile-Title`. |
+| `sub_interval_hours` | `24` | Suggested subscription refresh interval in hours (`Profile-Update-Interval`). |
+
+### Users: `users.json`
+
+User entries optionally carry accounting, quota, expiry, and subscription metadata alongside the key and name:
+
+| Field | Default | Purpose |
+|---|---|---|
+| `enabled` | `true` | Enables or disables user access live without restarting the server. |
+| `quota_bytes` | `0` | Total traffic quota in bytes (`0` means unlimited). |
+| `expire_unix` | `0` | Expiration Unix timestamp in seconds (`0` means never). |
+| `sub_token` | generated | Token for `GET /sub/{sub_token}`. |
+| `upload_bytes` | `0` | Recorded uploaded traffic in bytes. |
+| `download_bytes` | `0` | Recorded downloaded traffic in bytes. |
+
+#### Enabling Admin API, Subscriptions, and Metrics
+
+Add the desired fields to `server.json` and store a random Bearer token in `admin.token` (`0600`):
+
+```json
+{
+  "metrics_listen": "127.0.0.1:9100",
+  "admin_listen": "127.0.0.1:9090",
+  "admin_token_file": "admin.token",
+  "sub_listen": "0.0.0.0:8443",
+  "sub_public_addr": "203.0.113.10:443",
+  "sub_title": "My protoM",
+  "sub_interval_hours": 24
+}
+```
+
+Example requests (non-loopback `admin_listen` requires `admin_tls_cert` and `admin_tls_key`, and optionally `admin_tls_client_ca` for mTLS):
+
+```bash
+TOKEN=$(cat admin.token)
+# Status and user list
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:9090/api/v1/status
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:9090/api/v1/users
+
+# Create a user live with a 50 GiB quota (returns link and subscription_url)
+curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"name":"alice","quota_bytes":53687091200}' http://127.0.0.1:9090/api/v1/users
+
+# Disable user / update quota / reset traffic / rotate sub_token / delete
+curl -X PATCH -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"enabled":false,"reset_traffic":true}' http://127.0.0.1:9090/api/v1/users/alice
+curl -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:9090/api/v1/users/alice/rotate-sub
+curl -X DELETE -H "Authorization: Bearer $TOKEN" http://127.0.0.1:9090/api/v1/users/alice
+
+# Subscription feed (Base64 protom:// or ?raw=1) and Prometheus metrics
+curl -i http://203.0.113.10:8443/sub/<SUB_TOKEN>
+curl http://127.0.0.1:9100/metrics
+```
 
 ### Client: `client.json`
 
@@ -308,11 +371,11 @@ Each server sets its own `opening_shield` value. With `false`, client links incl
 
 | Program | Options |
 |---|---|
-| `protom-server` | `-init` creates the configuration and keys. `-add-user`, `-remove-user` and `-list-users` manage user records. `-test-config` validates the config and keys without starting. `-link` prints connection links, `-user` selects a user, and `-name` labels the server in the link. `-config` selects the configuration file, `-service` prints a systemd unit, and `-version` reports the version. `SIGUSR1` logs a runtime status snapshot. |
+| `protom-server` | `-init` creates the configuration and keys. `-add-user`, `-remove-user` and `-list-users` manage user records. `-test-config` validates the config and keys without starting. `-link` prints connection links, `-user` selects a user, and `-name` labels the server in the link. `-admin-listen` and `-metrics-listen` override Admin API and Prometheus `/metrics` addresses. `-config` selects the configuration file, `-service` prints a systemd unit, and `-version` reports the version. `SIGUSR1` logs a runtime status snapshot. |
 | `protom-client` | `-config` selects the configuration file, `-test-config` validates the config without starting, `-check` tests the path to each server, and `-version` reports the version. `SIGUSR1` (on Unix) logs pool and balancer status. |
-| `protom-desktop` | Desktop client for Linux and Windows with encrypted profile import/storage (`import`, `validate`, `profiles`, `start`, `status`, `stop`, `probe`, `diagnose`, `helper`, `version`), local IPC, and `local`, `system-proxy`, and `tun` modes. See [docs/clients.md](docs/clients.md). |
-| `protom-gui` | Native desktop GUI for Linux and Windows (Gio) supporting `-state-dir`, `-memory-only`, `-wintun-dll`, `-tun-name`, `-tun-cidr`, and `-tun-dns`. See [docs/clients.md](docs/clients.md). |
-| `protom-relay` | `-listen` sets the TCP listener address, `-to` selects the TCP exit server, `-udp-listen` and `-udp-to` enable optional blind UDP forwarding, `-max-conns` limits concurrent TCP connections, `-max-conns-per-ip` optionally caps TCP connections per source IP, `-idle-timeout` sets the silent TCP timeout, and `-version` reports the version. |
+| `protom-desktop` | Desktop client for Linux and Windows with encrypted profile storage (`import`, `validate`, `profiles`, `start`, `status`, `stop`, `probe`, `diagnose`, `sub`, `settings`, `update`, `helper`, `version`), URL subscriptions, split tunneling, Kill Switch, auto-updates, local IPC, and `local`, `system-proxy`, and `tun` modes. See [docs/clients.md](docs/clients.md). |
+| `protom-gui` | Native desktop GUI for Linux and Windows (Gio) with system tray, minimize-to-tray, autostart, auto-connect, URL subscriptions, split tunneling, Kill Switch, live TX/RX sparkline, filtered log viewer & redacted diagnostic bundle export, auto-updates, and EN/RU localization. Flags: `-state-dir`, `-memory-only`, `-minimized`, `-wintun-dll`, `-tun-name`, `-tun-cidr`, `-tun-dns`, `-ipv6`, `-version`. See [docs/clients.md](docs/clients.md). |
+| `protom-relay` | `-listen` sets the TCP listener address, `-to` selects the TCP exit server, `-udp-listen` and `-udp-to` enable optional blind UDP forwarding, `-max-conns` limits concurrent TCP connections, `-max-conns-per-ip` optionally caps TCP connections per source IP, `-idle-timeout` sets the silent TCP timeout, `-metrics-listen` enables Prometheus `/metrics`, and `-version` reports the version. |
 
 ## Troubleshooting
 

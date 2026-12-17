@@ -17,19 +17,23 @@ import (
 	"gioui.org/io/clipboard"
 	"gioui.org/io/event"
 	"gioui.org/io/key"
+	"gioui.org/io/semantic"
 	"gioui.org/io/transfer"
 	"gioui.org/layout"
 	"gioui.org/op"
 	"gioui.org/op/clip"
 	"gioui.org/text"
+	"gioui.org/unit"
 	"gioui.org/widget"
 	"gioui.org/widget/material"
 
 	"protom/core"
 	"protom/internal/gui/fonts"
 	"protom/internal/gui/theme"
+	"protom/internal/logbuf"
 	"protom/internal/platform"
 	"protom/internal/profiles"
+	"protom/internal/settings"
 	"protom/internal/transport"
 )
 
@@ -40,6 +44,7 @@ const (
 	SheetNone SheetID = iota
 	SheetProfiles
 	SheetDiagnostics
+	SheetSettings
 )
 
 type serverProbeObs struct {
@@ -59,9 +64,25 @@ type diagLine struct {
 // UI owns the state, widgets, animations, and event handlers for one protoM
 // desktop Gio window.
 type UI struct {
+	// frameMu serializes all UI state between the Gio frame goroutine and
+	// external callers (system tray actions, startup auto-connect). Layout
+	// holds it for the whole frame; exported control methods take it too.
+	frameMu sync.Mutex
+
 	shaper  *text.Shaper
 	mtheme  *material.Theme
 	backend Backend
+
+	// Localization (EN / RU / Auto) and persisted preferences cache.
+	loc         Localizer
+	langSetting string
+	prefs       settings.Settings
+
+	// Optional host callbacks (cmd/protom-gui): language switches refresh the
+	// tray menu, restart applies a freshly installed update.
+	onLangChanged func(Lang)
+	onRestart     func()
+	trayAvailable bool
 
 	// Optional callback triggered whenever background operations complete so an
 	// OS window can call w.Invalidate().
@@ -119,6 +140,11 @@ type UI struct {
 	modeSegmentBtns [3]widget.Clickable
 	connectBtn      widget.Clickable
 	serverRowNavBtn widget.Clickable
+	settingsNavBtn  widget.Clickable
+	footerUpdateBtn widget.Clickable
+
+	// Settings sheet widgets and async state (settings_sheet.go).
+	set settingsState
 
 	// Profiles sheet widgets & write-only import buffer (§5.5, §6.1-6.4).
 	sheetScrimBtn    widget.Clickable
@@ -165,6 +191,22 @@ type UI struct {
 	diagServerClicks []diagServerWidgets
 	diagRunCancelBtn widget.Clickable
 	diagCopyBtn      widget.Clickable
+
+	// Diagnostics | Logs tabs, filtered log viewer and bundle export.
+	diagTab       int
+	diagTabBtns   [diagTabCount]widget.Clickable
+	logLevel      int
+	logLevelBtns  [len(logLevelFilters)]widget.Clickable
+	logQueryEd    widget.Editor
+	logList       widget.List
+	logCopyBtn    widget.Clickable
+	logClearBtn   widget.Clickable
+	logExportBtn  widget.Clickable
+	diagExportBtn widget.Clickable
+	// Guarded by asyncMu: export in flight and redacted bundle content queued
+	// for the clipboard (memory-only mode has no file to save).
+	exportBusy       bool
+	pendingClipboard string
 }
 
 type profileRowWidgets struct {
@@ -197,9 +239,28 @@ func NewUI(backend Backend, onInvalidate func()) (*UI, error) {
 		selectedMode: core.ModeLocal,
 		serverProbes: make(map[string]map[int]serverProbeObs),
 	}
+
+	// Restore persisted language, profile and mode selection (§ settings).
+	u.prefs = backend.GetSettings()
+	u.langSetting = u.prefs.Language
+	u.loc = NewLocalizer(ResolveLanguage(u.langSetting))
+	switch m := core.Mode(u.prefs.SelectedMode); m {
+	case core.ModeLocal, core.ModeSystemProxy, core.ModeTUN:
+		u.selectedMode = m
+	}
+	u.activeProfileID = u.prefs.SelectedProfileID
+	u.initSettingsWidgets()
+
+	// Async backend work (mode checks, subscription syncs, update checks,
+	// sleep recovery) repaints the window.
+	backend.SetOnAsyncUpdate(u.invalidate)
 	u.profilesList.Axis = layout.Vertical
 	u.diagScrollList.Axis = layout.Vertical
 	u.diagReportList.Axis = layout.Vertical
+	u.logList.Axis = layout.Vertical
+	u.logQueryEd.SingleLine = true
+	u.logQueryEd.Submit = true
+	u.logQueryEd.MaxLen = 120
 	u.renameEditor.SingleLine = true
 	u.renameEditor.Submit = true
 	u.renameEditor.MaxLen = 80
@@ -233,6 +294,9 @@ func (u *UI) OpenSheet(id SheetID, now time.Time) {
 	if id == SheetProfiles && len(u.profiles) == 0 {
 		u.pasteFieldFocused = true
 	}
+	if id == SheetSettings {
+		u.reloadPrefs()
+	}
 }
 
 // CloseSheet dismisses any open bottom sheet.
@@ -246,6 +310,7 @@ func (u *UI) CloseSheet(now time.Time) {
 	u.overflowOpenID = ""
 	u.renamingID = ""
 	u.confirmDeleteID = ""
+	u.set.confirmSubID = ""
 	if !u.ReducedMotion && !now.IsZero() {
 		u.closingSheet = prev
 		u.sheetOpening = false
@@ -262,6 +327,7 @@ func (u *UI) SelectMode(m core.Mode) {
 		return
 	}
 	u.selectedMode = m
+	u.persistSelection()
 }
 
 // SetImportBytesForTest loads raw profile bytes into the write-only import
@@ -302,14 +368,10 @@ func (u *UI) evaluateImportBuffer() {
 	}
 	// Derive non-secret format label ("1 link", "N links", or "client JSON").
 	if u.importRaw[0] == '{' {
-		u.importSummaryLabel = fmt.Sprintf("client JSON · %s", theme.FormatKBHeld(len(u.importRaw)))
+		u.importSummaryLabel = u.t("import.clientJSON") + " · " + u.loc.KBHeld(len(u.importRaw))
 	} else {
 		n := countNonEmptyLinesBytes(u.importRaw)
-		if n == 1 {
-			u.importSummaryLabel = fmt.Sprintf("1 link · %s", theme.FormatKBHeld(len(u.importRaw)))
-		} else {
-			u.importSummaryLabel = fmt.Sprintf("%d links · %s", n, theme.FormatKBHeld(len(u.importRaw)))
-		}
+		u.importSummaryLabel = u.loc.N("links", n) + " · " + u.loc.KBHeld(len(u.importRaw))
 	}
 
 	strictRes := u.backend.ValidateRaw(u.importRaw, false)
@@ -433,6 +495,8 @@ func isSessionLocked(st core.State) bool {
 
 // Layout renders one complete Gio frame of the protoM desktop client.
 func (u *UI) Layout(gtx layout.Context) layout.Dimensions {
+	u.frameMu.Lock()
+	defer u.frameMu.Unlock()
 	if gtx.Now.IsZero() {
 		gtx.Now = time.Now()
 	}
@@ -443,7 +507,15 @@ func (u *UI) Layout(gtx layout.Context) layout.Dimensions {
 		u.showToast(gtx.Now, u.pendingToast)
 		u.pendingToast = ""
 	}
+	clipText := u.pendingClipboard
+	u.pendingClipboard = ""
 	u.asyncMu.Unlock()
+	if clipText != "" {
+		gtx.Execute(clipboardWrite(clipText))
+	}
+
+	// Apply finished background settings work (subscriptions, updates).
+	u.drainSettingsAsync(gtx.Now)
 
 	// Expire inline delete confirmation after 5s (§4.3).
 	if u.confirmDeleteID != "" && !u.confirmUntil.IsZero() && !gtx.Now.Before(u.confirmUntil) {
@@ -487,6 +559,8 @@ func (u *UI) Layout(gtx layout.Context) layout.Dimensions {
 		gtx.Execute(op.InvalidateCmd{At: gtx.Now.Add(theme.TelemetryTick)})
 	} else if u.confirmDeleteID != "" && !u.confirmUntil.IsZero() {
 		gtx.Execute(op.InvalidateCmd{At: u.confirmUntil})
+	} else if u.set.confirmSubID != "" && !u.set.confirmUntil.IsZero() {
+		gtx.Execute(op.InvalidateCmd{At: u.set.confirmUntil})
 	}
 	_ = contentRect
 	return layout.Dimensions{Size: winSize}
@@ -552,6 +626,7 @@ func (u *UI) processGlobalInput(gtx layout.Context) {
 			key.Filter{Name: key.NameRightArrow},
 			key.Filter{Name: "P", Required: key.ModCtrl},
 			key.Filter{Name: "D", Required: key.ModCtrl},
+			key.Filter{Name: ",", Required: key.ModCtrl},
 			key.Filter{Name: "V", Required: key.ModCtrl},
 			key.Filter{Name: "1", Required: key.ModCtrl},
 			key.Filter{Name: "2", Required: key.ModCtrl},
@@ -597,6 +672,13 @@ func (u *UI) handleKeyPress(gtx layout.Context, e key.Event) {
 				u.OpenSheet(SheetDiagnostics, gtx.Now)
 			}
 			return
+		case ",":
+			if u.activeSheet == SheetSettings {
+				u.CloseSheet(gtx.Now)
+			} else {
+				u.OpenSheet(SheetSettings, gtx.Now)
+			}
+			return
 		case "V":
 			if u.activeSheet == SheetProfiles && u.renamingID == "" && !u.filePathOpen {
 				gtx.Execute(clipboard.ReadCmd{Tag: &u.clipboardTag})
@@ -616,6 +698,10 @@ func (u *UI) handleKeyPress(gtx layout.Context, e key.Event) {
 
 	switch e.Name {
 	case key.NameEscape:
+		if u.set.confirmSubID != "" {
+			u.set.confirmSubID = ""
+			return
+		}
 		if u.confirmDeleteID != "" {
 			u.confirmDeleteID = ""
 			return
@@ -691,10 +777,18 @@ func (u *UI) triggerConnectAction(now time.Time) {
 		}
 		u.reconnectNeeded = false
 		mode := u.selectedMode
+		u.persistSelection()
+		busyMsg := u.t("toast.alreadyStarting")
 		go func() {
 			_, err := u.backend.StartSession(context.Background(), prof.ID, mode)
-			if errors.Is(err, core.ErrBusy) {
-				u.queueToastAsync("Already starting")
+			if err != nil {
+				if errors.Is(err, core.ErrBusy) {
+					u.queueToastAsync(busyMsg)
+				} else if u.backend.Snapshot().State == core.StateIdle {
+					// Pre-engine start rejection (e.g., Kill Switch active for non-TUN mode,
+					// helper startup failure, or profile load error): surface visible feedback.
+					u.queueToastAsync(profiles.RedactError(err))
+				}
 			}
 			u.invalidate()
 		}()
@@ -721,10 +815,22 @@ func (u *UI) layoutMainColumn(gtx layout.Context, snap core.Snapshot) (animating
 			u.OpenSheet(SheetDiagnostics, gtx.Now)
 		}
 	}
+	if u.settingsNavBtn.Clicked(gtx) {
+		if u.activeSheet == SheetSettings {
+			u.CloseSheet(gtx.Now)
+		} else {
+			u.OpenSheet(SheetSettings, gtx.Now)
+		}
+	}
+	if u.footerUpdateBtn.Clicked(gtx) && u.activeSheet == SheetNone {
+		u.set.tab = settingsTabUpdates
+		u.OpenSheet(SheetSettings, gtx.Now)
+	}
 	if u.profileTitleBtn.Clicked(gtx) && u.activeSheet == SheetNone {
 		u.OpenSheet(SheetProfiles, gtx.Now)
 	}
 	if u.serverRowNavBtn.Clicked(gtx) && u.activeSheet == SheetNone {
+		u.diagTab = diagTabDiagnostics
 		u.OpenSheet(SheetDiagnostics, gtx.Now)
 	}
 	modes := [3]core.Mode{core.ModeLocal, core.ModeSystemProxy, core.ModeTUN}
@@ -762,6 +868,7 @@ func (u *UI) layoutMainColumn(gtx layout.Context, snap core.Snapshot) (animating
 	}
 
 	// 4. Hero surface (384dp)
+	heroTop := y
 	heroH := gtx.Dp(theme.HeroHeight)
 	hOff := op.Offset(image.Pt(0, y)).Push(gtx.Ops)
 	hGtx := gtx
@@ -776,6 +883,9 @@ func (u *UI) layoutMainColumn(gtx layout.Context, snap core.Snapshot) (animating
 	telemH := gtx.Dp(theme.TelemetryHeight)
 	footerH := gtx.Dp(theme.FooterHeight)
 	bottomStart := max(y, totalH-telemH-footerH)
+
+	// 4b. Live throughput sparkline in the calm space below the counters.
+	u.layoutThroughputBand(gtx, snap, heroTop, bottomStart)
 
 	tOff := op.Offset(image.Pt(0, bottomStart)).Push(gtx.Ops)
 	tGtx := gtx
@@ -799,18 +909,21 @@ func (u *UI) layoutMainColumn(gtx layout.Context, snap core.Snapshot) (animating
 
 func (u *UI) healthStatus(snap core.Snapshot) (DotKind, string) {
 	if u.backend.RestorePending() {
-		return DotDanger, "Previous network settings not fully restored"
+		return DotDanger, u.t("health.restore")
+	}
+	if snap.KillSwitchActive {
+		return DotDanger, u.t("health.kill")
 	}
 	if snap.State == core.StateFailed {
-		return DotDanger, "Last session attempt failed"
+		return DotDanger, u.t("health.failed")
 	}
 	if u.backend.InMemoryOnly() {
-		return DotWarning, "Memory-only storage: profiles are lost on exit"
+		return DotWarning, u.t("health.memory")
 	}
 	if u.backend.SecureStorageUnavailable() {
-		return DotWarning, "Secure OS storage unavailable"
+		return DotWarning, u.t("health.noSecure")
 	}
-	return DotOK, "Secure storage active"
+	return DotOK, u.t("health.secure")
 }
 
 func (u *UI) layoutTopBar(gtx layout.Context, snap core.Snapshot) (tooltip string) {
@@ -850,29 +963,45 @@ func (u *UI) layoutTopBar(gtx layout.Context, snap core.Snapshot) (tooltip strin
 	})
 	dOff.Pop()
 
-	// Right: `Profiles` and `Diagnostics` ghost triggers (§5.1).
-	diagM := measureStyledText(gtx, u.shaper, theme.StyleLabelSmall, 1, "Diagnostics")
-	profM := measureStyledText(gtx, u.shaper, theme.StyleLabelSmall, 1, "Profiles")
+	// Right: `Profiles`, `Diagnostics` and `Settings` ghost triggers (§5.1).
+	// Labels shorten (`Diag`) when the localized set would crowd the wordmark.
 	ghostPad := gtx.Dp(theme.ButtonGhostPadH)
 	ghostH := gtx.Dp(theme.ButtonGhostHeight)
 	btnY := (h - ghostH) / 2
+	gap := gtx.Dp(theme.Space4)
+	leftEdge := dotX + dotPx + gtx.Dp(theme.Space16)
 
-	diagW := diagM.Size.X + 2*ghostPad
-	profW := profM.Size.X + 2*ghostPad
-	diagX := w - gutter - diagW
-	profX := diagX - gtx.Dp(theme.Space8) - profW
+	profLbl, diagLbl, setLbl := u.t("nav.profiles"), u.t("nav.diagnostics"), u.t("nav.settings")
+	btnW := func(lbl string) int {
+		return measureStyledText(gtx, u.shaper, theme.StyleLabelSmall, 1, lbl).Size.X + 2*ghostPad
+	}
+	profW, diagW, setW := btnW(profLbl), btnW(diagLbl), btnW(setLbl)
+	if w-gutter-(profW+diagW+setW+2*gap) < leftEdge {
+		diagLbl = u.t("nav.diagnosticsShort")
+		diagW = btnW(diagLbl)
+	}
+
+	setX := w - gutter - setW
+	diagX := setX - gap - diagW
+	profX := diagX - gap - profW
 
 	prOff := op.Offset(image.Pt(profX, btnY)).Push(gtx.Ops)
 	prg := gtx
 	prg.Constraints = layout.Exact(image.Pt(profW, ghostH))
-	drawGhostButton(prg, u.shaper, &u.profilesNavBtn, "Profiles", true, u.activeSheet == SheetProfiles)
+	drawGhostButton(prg, u.shaper, &u.profilesNavBtn, profLbl, true, u.activeSheet == SheetProfiles)
 	prOff.Pop()
 
 	diOff := op.Offset(image.Pt(diagX, btnY)).Push(gtx.Ops)
 	dig := gtx
 	dig.Constraints = layout.Exact(image.Pt(diagW, ghostH))
-	drawGhostButton(dig, u.shaper, &u.diagNavBtn, "Diagnostics", true, u.activeSheet == SheetDiagnostics)
+	drawGhostButton(dig, u.shaper, &u.diagNavBtn, diagLbl, true, u.activeSheet == SheetDiagnostics)
 	diOff.Pop()
+
+	seOff := op.Offset(image.Pt(setX, btnY)).Push(gtx.Ops)
+	seg := gtx
+	seg.Constraints = layout.Exact(image.Pt(setW, ghostH))
+	drawGhostButton(seg, u.shaper, &u.settingsNavBtn, setLbl, true, u.activeSheet == SheetSettings)
+	seOff.Pop()
 
 	return tip
 }
@@ -908,17 +1037,26 @@ func (u *UI) currentBanner(snap core.Snapshot) bannerSpec {
 		return bannerSpec{
 			show:      true,
 			barColor:  theme.StatusDanger,
-			message:   "Previous network settings not fully restored.",
-			actionLbl: "Retry restore",
+			message:   u.t("banner.restore"),
+			actionLbl: u.t("banner.restoreAction"),
 			kind:      "restore",
+		}
+	}
+	if snap.KillSwitchActive {
+		return bannerSpec{
+			show:      true,
+			barColor:  theme.StatusDanger,
+			message:   u.t("banner.kill"),
+			actionLbl: u.t("banner.disengage"),
+			kind:      "kill",
 		}
 	}
 	if u.backend.InMemoryOnly() {
 		return bannerSpec{
 			show:      true,
 			barColor:  theme.StatusWarning,
-			message:   "Secure storage unavailable · profiles are kept in memory and lost on exit.",
-			actionLbl: "Retry",
+			message:   u.t("banner.storage"),
+			actionLbl: u.t("common.retry"),
 			kind:      "storage",
 		}
 	}
@@ -928,8 +1066,8 @@ func (u *UI) currentBanner(snap core.Snapshot) bannerSpec {
 			return bannerSpec{
 				show:      true,
 				barColor:  theme.StatusWarning,
-				message:   "Proxy reachable from your network without auth.",
-				actionLbl: "Details",
+				message:   u.t("banner.exposed"),
+				actionLbl: u.t("banner.details"),
 				kind:      "exposed",
 			}
 		}
@@ -942,16 +1080,18 @@ func (u *UI) layoutBanner(gtx layout.Context, b bannerSpec) layout.Dimensions {
 		switch b.kind {
 		case "restore":
 			if err := u.backend.RetryRestore(); err != nil {
-				u.showToast(gtx.Now, "Restore retry failed")
+				u.showToast(gtx.Now, u.t("toast.restoreFailed"))
 			} else {
-				u.showToast(gtx.Now, "Network settings restored")
+				u.showToast(gtx.Now, u.t("toast.restored"))
 			}
+		case "kill":
+			u.disengageKillSwitchAsync()
 		case "storage":
 			if err := u.backend.RetrySecureStorage(); err != nil {
-				u.showToast(gtx.Now, "Secure storage still unavailable")
+				u.showToast(gtx.Now, u.t("toast.storageStill"))
 			} else {
 				u.RefreshProfiles()
-				u.showToast(gtx.Now, "Secure storage active")
+				u.showToast(gtx.Now, u.t("toast.storageActive"))
 			}
 		case "exposed":
 			u.OpenSheet(SheetProfiles, gtx.Now)
@@ -1010,7 +1150,7 @@ func (u *UI) layoutHero(gtx layout.Context, snap core.Snapshot) (animating bool)
 	ovOff := op.Offset(image.Pt(gutter, gtx.Dp(theme.HeroOverlineY))).Push(gtx.Ops)
 	ovg := gtx
 	ovg.Constraints = layout.Constraints{Max: image.Pt(innerW, gtx.Dp(16))}
-	layoutStyledText(ovg, u.shaper, theme.StyleOverline, theme.TextTertiary, text.Start, 1, "PROFILE")
+	layoutStyledText(ovg, u.shaper, theme.StyleOverline, theme.TextTertiary, text.Start, 1, u.t("hero.profile"))
 	ovOff.Pop()
 
 	// 2. Profile title row at y = 50..76
@@ -1031,21 +1171,17 @@ func (u *UI) layoutHero(gtx layout.Context, snap core.Snapshot) (animating bool)
 		rightStyle := theme.StyleMonoSmall
 		rightCol := theme.TextTertiary
 		if u.reconnectNeeded && isSessionLocked(snap.State) {
-			rightText = "Reconnect to apply"
+			rightText = u.t("hero.reconnect")
 			rightStyle = theme.StyleCaption
 			rightCol = theme.AccentBase
 		} else if hasProf {
-			if prof.ServerCount == 1 {
-				rightText = "1 server"
-			} else {
-				rightText = fmt.Sprintf("%d servers", prof.ServerCount)
-			}
+			rightText = u.loc.N("servers", prof.ServerCount)
 		} else {
-			rightText = "0 servers"
+			rightText = u.loc.N("servers", 0)
 		}
 		rm := measureStyledText(gtx, u.shaper, rightStyle, 1, rightText)
 
-		titleStr := "No profile"
+		titleStr := u.t("hero.noProfile")
 		titleCol := theme.TextSecondary
 		if hasProf {
 			titleStr = prof.Name
@@ -1083,7 +1219,7 @@ func (u *UI) layoutHero(gtx layout.Context, snap core.Snapshot) (animating bool)
 	segOff := op.Offset(image.Pt(gutter, gtx.Dp(theme.HeroSegmentedY))).Push(gtx.Ops)
 	segg := gtx
 	segg.Constraints = layout.Exact(image.Pt(innerW, gtx.Dp(theme.SegmentedHeight)))
-	drawSegmentedModes(segg, u.shaper, &u.modeSegmentBtns, effMode, isSessionLocked(snap.State))
+	drawSegmentedModes(segg, u.shaper, &u.modeSegmentBtns, [3]string{u.t("mode.local"), u.t("mode.proxy"), u.t("mode.tun")}, effMode, isSessionLocked(snap.State))
 	segOff.Pop()
 
 	// 4. Latching 64dp Connect key at y = 156..220
@@ -1096,6 +1232,13 @@ func (u *UI) layoutHero(gtx layout.Context, snap core.Snapshot) (animating bool)
 		ModeAvailable: avail.Available,
 		ReducedMotion: u.ReducedMotion,
 		SweepStarted:  u.sweepStart,
+		Labels: connectKeyLabels{
+			Import:        u.t("key.import"),
+			Cancel:        u.t("key.cancel"),
+			Disconnect:    u.t("key.disconnect"),
+			Disconnecting: u.t("key.disconnecting"),
+			Connect:       u.t("key.connect"),
+		},
 	})
 	if ckAnim {
 		animating = true
@@ -1117,10 +1260,96 @@ func (u *UI) layoutHero(gtx layout.Context, snap core.Snapshot) (animating bool)
 	if liveCounters {
 		cnt = snap.Counters
 	}
-	u.layoutCounterColumn(gtx, gutter, colW, "TX", cnt.PayloadTxBytes, cnt.TransportTxBytes+cnt.DirectUDPTxBytes, liveCounters)
-	u.layoutCounterColumn(gtx, gutter+colW+colGap, colW, "RX", cnt.PayloadRxBytes, cnt.TransportRxBytes+cnt.DirectUDPRxBytes, liveCounters)
+	// Live rate readouts sit on the counter overline row: ↑ TX in muted bone,
+	// ↓ RX in cream, matching the sparkline series colors below.
+	var txRate, rxRate string
+	if liveCounters {
+		latest := latestTrafficSample(u.backend.TrafficHistory())
+		txRate = "↑ " + u.loc.Rate(latest.TxBps)
+		rxRate = "↓ " + u.loc.Rate(latest.RxBps)
+	}
+	u.layoutCounterColumn(gtx, gutter, colW, u.t("cnt.tx"), cnt.PayloadTxBytes, cnt.TransportTxBytes+cnt.DirectUDPTxBytes, liveCounters, txRate, theme.TextSecondary)
+	u.layoutCounterColumn(gtx, gutter+colW+colGap, colW, u.t("cnt.rx"), cnt.PayloadRxBytes, cnt.TransportRxBytes+cnt.DirectUDPRxBytes, liveCounters, rxRate, theme.AccentBase)
 
 	return animating
+}
+
+// Throughput sparkline geometry, relative to the hero top: the band starts
+// 12dp below the wire counters (which end at HeroCounterWireY+16) and keeps
+// 12dp clear of the telemetry strip. It degrades to a compact band when the
+// window is short or a banner is shown, and hides below sparkMinH.
+const (
+	sparkCountersEnd  unit.Dp = theme.HeroCounterWireY + 16
+	sparkGap          unit.Dp = 12 // comfortable rhythm (default window)
+	sparkGapCompact   unit.Dp = 8  // short window / banner shown
+	sparkCompactBelow unit.Dp = 24
+	sparkMinH         unit.Dp = 16
+	sparkMaxH         unit.Dp = 48
+)
+
+// latestTrafficSample returns the newest sample (zero when empty).
+func latestTrafficSample(samples []logbuf.TrafficSample) logbuf.TrafficSample {
+	if len(samples) == 0 {
+		return logbuf.TrafficSample{}
+	}
+	return samples[len(samples)-1]
+}
+
+// throughputBandState decides whether the sparkline is drawn and how: live
+// while a session runs (a flat baseline until the first 1s sample lands),
+// dimmed retained history after a session ended, hidden when idle with no
+// samples so the idle screen stays uncluttered.
+func (u *UI) throughputBandState(snap core.Snapshot) (samples []logbuf.TrafficSample, live, show bool) {
+	samples = u.backend.TrafficHistory()
+	live = snap.State == core.StateRunning || snap.State == core.StateStopping
+	show = live || (u.hasRetained && len(samples) > 0)
+	return samples, live, show
+}
+
+// throughputBandRect returns where the sparkline goes for a column of width
+// w, or ok=false when the space between the counters and the telemetry strip
+// is too short (minimum window with a banner): the band then hides instead of
+// crowding the counters or overlapping the strip.
+func throughputBandRect(gtx layout.Context, w, heroTop, bottomStart int) (r image.Rectangle, ok bool) {
+	band := func(gap unit.Dp) (int, int) {
+		top := heroTop + gtx.Dp(sparkCountersEnd+gap)
+		return top, min(gtx.Dp(sparkMaxH), bottomStart-gtx.Dp(gap)-top)
+	}
+	top, h := band(sparkGap)
+	if h < gtx.Dp(sparkCompactBelow) {
+		top, h = band(sparkGapCompact)
+	}
+	if h < gtx.Dp(sparkMinH) {
+		return image.Rectangle{}, false
+	}
+	gutter := gtx.Dp(theme.GutterDesktop)
+	return image.Rect(gutter, top, w-gutter, top+h), true
+}
+
+func (u *UI) layoutThroughputBand(gtx layout.Context, snap core.Snapshot, heroTop, bottomStart int) {
+	samples, live, show := u.throughputBandState(snap)
+	if !show {
+		return
+	}
+	r, ok := throughputBandRect(gtx, gtx.Constraints.Max.X, heroTop, bottomStart)
+	if !ok {
+		return
+	}
+	w, h := r.Dx(), r.Dy()
+	rx := make([]float64, len(samples))
+	tx := make([]float64, len(samples))
+	for i, s := range samples {
+		rx[i], tx[i] = s.RxBps, s.TxBps
+	}
+	off := op.Offset(r.Min).Push(gtx.Ops)
+	sg := gtx
+	sg.Constraints = layout.Exact(image.Pt(w, h))
+	latest := latestTrafficSample(samples)
+	area := clip.Rect(image.Rect(0, 0, w, h)).Push(sg.Ops)
+	semantic.DescriptionOp(u.tf("spark.a11y", u.loc.Rate(latest.RxBps), u.loc.Rate(latest.TxBps))).Add(sg.Ops)
+	drawThroughputSparkline(sg, sparklineSpec{Rx: rx, Tx: tx, Slots: logbuf.DefaultSampleCapacity, Live: live})
+	area.Pop()
+	off.Pop()
 }
 
 func (u *UI) layoutStateLine(
@@ -1137,7 +1366,7 @@ func (u *UI) layoutStateLine(
 
 	var (
 		dot        = DotUnknown
-		stateWord  = "Idle"
+		stateWord  = u.t("state.idle")
 		wordCol    = theme.TextPrimary
 		rightText  string
 		rightStyle = theme.StyleCaption
@@ -1147,52 +1376,56 @@ func (u *UI) layoutStateLine(
 	switch snap.State {
 	case core.StateRunning:
 		dot = DotOK
-		stateWord = "Connected"
+		stateWord = u.t("state.connected")
 		rightText = theme.FormatUptime(snap.UptimeSec)
 		rightStyle = theme.StyleMonoState
 		rightCol = theme.TextSecondary
 	case core.StateStarting:
 		dot = DotOKDim
-		stateWord = "Connecting…"
-		rightText = "opening listeners"
+		stateWord = u.t("state.connecting")
+		rightText = u.t("state.openingListeners")
 	case core.StateStopping:
 		dot = DotOKDim
-		stateWord = "Disconnecting…"
+		stateWord = u.t("state.disconnecting")
 		rightText = "—"
 	case core.StateFailed:
 		dot = DotDanger
-		reason, code := classifyDisplayError(snap.LastError)
-		stateWord = "Failed · " + reason
+		reason, code := u.classifyDisplayError(snap.LastError)
+		stateWord = u.tf("state.failed", reason)
 		rightText = code
 		rightStyle = theme.StyleMonoSmall
 		rightCol = theme.TextTertiary
+		if snap.KillSwitchActive {
+			stateWord = u.t("state.killActive")
+		}
 	default: // Idle
-		if !avail.Available {
+		if snap.KillSwitchActive {
+			dot = DotDanger
+			stateWord = u.t("state.killActive")
+		} else if !avail.Available {
 			dot = DotWarning
 			if effMode == core.ModeSystemProxy {
-				stateWord = "Proxy unavailable"
+				stateWord = u.t("state.proxyUnavailable")
 			} else {
-				stateWord = "TUN unavailable"
+				stateWord = u.t("state.tunUnavailable")
 			}
-			rightText = avail.Reason
+			rightText = u.loc.ModeReason(avail.Reason)
 		} else if !hasProf {
 			dot = DotUnknown
-			stateWord = "Idle"
-			rightText = "no profile imported"
+			rightText = u.t("state.noProfile")
 		} else {
 			dot = DotUnknown
-			stateWord = "Idle"
 			switch effMode {
 			case core.ModeLocal:
 				addr := prof.SOCKS5
 				if addr == "" {
 					addr = profiles.DefaultSOCKS5Listen
 				}
-				rightText = "Local · " + addr
+				rightText = u.tf("state.planLocal", addr)
 			case core.ModeSystemProxy:
-				rightText = "Proxy · system settings"
+				rightText = u.t("state.planProxy")
 			case core.ModeTUN:
-				rightText = "TUN · " + u.TunName
+				rightText = u.tf("state.planTun", u.TunName)
 			}
 		}
 	}
@@ -1202,16 +1435,17 @@ func (u *UI) layoutStateLine(
 	dOff.Pop()
 
 	rm := measureStyledText(gtx, u.shaper, rightStyle, 1, rightText)
+	rW := min(rm.Size.X, w*6/10)
 	if rightText != "" {
-		rOff := op.Offset(image.Pt(w-rm.Size.X, (h-rm.Size.Y)/2)).Push(gtx.Ops)
+		rOff := op.Offset(image.Pt(w-rW, (h-rm.Size.Y)/2)).Push(gtx.Ops)
 		rg := gtx
-		rg.Constraints = layout.Exact(rm.Size.Add(image.Pt(4, 2)))
+		rg.Constraints = layout.Constraints{Max: image.Pt(rW+4, rm.Size.Y+2)}
 		layoutStyledText(rg, u.shaper, rightStyle, rightCol, text.Start, 1, rightText)
 		rOff.Pop()
 	}
 
 	leftX := dotPx + gtx.Dp(theme.Space8)
-	maxLeftW := max(60, w-leftX-rm.Size.X-gtx.Dp(theme.Space8))
+	maxLeftW := max(60, w-leftX-rW-gtx.Dp(theme.Space8))
 	wm := measureStyledText(gtx, u.shaper, theme.StyleState, 1, stateWord)
 	lOff := op.Offset(image.Pt(leftX, (h-wm.Size.Y)/2)).Push(gtx.Ops)
 	lg := gtx
@@ -1221,40 +1455,52 @@ func (u *UI) layoutStateLine(
 }
 
 func classifyDisplayError(raw string) (reason, code string) {
+	return NewLocalizer(LangEN).classifyDisplayError(raw)
+}
+
+func (u *UI) classifyDisplayError(raw string) (reason, code string) {
+	return u.loc.classifyDisplayError(raw)
+}
+
+func (l Localizer) classifyDisplayError(raw string) (reason, code string) {
 	clean := profiles.SanitizeText(strings.TrimSpace(raw))
 	lower := strings.ToLower(clean)
 	switch {
 	case strings.Contains(lower, "address already in use") || strings.Contains(lower, "listen_failed"):
-		return "Port in use", "PORT_BUSY"
+		return l.T("err.portBusy"), "PORT_BUSY"
 	case strings.Contains(lower, "external_listen"):
-		return "External listen unapproved", "EXTERNAL_LISTEN"
+		return l.T("err.externalListen"), "EXTERNAL_LISTEN"
 	case strings.Contains(lower, "strict domain pin"):
-		return "Domain pin unsupported in TUN", "TUN_DOMAIN_PIN"
+		return l.T("err.domainPin"), "TUN_DOMAIN_PIN"
 	case strings.Contains(lower, "insufficient privileges") || strings.Contains(lower, "permission"):
-		return "Insufficient TUN privileges", "TUN_PERMISSION"
+		return l.T("err.tunPermission"), "TUN_PERMISSION"
 	case strings.Contains(lower, "wintun"):
-		return "Wintun unavailable", "WINTUN_MISSING"
+		return l.T("err.wintun"), "WINTUN_MISSING"
 	case strings.Contains(lower, "system_proxy_failed") || strings.Contains(lower, "unsupported"):
-		return "System proxy unavailable", "PROXY_UNSUPPORTED"
+		return l.T("err.proxy"), "PROXY_UNSUPPORTED"
 	case strings.Contains(lower, "tun_failed") || strings.Contains(lower, "conflict"):
-		return "TUN interface conflict", "TUN_CONFLICT"
+		return l.T("err.tunConflict"), "TUN_CONFLICT"
 	default:
 		if clean == "" {
-			return "Session failed", "FAILED"
+			return l.T("err.session"), "FAILED"
 		}
 		if idx := strings.Index(clean, ":"); idx > 0 && idx < 24 && !strings.Contains(clean[:idx], " ") {
 			code = strings.ToUpper(clean[:idx])
-			msg := strings.TrimSpace(clean[idx+1:])
-			if len(msg) > 28 {
-				msg = msg[:28] + "…"
-			}
+			msg := truncateRunes(strings.TrimSpace(clean[idx+1:]), 28)
 			return msg, code
 		}
-		if len(clean) > 28 {
-			clean = clean[:28] + "…"
-		}
-		return clean, "FAILED"
+		return truncateRunes(clean, 28), "FAILED"
 	}
+}
+
+// truncateRunes shortens s to at most n runes (plus an ellipsis) without
+// splitting multi-byte UTF-8 sequences.
+func truncateRunes(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n]) + "…"
 }
 
 func (u *UI) layoutCounterColumn(
@@ -1263,16 +1509,31 @@ func (u *UI) layoutCounterColumn(
 	overline string,
 	payloadBytes, wireBytes int64,
 	live bool,
+	rate string,
+	rateCol color.NRGBA,
 ) {
 	// Overline at HeroCounterCapY (284)
 	cOff := op.Offset(image.Pt(x, gtx.Dp(theme.HeroCounterCapY))).Push(gtx.Ops)
 	cg := gtx
 	cg.Constraints = layout.Constraints{Max: image.Pt(colW, gtx.Dp(16))}
-	layoutStyledText(cg, u.shaper, theme.StyleOverline, theme.TextTertiary, text.Start, 1, overline)
+	ovDims := layoutStyledText(cg, u.shaper, theme.StyleOverline, theme.TextTertiary, text.Start, 1, overline)
 	cOff.Pop()
+
+	// Live rate readout, right-aligned on the overline row (mono tabular).
+	if rate != "" {
+		rm := measureStyledText(gtx, u.shaper, theme.StyleMonoSmall, 1, rate)
+		rw := min(rm.Size.X, max(0, colW-ovDims.Size.X-gtx.Dp(theme.Space8)))
+		rY := gtx.Dp(theme.HeroCounterCapY) + (ovDims.Size.Y-rm.Size.Y)/2
+		rOff := op.Offset(image.Pt(x+colW-rw, rY)).Push(gtx.Ops)
+		rg := gtx
+		rg.Constraints = layout.Constraints{Max: image.Pt(rw+2, rm.Size.Y+2)}
+		layoutStyledText(rg, u.shaper, theme.StyleMonoSmall, rateCol, text.Start, 1, rate)
+		rOff.Pop()
+	}
 
 	// Payload counter at HeroCounterValY (304): monoDisplay + thin space + monoUnit (§2.3, §5.1)
 	numStr, unitStr := theme.FormatBytes(payloadBytes)
+	unitStr = u.loc.Unit(unitStr)
 	numCol := theme.TextTertiary
 	unitCol := theme.TextTertiary
 	if live {
@@ -1300,7 +1561,7 @@ func (u *UI) layoutCounterColumn(
 	uOff.Pop()
 
 	// Wire bytes at HeroCounterWireY (336): monoSmall `wire 13.1 MB`
-	wireStr := "wire " + theme.FormatBytesJoined(wireBytes)
+	wireStr := u.tf("cnt.wire", u.loc.Bytes(wireBytes))
 	wOff := op.Offset(image.Pt(x, gtx.Dp(theme.HeroCounterWireY))).Push(gtx.Ops)
 	wg := gtx
 	wg.Constraints = layout.Constraints{Max: image.Pt(colW, gtx.Dp(18))}
@@ -1333,7 +1594,7 @@ func (u *UI) layoutTelemetryStrip(gtx layout.Context, snap core.Snapshot) {
 
 	switch effMode {
 	case core.ModeLocal:
-		r1Label = "SOCKS5"
+		r1Label = u.t("tel.socks5")
 		addr := snap.SOCKS5Addr
 		if !live {
 			if hasProf && prof.SOCKS5 != "" {
@@ -1343,27 +1604,27 @@ func (u *UI) layoutTelemetryStrip(gtx layout.Context, snap core.Snapshot) {
 			}
 		}
 		if addr == "" {
-			r1Val = "off"
+			r1Val = u.t("tel.off")
 		} else if !core.IsLoopbackListen(addr) {
-			r1Val = addr + "  exposed"
+			r1Val = addr + "  " + u.t("tel.exposed")
 			if live {
 				r1Col = theme.StatusWarning
 			}
 		} else if hasProf && prof.HasAuth {
-			r1Val = addr + "  auth"
+			r1Val = addr + "  " + u.t("tel.auth")
 		} else {
-			r1Val = addr + "  no auth"
+			r1Val = addr + "  " + u.t("tel.noAuth")
 		}
 
-		r2Label = "HTTP"
+		r2Label = u.t("tel.http")
 		httpAddr := snap.HTTPAddr
 		if !live && hasProf {
 			httpAddr = prof.HTTP
 		}
 		if httpAddr == "" {
-			r2Val = "off"
+			r2Val = u.t("tel.off")
 		} else if !core.IsLoopbackListen(httpAddr) {
-			r2Val = httpAddr + "  exposed"
+			r2Val = httpAddr + "  " + u.t("tel.exposed")
 			if live {
 				r2Col = theme.StatusWarning
 			}
@@ -1372,16 +1633,16 @@ func (u *UI) layoutTelemetryStrip(gtx layout.Context, snap core.Snapshot) {
 		}
 
 	case core.ModeSystemProxy:
-		r1Label = "SYSTEM PROXY"
+		r1Label = u.t("tel.systemProxy")
 		switch snap.State {
 		case core.StateRunning:
-			r1Val = "applied"
+			r1Val = u.t("tel.applied")
 		case core.StateStopping:
-			r1Val = "restoring"
+			r1Val = u.t("tel.restoring")
 		default:
-			r1Val = "not applied"
+			r1Val = u.t("tel.notApplied")
 		}
-		r2Label = "HTTP"
+		r2Label = u.t("tel.http")
 		if live && snap.HTTPAddr != "" {
 			r2Val = snap.HTTPAddr
 		} else if hasProf && prof.HTTP != "" {
@@ -1391,13 +1652,13 @@ func (u *UI) layoutTelemetryStrip(gtx layout.Context, snap core.Snapshot) {
 		}
 
 	case core.ModeTUN:
-		r1Label = "TUN"
+		r1Label = u.t("tel.tun")
 		r1Val = fmt.Sprintf("%s · MTU %d", u.TunName, u.TunMTU)
-		r2Label = "DNS"
+		r2Label = u.t("tel.dns")
 		if u.IPv6Blocked {
-			r2Val = "via tunnel · IPv6 blocked"
+			r2Val = u.t("tel.dnsBlocked")
 		} else {
-			r2Val = "via tunnel · IPv6 tunnel"
+			r2Val = u.t("tel.dnsTunnel")
 		}
 	}
 
@@ -1423,7 +1684,7 @@ func (u *UI) layoutTelemetryStrip(gtx layout.Context, snap core.Snapshot) {
 	} else if live {
 		limitStr = "8"
 	}
-	streamsBase := fmt.Sprintf("%d active · pool %d/%s", c.ActiveStreams, c.PoolConns, limitStr)
+	streamsBase := u.tf("tel.streamsVal", c.ActiveStreams, c.PoolConns, limitStr)
 	u.drawTelemetryStreamsRow(gtx, gutter, y, w-2*gutter, rowH, streamsBase, c.Failures, valCol, live)
 }
 
@@ -1474,11 +1735,12 @@ func (u *UI) layoutTelemetryServerRow(
 			fillRect(gtx.Ops, image.Rect(0, 0, w, h), rowBg)
 		}
 
-		lm := measureStyledText(gtx, u.shaper, theme.StyleOverline, 1, "SERVER")
+		srvLabel := u.t("tel.server")
+		lm := measureStyledText(gtx, u.shaper, theme.StyleOverline, 1, srvLabel)
 		lOff := op.Offset(image.Pt(gutter, (h-lm.Size.Y)/2)).Push(gtx.Ops)
 		lg := gtx
 		lg.Constraints = layout.Exact(lm.Size.Add(image.Pt(4, 2)))
-		layoutStyledText(lg, u.shaper, theme.StyleOverline, theme.TextTertiary, text.Start, 1, "SERVER")
+		layoutStyledText(lg, u.shaper, theme.StyleOverline, theme.TextTertiary, text.Start, 1, srvLabel)
 		lOff.Pop()
 
 		srvName, latStr, dotKind, statusWord, multiSummary := u.summarizeServerRow(snap, prof, hasProf)
@@ -1543,7 +1805,7 @@ func (u *UI) layoutTelemetryServerRow(
 
 func (u *UI) summarizeServerRow(snap core.Snapshot, prof ProfileSummary, hasProf bool) (name, lat string, dot DotKind, word, multi string) {
 	if !hasProf && len(snap.Servers) == 0 {
-		return "none", "—", DotUnknown, "unknown", ""
+		return u.t("srv.none"), "—", DotUnknown, u.t("srv.unknown"), ""
 	}
 	if len(snap.Servers) > 0 {
 		activeIdx := 0
@@ -1567,19 +1829,19 @@ func (u *UI) summarizeServerRow(snap core.Snapshot, prof ProfileSummary, hasProf
 			knownLat = obs.reachable
 			timedOut = obs.timedOut
 		}
-		lat = theme.FormatLatency(latMs, knownLat, timedOut)
+		lat = u.loc.Latency(latMs, knownLat, timedOut)
 		switch {
 		case s.Cooling || (hasObs && obs.cooling):
-			dot, word = DotWarning, "cooling"
+			dot, word = DotWarning, u.t("srv.cooling")
 		case s.State == core.ServerOK || (hasObs && obs.known && obs.reachable):
-			dot, word = DotOK, "ok"
+			dot, word = DotOK, u.t("srv.ok")
 		case s.State == core.ServerFailed || (hasObs && obs.known && !obs.reachable):
-			dot, word = DotDanger, "failed"
+			dot, word = DotDanger, u.t("srv.failed")
 		default:
-			dot, word = DotUnknown, "unknown"
+			dot, word = DotUnknown, u.t("srv.unknown")
 		}
 		if len(snap.Servers) > 1 && (okCount > 0 || s.State != core.ServerUnknown) {
-			multi = fmt.Sprintf("%d/%d ok", okCount, len(snap.Servers))
+			multi = u.tf("srv.multiOK", okCount, len(snap.Servers))
 		}
 		return
 	}
@@ -1591,14 +1853,14 @@ func (u *UI) summarizeServerRow(snap core.Snapshot, prof ProfileSummary, hasProf
 	obs, hasObs := u.getProbeObs(prof.ID, 0)
 	if hasObs && obs.known {
 		if obs.cooling {
-			return name, theme.FormatLatency(obs.latencyMs, false, false), DotWarning, "cooling", ""
+			return name, u.loc.Latency(obs.latencyMs, false, false), DotWarning, u.t("srv.cooling"), ""
 		}
 		if obs.reachable {
-			return name, theme.FormatLatency(obs.latencyMs, true, false), DotOK, "ok", ""
+			return name, u.loc.Latency(obs.latencyMs, true, false), DotOK, u.t("srv.ok"), ""
 		}
-		return name, theme.FormatLatency(0, false, obs.timedOut), DotDanger, "failed", ""
+		return name, u.loc.Latency(0, false, obs.timedOut), DotDanger, u.t("srv.failed"), ""
 	}
-	return name, "—", DotUnknown, "unknown", ""
+	return name, "—", DotUnknown, u.t("srv.unknown"), ""
 }
 
 func (u *UI) drawTelemetryStreamsRow(
@@ -1610,18 +1872,19 @@ func (u *UI) drawTelemetryStreamsRow(
 	live bool,
 ) {
 	if failures <= 0 {
-		u.drawTelemetryTextRow(gtx, x, y, w, h, "STREAMS", base, valCol)
+		u.drawTelemetryTextRow(gtx, x, y, w, h, u.t("tel.streams"), base, valCol)
 		return
 	}
 	off := op.Offset(image.Pt(x, y)).Push(gtx.Ops)
-	lm := measureStyledText(gtx, u.shaper, theme.StyleOverline, 1, "STREAMS")
+	streamsLbl := u.t("tel.streams")
+	lm := measureStyledText(gtx, u.shaper, theme.StyleOverline, 1, streamsLbl)
 	lOff := op.Offset(image.Pt(0, (h-lm.Size.Y)/2)).Push(gtx.Ops)
 	lg := gtx
 	lg.Constraints = layout.Exact(lm.Size.Add(image.Pt(4, 2)))
-	layoutStyledText(lg, u.shaper, theme.StyleOverline, theme.TextTertiary, text.Start, 1, "STREAMS")
+	layoutStyledText(lg, u.shaper, theme.StyleOverline, theme.TextTertiary, text.Start, 1, streamsLbl)
 	lOff.Pop()
 
-	failStr := fmt.Sprintf(" · %d fail", failures)
+	failStr := u.tf("tel.fail", failures)
 	fm := measureStyledText(gtx, u.shaper, theme.StyleMonoBody, 1, failStr)
 	bm := measureStyledText(gtx, u.shaper, theme.StyleMonoBody, 1, base)
 
@@ -1665,8 +1928,46 @@ func (u *UI) layoutFooter(gtx layout.Context, snap core.Snapshot) {
 	layoutStyledText(lg, u.shaper, theme.StyleMonoSmall, theme.TextTertiary, text.Start, 1, left)
 	lOff.Pop()
 
+	// Update available chip (quiet: 1dp hairline, cream 6dp dot, mono label)
+	// right after the version it supersedes. Opens Settings → Updates.
+	if rel := u.availableUpdate(); rel != nil && u.activeSheet == SheetNone {
+		chipLbl := u.tf("footer.update", displayVersion(rel.Version))
+		cm := measureStyledText(gtx, u.shaper, theme.StyleMonoSmall, 1, chipLbl)
+		dotPx := gtx.Dp(theme.StatusDotRow)
+		padH := gtx.Dp(theme.Space8)
+		chipH := gtx.Dp(theme.Space20)
+		chipW := padH + dotPx + gtx.Dp(theme.Space8) + cm.Size.X + padH
+		chipX := gutter + lm.Size.X + gtx.Dp(theme.Space12)
+		chipY := hairline + (h-hairline-chipH)/2
+		cOff := op.Offset(image.Pt(chipX, chipY)).Push(gtx.Ops)
+		cg := gtx
+		cg.Constraints = layout.Exact(image.Pt(chipW, chipH))
+		u.footerUpdateBtn.Layout(cg, func(gtx layout.Context) layout.Dimensions {
+			border, fill := theme.LineDefault, theme.BgBase
+			if u.footerUpdateBtn.Pressed() {
+				fill = theme.SurfaceS3
+			} else if u.footerUpdateBtn.Hovered() {
+				border, fill = theme.LineHover, theme.SurfaceS2
+			}
+			drawBorderedRRect(gtx.Ops, image.Rect(0, 0, chipW, chipH), gtx.Dp(theme.RadiusSM), hairline, border, fill)
+			dOff := op.Offset(image.Pt(padH, (chipH-dotPx)/2)).Push(gtx.Ops)
+			drawStatusDot(gtx, theme.StatusDotRow, DotOK, fill)
+			dOff.Pop()
+			tOff := op.Offset(image.Pt(padH+dotPx+gtx.Dp(theme.Space8), (chipH-cm.Size.Y)/2)).Push(gtx.Ops)
+			tg := gtx
+			tg.Constraints = layout.Exact(cm.Size.Add(image.Pt(4, 2)))
+			layoutStyledText(tg, u.shaper, theme.StyleMonoSmall, theme.TextPrimary, text.Start, 1, chipLbl)
+			tOff.Pop()
+			pg := gtx
+			pg.Constraints.Min = image.Pt(chipW, chipH)
+			setPointerCursor(pg)
+			semantic.Button.Add(gtx.Ops)
+			return layout.Dimensions{Size: image.Pt(chipW, chipH)}
+		})
+		cOff.Pop()
+	}
 	if snap.SessionID > 0 && isSessionLocked(snap.State) {
-		right := fmt.Sprintf("session %d", snap.SessionID)
+		right := u.tf("footer.session", snap.SessionID)
 		rm := measureStyledText(gtx, u.shaper, theme.StyleMonoSmall, 1, right)
 		rOff := op.Offset(image.Pt(w-gutter-rm.Size.X, hairline+(h-hairline-rm.Size.Y)/2)).Push(gtx.Ops)
 		rg := gtx
@@ -1742,7 +2043,7 @@ func (u *UI) SeedProbeResult(profileID string, serverIndex int, reachable, cooli
 // SeedDiagnoseReportForTest populates formatted diagnose report lines for
 // deterministic visual rendering tests.
 func (u *UI) SeedDiagnoseReport(step, total int, stepName string, res core.DiagnoseResult) {
-	lines, raw := formatDiagnoseLines(res, false)
+	lines, raw := u.loc.formatDiagnoseLines(res, false)
 	u.asyncMu.Lock()
 	u.diagStep = step
 	u.diagTotal = total
@@ -1775,4 +2076,167 @@ func readFileBoundedForImport(path string) ([]byte, error) {
 		return nil, errors.New("file exceeds 4 MB limit")
 	}
 	return data, nil
+}
+
+// =============================================================================
+// Localization helpers and host (tray / startup) control surface
+// =============================================================================
+
+func (u *UI) t(key string) string { return u.loc.T(key) }
+
+func (u *UI) tf(key string, args ...any) string { return u.loc.F(key, args...) }
+
+func displayVersion(v string) string {
+	v = strings.TrimSpace(v)
+	if v != "" && !strings.HasPrefix(v, "v") {
+		v = "v" + v
+	}
+	return v
+}
+
+// Language returns the currently resolved UI language.
+func (u *UI) Language() Lang {
+	u.frameMu.Lock()
+	defer u.frameMu.Unlock()
+	return u.loc.Lang
+}
+
+// Localizer returns a copy of the active localizer (for tray labels etc.).
+func (u *UI) Localizer() Localizer {
+	u.frameMu.Lock()
+	defer u.frameMu.Unlock()
+	return u.loc
+}
+
+// SetLanguageSetting applies a persisted language setting ("auto", "en",
+// "ru") to the whole UI immediately and persists it.
+func (u *UI) SetLanguageSetting(setting string) {
+	u.frameMu.Lock()
+	defer u.frameMu.Unlock()
+	u.applyLanguageSetting(setting, true)
+	u.invalidate()
+}
+
+// SetOnLanguageChanged registers a callback fired (on its own goroutine)
+// whenever the resolved UI language changes, e.g. to relabel the tray menu.
+func (u *UI) SetOnLanguageChanged(fn func(Lang)) {
+	u.frameMu.Lock()
+	u.onLangChanged = fn
+	u.frameMu.Unlock()
+}
+
+// SetOnRestart registers the host callback that relaunches protoM after an
+// update was installed (Settings → Updates → Install & restart).
+func (u *UI) SetOnRestart(fn func()) {
+	u.frameMu.Lock()
+	u.onRestart = fn
+	u.frameMu.Unlock()
+}
+
+// SetTrayAvailable tells the UI whether a system tray host is active, which
+// enables the "Minimize to tray on close" preference.
+func (u *UI) SetTrayAvailable(v bool) {
+	u.frameMu.Lock()
+	u.trayAvailable = v
+	u.frameMu.Unlock()
+	u.invalidate()
+}
+
+// MinimizeToTray reports whether closing the window should hide it to the
+// tray (preference enabled and a tray host is active).
+func (u *UI) MinimizeToTray() bool {
+	u.frameMu.Lock()
+	avail := u.trayAvailable
+	u.frameMu.Unlock()
+	return avail && u.backend.GetSettings().MinimizeToTray
+}
+
+// TrayState derives the localized system tray icon/menu state from the live
+// session snapshot and current selection.
+func (u *UI) TrayState() platform.TrayState {
+	u.frameMu.Lock()
+	defer u.frameMu.Unlock()
+	snap := u.backend.Snapshot()
+	st := platform.TrayState{
+		Mode:   string(u.effectiveMode(snap)),
+		Labels: u.loc.TrayLabels(),
+	}
+	switch {
+	case snap.KillSwitchActive && snap.State != core.StateRunning:
+		st.Status = platform.TrayStatusKillSwitch
+	case snap.State == core.StateRunning:
+		st.Status = platform.TrayStatusConnected
+	case snap.State == core.StateStarting || snap.State == core.StateStopping:
+		st.Status = platform.TrayStatusConnecting
+	default:
+		st.Status = platform.TrayStatusDisconnected
+	}
+	if isSessionLocked(snap.State) && snap.ProfileName != "" {
+		st.ProfileName = profiles.SanitizeText(snap.ProfileName)
+	} else if p, ok := u.activeProfile(); ok {
+		st.ProfileName = p.Name
+	}
+	return st.Normalize()
+}
+
+// ToggleConnect performs the Connect key action (tray "Connect"/"Disconnect").
+func (u *UI) ToggleConnect() {
+	u.frameMu.Lock()
+	u.RefreshProfiles()
+	u.triggerConnectAction(time.Now())
+	u.frameMu.Unlock()
+	u.invalidate()
+}
+
+// SelectModeByName selects "local", "system-proxy" or "tun" (tray Mode menu).
+// It is ignored while a session exists.
+func (u *UI) SelectModeByName(mode string) {
+	m := core.Mode(mode)
+	switch m {
+	case core.ModeLocal, core.ModeSystemProxy, core.ModeTUN:
+	default:
+		return
+	}
+	u.frameMu.Lock()
+	u.SelectMode(m)
+	u.frameMu.Unlock()
+	u.invalidate()
+}
+
+// AutoConnectOnLaunch starts a session with the restored profile and mode
+// when the "Connect on launch" preference is enabled. It returns true when a
+// start was triggered. It never blocks on network I/O.
+func (u *UI) AutoConnectOnLaunch() bool {
+	u.frameMu.Lock()
+	defer u.frameMu.Unlock()
+	u.prefs = u.backend.GetSettings()
+	if !u.prefs.AutoConnect {
+		return false
+	}
+	if _, ok := u.activeProfile(); !ok {
+		return false
+	}
+	snap := u.backend.Snapshot()
+	if isSessionLocked(snap.State) {
+		return false
+	}
+	if !u.backend.CheckMode(u.selectedMode).Available {
+		return false
+	}
+	u.triggerConnectAction(time.Now())
+	return true
+}
+
+// SelectedMode returns the mode the next session starts in.
+func (u *UI) SelectedMode() core.Mode {
+	u.frameMu.Lock()
+	defer u.frameMu.Unlock()
+	return u.selectedMode
+}
+
+// ActiveProfileID returns the profile the next session starts with.
+func (u *UI) ActiveProfileID() string {
+	u.frameMu.Lock()
+	defer u.frameMu.Unlock()
+	return u.activeProfileID
 }

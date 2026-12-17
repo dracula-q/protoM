@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"image"
 	"os"
 	"path/filepath"
@@ -22,7 +23,11 @@ import (
 	"protom/internal/config"
 	"protom/internal/gui/fonts"
 	"protom/internal/gui/theme"
+	"protom/internal/logbuf"
 	"protom/internal/profiles"
+	"protom/internal/settings"
+	"protom/internal/subscriptions"
+	"protom/internal/updater"
 )
 
 type mockBackend struct {
@@ -34,6 +39,21 @@ type mockBackend struct {
 	restorePending    bool
 	modeAvail         map[core.Mode]ModeAvailability
 	subCh             chan core.Event
+
+	prefs        settings.Settings
+	latest       *updater.ReleaseInfo
+	onAsync      func()
+	autostartErr error
+	splitCalls   int
+	removedSubs  []string
+
+	// Telemetry: sparkline samples, log ring and diagnostic bundle export.
+	traffic      []logbuf.TrafficSample
+	logs         *logbuf.Ring
+	exportDir    string // "" = memory-only (content returned, nothing written)
+	exportErr    error
+	exportCalls  int
+	exportedDiag string
 }
 
 func newMockBackend() *mockBackend {
@@ -48,7 +68,153 @@ func newMockBackend() *mockBackend {
 			core.ModeTUN:         {Available: true},
 		},
 		subCh: make(chan core.Event, 8),
+		logs:  logbuf.NewRing(logbuf.DefaultCapacity),
+		prefs: func() settings.Settings {
+			s := settings.Default()
+			s.Language = LangSettingEN
+			return s
+		}(),
 	}
+}
+
+func (m *mockBackend) InvalidateModeCache() {}
+
+func (m *mockBackend) SetOnAsyncUpdate(fn func()) {
+	m.mu.Lock()
+	m.onAsync = fn
+	m.mu.Unlock()
+}
+
+func (m *mockBackend) GetSettings() settings.Settings {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.prefs.Clone()
+}
+
+func (m *mockBackend) UpdateSettings(fn func(*settings.Settings) error) (settings.Settings, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	next := m.prefs.Clone()
+	if err := fn(&next); err != nil {
+		return m.prefs.Clone(), err
+	}
+	m.prefs = next
+	return next.Clone(), nil
+}
+
+func (m *mockBackend) SetAutostart(enabled bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.autostartErr != nil {
+		return m.autostartErr
+	}
+	m.prefs.Autostart = enabled
+	return nil
+}
+
+func (m *mockBackend) SetSplitTunnel(cfg settings.SplitTunnelSettings) error {
+	if err := core.ValidateSplitTunnel(core.SplitTunnelConfig{
+		Mode:    core.SplitTunnelMode(cfg.Mode),
+		Domains: cfg.Domains,
+		CIDRs:   cfg.CIDRs,
+		Apps:    cfg.Apps,
+	}); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.splitCalls++
+	m.prefs.SplitTunnel = cfg.Clone()
+	return nil
+}
+
+func (m *mockBackend) DisengageKillSwitch() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.snap.KillSwitchActive = false
+	return nil
+}
+
+func (m *mockBackend) ListSubscriptions() []settings.SubscriptionMeta {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]settings.SubscriptionMeta(nil), m.prefs.Subscriptions...)
+}
+
+func (m *mockBackend) AddSubscription(name, rawURL string, autoUpdate bool, intervalHours int) (settings.SubscriptionMeta, subscriptions.SyncResult, error) {
+	if _, err := subscriptions.ValidateURL(rawURL); err != nil {
+		return settings.SubscriptionMeta{}, subscriptions.SyncResult{}, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	sub := settings.SubscriptionMeta{
+		ID:            fmt.Sprintf("sub-%d", len(m.prefs.Subscriptions)+1),
+		Name:          name,
+		URL:           rawURL,
+		AutoUpdate:    autoUpdate,
+		IntervalHours: intervalHours,
+		LastUpdated:   time.Now(),
+	}
+	m.prefs.Subscriptions = append(m.prefs.Subscriptions, sub)
+	return sub, subscriptions.SyncResult{Added: 2, Total: 2}, nil
+}
+
+func (m *mockBackend) UpdateSubscription(id string) (subscriptions.SyncResult, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := range m.prefs.Subscriptions {
+		if m.prefs.Subscriptions[i].ID == id {
+			m.prefs.Subscriptions[i].LastUpdated = time.Now()
+			return subscriptions.SyncResult{Updated: 1, Total: 1}, nil
+		}
+	}
+	return subscriptions.SyncResult{}, subscriptions.ErrSubscriptionNotFound
+}
+
+func (m *mockBackend) UpdateAllSubscriptions() error { return nil }
+
+func (m *mockBackend) RemoveSubscription(id string, deleteProfiles bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := range m.prefs.Subscriptions {
+		if m.prefs.Subscriptions[i].ID == id {
+			m.prefs.Subscriptions = append(m.prefs.Subscriptions[:i], m.prefs.Subscriptions[i+1:]...)
+			m.removedSubs = append(m.removedSubs, id)
+			return nil
+		}
+	}
+	return subscriptions.ErrSubscriptionNotFound
+}
+
+func (m *mockBackend) LatestUpdate() *updater.ReleaseInfo {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.latest == nil {
+		return nil
+	}
+	cp := *m.latest
+	return &cp
+}
+
+func (m *mockBackend) CheckForUpdate(_ context.Context) (*updater.ReleaseInfo, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.latest == nil {
+		return &updater.ReleaseInfo{UpdateAvailable: false, CurrentVersion: "1.0.0", Version: "1.0.0"}, nil
+	}
+	cp := *m.latest
+	return &cp, nil
+}
+
+func (m *mockBackend) DownloadAndApplyUpdate(_ context.Context, info *updater.ReleaseInfo, onProgress func(downloaded, total int64)) (string, error) {
+	if info == nil {
+		return "", errors.New("no release")
+	}
+	if onProgress != nil {
+		onProgress(info.AssetSize/2, info.AssetSize)
+		onProgress(info.AssetSize, info.AssetSize)
+	}
+	return "/tmp/protom-staged", nil
 }
 
 func (m *mockBackend) ListProfiles() []ProfileSummary {
@@ -213,6 +379,38 @@ func (m *mockBackend) DiagnoseServer(_ context.Context, _ string, serverIndex in
 }
 
 func (m *mockBackend) Close() error { return nil }
+
+func (m *mockBackend) TrafficHistory() []logbuf.TrafficSample {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]logbuf.TrafficSample(nil), m.traffic...)
+}
+
+func (m *mockBackend) Logs(level, query string) []logbuf.Entry {
+	return m.logs.List(level, query)
+}
+
+func (m *mockBackend) ClearLogs() { m.logs.Clear() }
+
+func (m *mockBackend) ExportDiagnosticBundle(diagText string) (string, string, error) {
+	m.mu.Lock()
+	m.exportCalls++
+	m.exportedDiag = diagText
+	snap, dir, failErr := m.snap, m.exportDir, m.exportErr
+	m.mu.Unlock()
+	if failErr != nil {
+		return "", "", failErr
+	}
+	data, err := logbuf.BuildBundle(logbuf.BundleMeta{}, snap, m.logs.List("", ""), diagText)
+	if err != nil {
+		return "", "", err
+	}
+	if dir == "" {
+		return "", string(data), nil
+	}
+	path, err := logbuf.WriteBundleFile(dir, data)
+	return path, string(data), err
+}
 
 func buildSampleProfiles() []ProfileSummary {
 	return []ProfileSummary{

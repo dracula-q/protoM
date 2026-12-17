@@ -7,6 +7,7 @@ package config
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -34,20 +35,31 @@ type Rotation struct {
 
 // Server is the server configuration file.
 type Server struct {
-	Listen         string   `json:"listen"`
-	Epoch          string   `json:"epoch"`
-	SecretFile     string   `json:"secret_file"`
-	UsersFile      string   `json:"users_file"`
-	ReplayFile     string   `json:"replay_file"`
-	UDPListen      string   `json:"udp_listen"`
-	EpochDays      int      `json:"epoch_days"`     // change the dialect by itself; 0 = never
-	OpeningShield  *bool    `json:"opening_shield"` // default false
-	AllowPrivate   bool     `json:"allow_private"`  // let users reach private networks here
-	MaxConns       int      `json:"max_conns"`
-	MaxPending     int      `json:"max_pending"`
-	DialTimeoutSec int      `json:"dial_timeout_sec"`
-	IdleJunkSec    int      `json:"idle_junk_sec"`
-	Rotation       Rotation `json:"rotation"`
+	Listen           string   `json:"listen"`
+	Epoch            string   `json:"epoch"`
+	SecretFile       string   `json:"secret_file"`
+	UsersFile        string   `json:"users_file"`
+	ReplayFile       string   `json:"replay_file"`
+	UDPListen        string   `json:"udp_listen"`
+	EpochDays        int      `json:"epoch_days"`     // change the dialect by itself; 0 = never
+	OpeningShield    *bool    `json:"opening_shield"` // default false
+	AllowPrivate     bool     `json:"allow_private"`  // let users reach private networks here
+	MaxConns         int      `json:"max_conns"`
+	MaxPending       int      `json:"max_pending"`
+	DialTimeoutSec   int      `json:"dial_timeout_sec"`
+	IdleJunkSec      int      `json:"idle_junk_sec"`
+	Rotation         Rotation `json:"rotation"`
+	MetricsListen    string   `json:"metrics_listen,omitempty"`
+	AdminListen      string   `json:"admin_listen,omitempty"`
+	AdminToken       string   `json:"admin_token,omitempty"`
+	AdminTokenFile   string   `json:"admin_token_file,omitempty"`
+	AdminTLSCert     string   `json:"admin_tls_cert,omitempty"`
+	AdminTLSKey      string   `json:"admin_tls_key,omitempty"`
+	AdminTLSClientCA string   `json:"admin_tls_client_ca,omitempty"`
+	SubListen        string   `json:"sub_listen,omitempty"`
+	SubPublicAddr    string   `json:"sub_public_addr,omitempty"`
+	SubTitle         string   `json:"sub_title,omitempty"`
+	SubIntervalHours int      `json:"sub_interval_hours,omitempty"`
 }
 
 // Balance selects how a client with several servers spreads its traffic.
@@ -152,9 +164,15 @@ func (c *Client) Servers() ([]Link, error) {
 
 // UserEntry is one line of the users file.
 type UserEntry struct {
-	Name string `json:"name,omitempty"`
-	ID   string `json:"id"`
-	PSK  string `json:"psk"`
+	Name          string `json:"name,omitempty"`
+	ID            string `json:"id"`
+	PSK           string `json:"psk"`
+	Enabled       *bool  `json:"enabled,omitempty"`
+	QuotaBytes    int64  `json:"quota_bytes,omitempty"`
+	ExpireUnix    int64  `json:"expire_unix,omitempty"`
+	SubToken      string `json:"sub_token,omitempty"`
+	UploadBytes   int64  `json:"upload_bytes,omitempty"`
+	DownloadBytes int64  `json:"download_bytes,omitempty"`
 }
 
 // NoShield reports whether connections open with plain noise.
@@ -163,18 +181,19 @@ func (c *Server) NoShield() bool { return c.OpeningShield == nil || !*c.OpeningS
 // Upper bounds for numeric configuration fields. Generous enough for real
 // deployments while rejecting typos and overflow-prone extremes.
 const (
-	maxEpochDays      = 3650 // ~10 years
-	maxConnsLimit     = 100000
-	maxPendingLimit   = 100000
-	maxDialTimeoutSec = 300   // 5 minutes
-	maxIdleJunkSec    = 86400 // 24 hours
-	maxIdleReapSec    = 86400 // 24 hours
-	maxBalanceActive  = 10000
-	maxRotBytes       = 1 << 30    // 1 GiB (safe on 32-bit int)
-	maxRotSec         = 86400 * 30 // 30 days
-	maxRotStreams     = 10000
-	maxRotHoldMs      = 10000 // 10 seconds
-	maxRotGraceSec    = 86400 // 24 hours
+	maxEpochDays        = 3650 // ~10 years
+	maxConnsLimit       = 100000
+	maxPendingLimit     = 100000
+	maxDialTimeoutSec   = 300   // 5 minutes
+	maxIdleJunkSec      = 86400 // 24 hours
+	maxIdleReapSec      = 86400 // 24 hours
+	maxBalanceActive    = 10000
+	maxRotBytes         = 1 << 30    // 1 GiB (safe on 32-bit int)
+	maxRotSec           = 86400 * 30 // 30 days
+	maxRotStreams       = 10000
+	maxRotHoldMs        = 10000 // 10 seconds
+	maxRotGraceSec      = 86400 // 24 hours
+	maxSubIntervalHours = 8760  // 1 year
 )
 
 // decodeJSONBytes rejects unknown fields, duplicate JSON keys, and trailing data.
@@ -293,6 +312,52 @@ func LoadServer(path string) (*Server, error) {
 	for _, f := range []*string{&c.SecretFile, &c.UsersFile, &c.ReplayFile} {
 		if !filepath.IsAbs(*f) {
 			*f = filepath.Join(dir, *f)
+		}
+	}
+	for _, f := range []*string{&c.AdminTokenFile, &c.AdminTLSCert, &c.AdminTLSKey, &c.AdminTLSClientCA} {
+		if *f != "" && !filepath.IsAbs(*f) {
+			*f = filepath.Join(dir, *f)
+		}
+	}
+	if c.MetricsListen != "" {
+		if err := validateListenAddr(c.MetricsListen); err != nil {
+			return nil, fmt.Errorf("config: metrics_listen: %w", err)
+		}
+	}
+	if c.AdminListen != "" {
+		if err := validateListenAddr(c.AdminListen); err != nil {
+			return nil, fmt.Errorf("config: admin_listen: %w", err)
+		}
+	}
+	if c.SubListen != "" {
+		if err := validateListenAddr(c.SubListen); err != nil {
+			return nil, fmt.Errorf("config: sub_listen: %w", err)
+		}
+	}
+	if c.MetricsListen != "" && c.AdminListen != "" && listenAddrsConflict(c.MetricsListen, c.AdminListen) {
+		return nil, fmt.Errorf("config: metrics_listen (%s) and admin_listen (%s) conflict on the same listen address", c.MetricsListen, c.AdminListen)
+	}
+	if c.MetricsListen != "" && c.SubListen != "" && listenAddrsConflict(c.MetricsListen, c.SubListen) {
+		return nil, fmt.Errorf("config: metrics_listen (%s) and sub_listen (%s) conflict on the same listen address", c.MetricsListen, c.SubListen)
+	}
+	if c.AdminListen != "" && c.SubListen != "" && listenAddrsConflict(c.AdminListen, c.SubListen) {
+		return nil, fmt.Errorf("config: admin_listen (%s) and sub_listen (%s) conflict on the same listen address", c.AdminListen, c.SubListen)
+	}
+	if c.AdminToken != "" && c.AdminTokenFile != "" {
+		return nil, errors.New("config: set only one of admin_token or admin_token_file")
+	}
+	if (c.AdminTLSCert == "") != (c.AdminTLSKey == "") {
+		return nil, errors.New("config: admin_tls_cert and admin_tls_key must be set together")
+	}
+	if c.AdminTLSClientCA != "" && c.AdminTLSCert == "" {
+		return nil, errors.New("config: admin_tls_client_ca requires admin_tls_cert and admin_tls_key")
+	}
+	if c.SubIntervalHours < 0 || c.SubIntervalHours > maxSubIntervalHours {
+		return nil, fmt.Errorf("config: sub_interval_hours must be between 0 and %d", maxSubIntervalHours)
+	}
+	if c.SubPublicAddr != "" {
+		if _, _, _, err := LinkAddress(c.SubPublicAddr, c.Listen); err != nil {
+			return nil, fmt.Errorf("config: sub_public_addr: %w", err)
 		}
 	}
 	if c.MaxConns < 0 || c.MaxConns > maxConnsLimit {
@@ -574,14 +639,41 @@ func (r Rotation) validate() error {
 	return nil
 }
 
-// NamedUser keeps the local account label separate from the keys used on the wire.
+// NamedUser keeps the local account label and optional quota/subscription
+// metadata separate from the keys used on the wire. Zero-value metadata fields
+// represent an enabled, unlimited, non-expiring account so legacy users stay
+// value-compatible.
 type NamedUser struct {
-	Name string
-	Keys handshake.User
+	Name          string
+	Keys          handshake.User
+	Disabled      bool   // false (default) means enabled
+	QuotaBytes    int64  // 0 = unlimited
+	ExpireUnix    int64  // 0 = never
+	SubToken      string // random hex token for /sub/{token}
+	UploadBytes   int64
+	DownloadBytes int64
 }
 
+// IsEnabled reports whether this account is enabled.
+func (u NamedUser) IsEnabled() bool { return !u.Disabled }
+
 func (u NamedUser) Entry() UserEntry {
-	return UserEntry{Name: u.Name, ID: hex.EncodeToString(u.Keys.ID[:]), PSK: hex.EncodeToString(u.Keys.PSK[:])}
+	var enabled *bool
+	if u.Disabled {
+		f := false
+		enabled = &f
+	}
+	return UserEntry{
+		Name:          u.Name,
+		ID:            hex.EncodeToString(u.Keys.ID[:]),
+		PSK:           hex.EncodeToString(u.Keys.PSK[:]),
+		Enabled:       enabled,
+		QuotaBytes:    u.QuotaBytes,
+		ExpireUnix:    u.ExpireUnix,
+		SubToken:      u.SubToken,
+		UploadBytes:   u.UploadBytes,
+		DownloadBytes: u.DownloadBytes,
+	}
 }
 
 func ValidateUserName(name string) error {
@@ -589,6 +681,45 @@ func ValidateUserName(name string) error {
 		return errors.New("user name must be nonempty, without surrounding whitespace or control characters")
 	}
 	return nil
+}
+
+// ValidateSubToken validates a subscription URL token.
+func ValidateSubToken(tok string) error {
+	if tok == "" || tok != strings.TrimSpace(tok) || strings.IndexFunc(tok, unicode.IsControl) >= 0 || strings.ContainsAny(tok, " \t/?#\\") {
+		return errors.New("sub_token must be URL-path safe without whitespace or control characters")
+	}
+	return nil
+}
+
+// GenerateSubToken generates a cryptographically random 192-bit hex subscription token.
+func GenerateSubToken() (string, error) {
+	var b [24]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+// LoadAdminToken resolves the bearer token from either AdminToken or AdminTokenFile.
+func LoadAdminToken(cfg *Server) (string, error) {
+	if cfg == nil {
+		return "", nil
+	}
+	if cfg.AdminToken != "" && cfg.AdminTokenFile != "" {
+		return "", errors.New("config: set only one of admin_token or admin_token_file")
+	}
+	if cfg.AdminTokenFile != "" {
+		raw, err := os.ReadFile(cfg.AdminTokenFile)
+		if err != nil {
+			return "", fmt.Errorf("config: reading admin_token_file: %w", err)
+		}
+		tok := strings.TrimSpace(string(raw))
+		if tok == "" {
+			return "", errors.New("config: admin_token_file is empty")
+		}
+		return tok, nil
+	}
+	return strings.TrimSpace(cfg.AdminToken), nil
 }
 
 // LoadNamedUsers also accepts an empty list so an administrator can add the next user.
@@ -603,6 +734,7 @@ func LoadNamedUsers(path string) ([]NamedUser, error) {
 	users := make([]NamedUser, 0, len(entries))
 	seen := make(map[[8]byte]bool)
 	names := make(map[string]bool)
+	subTokens := make(map[string]bool)
 	for i, e := range entries {
 		id, err := ParseHex8(e.ID)
 		if err != nil {
@@ -625,7 +757,38 @@ func LoadNamedUsers(path string) ([]NamedUser, error) {
 			}
 			names[e.Name] = true
 		}
-		users = append(users, NamedUser{Name: e.Name, Keys: handshake.User{ID: id, PSK: psk}})
+		if e.QuotaBytes < 0 {
+			return nil, fmt.Errorf("config: user %d: quota_bytes must not be negative", i)
+		}
+		if e.ExpireUnix < 0 {
+			return nil, fmt.Errorf("config: user %d: expire_unix must not be negative", i)
+		}
+		if e.UploadBytes < 0 {
+			return nil, fmt.Errorf("config: user %d: upload_bytes must not be negative", i)
+		}
+		if e.DownloadBytes < 0 {
+			return nil, fmt.Errorf("config: user %d: download_bytes must not be negative", i)
+		}
+		if e.SubToken != "" {
+			if err := ValidateSubToken(e.SubToken); err != nil {
+				return nil, fmt.Errorf("config: user %d: %w", i, err)
+			}
+			if subTokens[e.SubToken] {
+				return nil, fmt.Errorf("config: user %d: duplicate sub_token", i)
+			}
+			subTokens[e.SubToken] = true
+		}
+		disabled := e.Enabled != nil && !*e.Enabled
+		users = append(users, NamedUser{
+			Name:          e.Name,
+			Keys:          handshake.User{ID: id, PSK: psk},
+			Disabled:      disabled,
+			QuotaBytes:    e.QuotaBytes,
+			ExpireUnix:    e.ExpireUnix,
+			SubToken:      e.SubToken,
+			UploadBytes:   e.UploadBytes,
+			DownloadBytes: e.DownloadBytes,
+		})
 	}
 	return users, nil
 }

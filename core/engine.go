@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -40,14 +42,23 @@ type session struct {
 	startDone chan struct{}
 	stopDone  chan struct{}
 
-	runtime    *Runtime
-	socksEntry *socks5.Server
-	httpEntry  *httpproxy.Server
-	socksAddr  string
-	httpAddr   string
-	sysProxy   SystemProxyHook
-	proxySet   bool
-	tunSess    TunSession
+	// Published atomically under Engine.mu when transitioning StateStarting -> StateRunning.
+	// Never written before commit and never mutated after commit.
+	published      bool
+	runtime        *Runtime
+	socksEntry     *socks5.Server
+	httpEntry      *httpproxy.Server
+	socksAddr      string
+	httpAddr       string
+	sysProxy       SystemProxyHook
+	proxySet       bool
+	tunSess        TunSession
+	notice         func(string)
+	killSwitch     bool
+	killSwitchHook KillSwitchHook
+
+	// fatalErr is protected by Engine.mu when a fatal device error arrives during StateStarting.
+	fatalErr error
 
 	wg sync.WaitGroup
 
@@ -104,12 +115,14 @@ func (s *session) currentServerState() ServerHealth {
 
 // Engine manages the serialized lifecycle of one protoM client session.
 type Engine struct {
-	mu          sync.Mutex
-	state       State
-	sessionID   uint64
-	active      *session
-	lastErr     string
-	lastStopErr error
+	mu               sync.Mutex
+	state            State
+	sessionID        uint64
+	active           *session
+	lastErr          string
+	lastStopErr      error
+	killSwitchActive bool
+	killSwitchHook   KillSwitchHook
 
 	subNext uint64
 	subs    map[uint64]chan Event
@@ -150,6 +163,8 @@ func (e *Engine) emitLocked(ev Event) {
 	}
 	ev.Version = EventVersion
 	ev.Error = profiles.SanitizeText(ev.Error)
+	ev.Notice = profiles.SanitizeText(ev.Notice)
+	ev.KillSwitchActive = e.killSwitchActive
 	for _, ch := range e.subs {
 		select {
 		case ch <- ev:
@@ -184,14 +199,17 @@ func (e *Engine) Start(ctx context.Context, req StartRequest) (uint64, error) {
 	sid := e.sessionID
 	sessCtx, sessCancel := context.WithCancel(context.Background())
 	sess := &session{
-		id:          sid,
-		mode:        req.Mode,
-		profileID:   req.ProfileID,
-		profileName: profiles.SanitizeText(req.ProfileName),
-		ctx:         sessCtx,
-		cancel:      sessCancel,
-		startDone:   make(chan struct{}),
-		stopDone:    make(chan struct{}),
+		id:             sid,
+		mode:           req.Mode,
+		profileID:      req.ProfileID,
+		profileName:    profiles.SanitizeText(req.ProfileName),
+		ctx:            sessCtx,
+		cancel:         sessCancel,
+		startDone:      make(chan struct{}),
+		stopDone:       make(chan struct{}),
+		notice:         req.Notice,
+		killSwitch:     req.KillSwitch,
+		killSwitchHook: req.KillSwitchHook,
 	}
 	e.state = StateStarting
 	e.active = sess
@@ -223,6 +241,26 @@ func (e *Engine) Start(ctx context.Context, req StartRequest) (uint64, error) {
 	failStart := func(err error) (uint64, error) {
 		sessCancel()
 		runRollbacks()
+
+		// Coordinate Kill Switch state on failed Start:
+		// - If Kill Switch was already active and session KillSwitch is true, stay engaged.
+		// - If Kill Switch was already active and session KillSwitch is false, disengage it.
+		var disengageHook KillSwitchHook
+		e.mu.Lock()
+		if e.killSwitchActive && !sess.killSwitch && e.state != StateStopping {
+			disengageHook = e.killSwitchHook
+		}
+		e.mu.Unlock()
+		if disengageHook != nil {
+			if derr := disengageHook.Disengage(); derr == nil {
+				e.mu.Lock()
+				if e.killSwitchHook == disengageHook {
+					e.killSwitchActive = false
+					e.killSwitchHook = nil
+				}
+				e.mu.Unlock()
+			}
+		}
 
 		cleanErr := profiles.RedactError(err)
 		e.mu.Lock()
@@ -262,6 +300,11 @@ func (e *Engine) Start(ctx context.Context, req StartRequest) (uint64, error) {
 	}
 	if req.Mode == ModeTUN && req.TunHook == nil {
 		return failStart(fmt.Errorf("%w: TunHook is required for tun mode", ErrMissingHook))
+	}
+
+	splitMatcher, err := NewSplitMatcher(req.SplitTunnel)
+	if err != nil {
+		return failStart(&CodedError{Code: "invalid_split_tunnel", Message: profiles.RedactError(err), Err: err})
 	}
 
 	// Copy client config so per-session overrides never mutate the caller's struct.
@@ -309,7 +352,6 @@ func (e *Engine) Start(ctx context.Context, req StartRequest) (uint64, error) {
 	if err != nil {
 		return failStart(err)
 	}
-	sess.runtime = rt
 	sess.obsMu.Lock()
 	sess.serverObs = make([]serverObs, len(rt.Servers))
 	for i := range sess.serverObs {
@@ -324,6 +366,16 @@ func (e *Engine) Start(ctx context.Context, req StartRequest) (uint64, error) {
 		return failStart(err)
 	}
 
+	var (
+		socksEntry *socks5.Server
+		socksAddr  string
+		httpEntry  *httpproxy.Server
+		httpAddr   string
+		sysProxy   SystemProxyHook
+		proxySet   bool
+		tunSess    TunSession
+	)
+
 	var authUser, authPass string
 	if cfgCopy.SOCKS5Auth != nil {
 		authUser, authPass = cfgCopy.SOCKS5Auth.Username, cfgCopy.SOCKS5Auth.Password
@@ -331,6 +383,13 @@ func (e *Engine) Start(ctx context.Context, req StartRequest) (uint64, error) {
 
 	dial := func(a mux.Addr, first []byte) (*mux.Stream, error) {
 		return rt.Balancer.Open(a, first)
+	}
+
+	var shouldBypass func(host string) bool
+	if splitMatcher.Active() {
+		shouldBypass = func(host string) bool {
+			return splitMatcher.ShouldDirect(host, netip.Addr{})
+		}
 	}
 
 	// 2. Open SOCKS5 listener if configured and not skipped.
@@ -342,6 +401,9 @@ func (e *Engine) Start(ctx context.Context, req StartRequest) (uint64, error) {
 			Password:      authPass,
 			Dial:          dial,
 			OnTraffic:     sess.recordPayload,
+			ShouldBypass:  shouldBypass,
+			DirectDial:    req.Hooks.DialContext,
+			DirectUDP:     req.Hooks.ListenUDP,
 			UDP: func(recv func(mux.Addr, []byte)) (socks5.Association, error) {
 				wrappedRecv := func(src mux.Addr, payload []byte) {
 					sess.recordPayload(0, int64(len(payload)))
@@ -361,8 +423,8 @@ func (e *Engine) Start(ctx context.Context, req StartRequest) (uint64, error) {
 		if err := entry.Listen(); err != nil {
 			return failStart(&CodedError{Code: "listen_failed", Message: fmt.Sprintf("socks5 listen: %s", profiles.RedactError(err)), Err: err})
 		}
-		sess.socksEntry = entry
-		sess.socksAddr = entry.Addr().String()
+		socksEntry = entry
+		socksAddr = entry.Addr().String()
 		addRollback(func() {
 			_ = entry.Close()
 		})
@@ -384,25 +446,27 @@ func (e *Engine) Start(ctx context.Context, req StartRequest) (uint64, error) {
 		if httpListen == "" {
 			httpListen = "127.0.0.1:0"
 		}
-		httpEntry := httpproxy.New(httpproxy.Config{
-			Listen:    httpListen,
-			Username:  authUser,
-			Password:  authPass,
-			Dial:      dial,
-			OnTraffic: sess.recordPayload,
+		entry := httpproxy.New(httpproxy.Config{
+			Listen:       httpListen,
+			Username:     authUser,
+			Password:     authPass,
+			Dial:         dial,
+			OnTraffic:    sess.recordPayload,
+			ShouldBypass: shouldBypass,
+			DirectDial:   req.Hooks.DialContext,
 		})
-		if err := httpEntry.Listen(); err != nil {
+		if err := entry.Listen(); err != nil {
 			return failStart(&CodedError{Code: "listen_failed", Message: fmt.Sprintf("http listen: %s", profiles.RedactError(err)), Err: err})
 		}
-		sess.httpEntry = httpEntry
-		sess.httpAddr = httpEntry.Addr().String()
+		httpEntry = entry
+		httpAddr = entry.Addr().String()
 		addRollback(func() {
-			_ = httpEntry.Close()
+			_ = entry.Close()
 		})
 		sess.wg.Add(1)
 		go func() {
 			defer sess.wg.Done()
-			_ = httpEntry.Serve()
+			_ = entry.Serve()
 		}()
 	}
 
@@ -412,14 +476,14 @@ func (e *Engine) Start(ctx context.Context, req StartRequest) (uint64, error) {
 
 	// 4. Apply OS system proxy ONLY after HTTP listener is bound and serving.
 	if req.Mode == ModeSystemProxy {
-		if sess.httpAddr == "" {
+		if httpAddr == "" {
 			return failStart(&CodedError{Code: "listen_failed", Message: "HTTP listener is not ready for system-proxy mode"})
 		}
-		if err := req.SystemProxy.Apply(sessCtx, sess.httpAddr, sess.socksAddr); err != nil {
+		if err := req.SystemProxy.Apply(sessCtx, httpAddr, socksAddr); err != nil {
 			return failStart(&CodedError{Code: "system_proxy_failed", Message: profiles.RedactError(err), Err: err})
 		}
-		sess.sysProxy = req.SystemProxy
-		sess.proxySet = true
+		sysProxy = req.SystemProxy
+		proxySet = true
 		addRollback(func() {
 			rctx, cancel := context.WithTimeout(context.Background(), rollbackTimeout)
 			defer cancel()
@@ -439,6 +503,15 @@ func (e *Engine) Start(ctx context.Context, req StartRequest) (uint64, error) {
 
 	// 5. Start TUN stack if in ModeTUN.
 	if req.Mode == ModeTUN {
+		var fatalOnce sync.Once
+		onTunFatal := func(ferr error) {
+			fatalOnce.Do(func() {
+				if ferr == nil {
+					ferr = errors.New("tun device closed unexpectedly")
+				}
+				go e.handleFatalSessionError(sess, ferr)
+			})
+		}
 		ts, err := req.TunHook.Start(sessCtx, TunStartRequest{
 			Config:    &cfgCopy,
 			Servers:   rt.Servers,
@@ -449,11 +522,21 @@ func (e *Engine) Start(ctx context.Context, req StartRequest) (uint64, error) {
 					e.setSessionError(sid, profiles.RedactError(err))
 				}
 			},
+			OnFatal:      onTunFatal,
+			SplitTunnel:  req.SplitTunnel,
+			SplitMatcher: splitMatcher,
+			DirectDial:   req.Hooks.DialContext,
+			DirectUDP:    req.Hooks.ListenUDP,
+			HijackDNS:    !req.DisableDNSHijack,
+			KillSwitch:   req.KillSwitch,
 		})
 		if err != nil {
 			return failStart(&CodedError{Code: "tun_failed", Message: profiles.RedactError(err), Err: err})
 		}
-		sess.tunSess = ts
+		if fn, ok := ts.(interface{ SetOnFatal(func(error)) }); ok {
+			fn.SetOnFatal(onTunFatal)
+		}
+		tunSess = ts
 		addRollback(func() {
 			if cerr := ts.Close(); cerr != nil {
 				sess.rollbackMu.Lock()
@@ -465,17 +548,94 @@ func (e *Engine) Start(ctx context.Context, req StartRequest) (uint64, error) {
 		})
 	}
 
-	// Final commit check under engine lock.
+	// If a previous session left the Kill Switch engaged, disengage it now that
+	// the new session (including TUN/proxy) is up, before publishing StateRunning.
+	var prevKSHook KillSwitchHook
 	e.mu.Lock()
-	if sessCtx.Err() != nil || e.state != StateStarting || e.active != sess {
+	if e.killSwitchActive && sessCtx.Err() == nil && sess.fatalErr == nil && e.state == StateStarting && e.active == sess {
+		prevKSHook = e.killSwitchHook
+	}
+	e.mu.Unlock()
+	restorePrevKSOnAbort := func() {
+		e.mu.Lock()
+		useKS := sess.killSwitch
+		sessHook := sess.killSwitchHook
 		e.mu.Unlock()
-		err := sessCtx.Err()
+		if prevKSHook != nil && useKS {
+			hook := sessHook
+			if hook == nil {
+				hook = prevKSHook
+			}
+			if hook != nil && hook.Engage(rt.BypassIPs()) == nil {
+				e.mu.Lock()
+				e.killSwitchActive = true
+				e.killSwitchHook = hook
+				e.mu.Unlock()
+			}
+		} else if prevKSHook != nil {
+			e.mu.Lock()
+			if e.killSwitchHook == prevKSHook {
+				e.killSwitchActive = false
+				e.killSwitchHook = nil
+			}
+			e.mu.Unlock()
+		}
+	}
+	if prevKSHook != nil {
+		if derr := prevKSHook.Disengage(); derr != nil {
+			return failStart(wrapRestoreErr("kill-switch", derr))
+		}
+		// Disengaging Kill Switch may delete bypass host routes that Kill Switch
+		// owned during the outage. Re-sync bypass routes on the new TUN session
+		// so TUN owns them before traffic starts.
+		if tunSess != nil {
+			if bypassIPs := rt.BypassIPs(); len(bypassIPs) > 0 {
+				var uerr error
+				if upd, ok := tunSess.(interface{ UpdateBypassIPs([]netip.Addr) error }); ok {
+					uerr = upd.UpdateBypassIPs(bypassIPs)
+				} else if upd, ok := req.TunHook.(interface{ UpdateBypassIPs([]netip.Addr) error }); ok {
+					uerr = upd.UpdateBypassIPs(bypassIPs)
+				}
+				if uerr != nil {
+					restorePrevKSOnAbort()
+					return failStart(wrapRestoreErr("tun", uerr))
+				}
+			}
+		}
+	}
+
+	// Final commit check under engine lock: publish all session fields atomically.
+	e.mu.Lock()
+	if sessCtx.Err() != nil || sess.fatalErr != nil || e.state != StateStarting || e.active != sess {
+		ferr := sess.fatalErr
+		e.mu.Unlock()
+		// If we already disengaged a previous kill switch right before a late
+		// cancel/fatal error while KillSwitch is requested, re-engage it before
+		// tearing down the new session so traffic cannot leak.
+		restorePrevKSOnAbort()
+		err := ferr
+		if err == nil {
+			err = sessCtx.Err()
+		}
 		if err == nil {
 			err = context.Canceled
 		}
 		return failStart(err)
 	}
+	if prevKSHook != nil && e.killSwitchHook == prevKSHook {
+		e.killSwitchActive = false
+		e.killSwitchHook = nil
+	}
+	sess.runtime = rt
+	sess.socksEntry = socksEntry
+	sess.socksAddr = socksAddr
+	sess.httpEntry = httpEntry
+	sess.httpAddr = httpAddr
+	sess.sysProxy = sysProxy
+	sess.proxySet = proxySet
+	sess.tunSess = tunSess
 	sess.startedAt = time.Now()
+	sess.published = true
 	e.state = StateRunning
 	e.emitLocked(Event{
 		SessionID:   sid,
@@ -496,31 +656,74 @@ func (e *Engine) Stop(ctx context.Context) error {
 		ctx = context.Background()
 	}
 
-	e.mu.Lock()
-	switch e.state {
-	case StateIdle:
-		e.mu.Unlock()
-		return nil
-	case StateFailed:
-		e.state = StateIdle
-		e.active = nil
-		e.mu.Unlock()
-		return nil
-	case StateStopping:
-		sess := e.active
-		e.mu.Unlock()
-		if sess == nil {
-			return nil
-		}
-		select {
-		case <-sess.stopDone:
-			e.mu.Lock()
-			err := e.lastStopErr
+	for {
+		e.mu.Lock()
+		switch e.state {
+		case StateIdle:
+			if !e.killSwitchActive {
+				e.mu.Unlock()
+				return nil
+			}
+			hook := e.killSwitchHook
 			e.mu.Unlock()
-			return err
-		case <-ctx.Done():
-			return ctx.Err()
+			if err := e.disengageKillSwitchHook(hook); err != nil {
+				return err
+			}
+			e.mu.Lock()
+			e.emitLocked(Event{
+				SessionID:   e.sessionID,
+				State:       e.state,
+				ServerState: ServerUnknown,
+			})
+			e.mu.Unlock()
+			return nil
+		case StateFailed:
+			var hook KillSwitchHook
+			if e.killSwitchActive {
+				hook = e.killSwitchHook
+			}
+			e.state = StateIdle
+			e.active = nil
+			e.mu.Unlock()
+			if hook != nil {
+				if err := e.disengageKillSwitchHook(hook); err != nil {
+					return err
+				}
+			}
+			e.mu.Lock()
+			e.emitLocked(Event{
+				SessionID:   e.sessionID,
+				State:       e.state,
+				ServerState: ServerUnknown,
+			})
+			e.mu.Unlock()
+			return nil
+		case StateStopping:
+			sess := e.active
+			e.mu.Unlock()
+			if sess == nil {
+				return nil
+			}
+			select {
+			case <-sess.stopDone:
+				// Re-check engine state: if handleFatalSessionError drove
+				// StateStopping -> StateFailed (possibly engaging Kill Switch),
+				// loop so Stop() still disengages Kill Switch and transitions
+				// StateFailed -> StateIdle.
+				e.mu.Lock()
+				st := e.state
+				ksActive := e.killSwitchActive
+				err := e.lastStopErr
+				e.mu.Unlock()
+				if st == StateIdle && !ksActive {
+					return err
+				}
+				continue
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 		}
+		break
 	}
 
 	sess := e.active
@@ -548,36 +751,13 @@ func (e *Engine) Stop(ctx context.Context) error {
 				sess.rollbackMu.Lock()
 				rerr := sess.rollbackErr
 				sess.rollbackMu.Unlock()
-				e.finishStop(sess, rerr)
+				e.finishStopAndDisengage(sess, rerr)
 			}()
 			return ctx.Err()
 		}
 	} else {
 		// Reverse-order teardown: TUN -> SystemProxy -> HTTP -> SOCKS5 -> Balancer/Clients.
-		if sess.tunSess != nil {
-			if err := sess.tunSess.Close(); err != nil {
-				restoreErr = wrapRestoreErr("tun", err)
-			}
-		}
-		if sess.proxySet && sess.sysProxy != nil {
-			if err := sess.sysProxy.Restore(ctx); err != nil {
-				re := wrapRestoreErr("system-proxy", err)
-				if restoreErr == nil {
-					restoreErr = re
-				} else {
-					restoreErr = errors.Join(restoreErr, re)
-				}
-			}
-		}
-		if sess.httpEntry != nil {
-			_ = sess.httpEntry.Close()
-		}
-		if sess.socksEntry != nil {
-			_ = sess.socksEntry.Close()
-		}
-		if sess.runtime != nil {
-			sess.runtime.Close()
-		}
+		restoreErr = teardownSessionResources(ctx, sess)
 
 		// Wait for listener Serve() goroutines within ctx deadline.
 		waitCh := make(chan struct{})
@@ -590,14 +770,302 @@ func (e *Engine) Stop(ctx context.Context) error {
 		case <-ctx.Done():
 			go func() {
 				<-waitCh
-				e.finishStop(sess, restoreErr)
+				e.finishStopAndDisengage(sess, restoreErr)
 			}()
 			return ctx.Err()
 		}
 	}
 
+	return e.finishStopAndDisengage(sess, restoreErr)
+}
+
+func (e *Engine) finishStopAndDisengage(sess *session, restoreErr error) error {
+	// Intentional Stop always disengages any active Kill Switch.
+	e.mu.Lock()
+	var ksHook KillSwitchHook
+	if e.killSwitchActive {
+		ksHook = e.killSwitchHook
+	}
+	e.mu.Unlock()
+	if ksHook != nil {
+		if derr := e.disengageKillSwitchHook(ksHook); derr != nil {
+			if restoreErr == nil {
+				restoreErr = derr
+			} else {
+				restoreErr = errors.Join(restoreErr, derr)
+			}
+		}
+	}
 	e.finishStop(sess, restoreErr)
 	return restoreErr
+}
+
+func (e *Engine) disengageKillSwitchHook(hook KillSwitchHook) error {
+	if hook != nil {
+		if err := hook.Disengage(); err != nil {
+			re := wrapRestoreErr("kill-switch", err)
+			e.mu.Lock()
+			e.lastErr = re.Message
+			e.lastStopErr = re
+			e.mu.Unlock()
+			return re
+		}
+	}
+	e.mu.Lock()
+	if hook == nil || e.killSwitchHook == hook {
+		e.killSwitchActive = false
+		e.killSwitchHook = nil
+	}
+	e.mu.Unlock()
+	return nil
+}
+
+// SetKillSwitchPolicy updates the Kill Switch preference on any currently
+// active session so mid-session toggles take effect immediately on unexpected
+// failure without requiring a reconnect.
+func (e *Engine) SetKillSwitchPolicy(enabled bool, hook KillSwitchHook) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.active != nil {
+		e.active.killSwitch = enabled
+		if enabled && hook != nil && e.active.killSwitchHook == nil {
+			e.active.killSwitchHook = hook
+		}
+	}
+}
+
+// FailKillSwitch clears the active Kill Switch flag when platform-level
+// blocking failed to engage (for example, Android VpnService.establish returned
+// null), records the error, and emits an updated event so callers never display
+// a false-positive active Kill Switch.
+func (e *Engine) FailKillSwitch(reason string) {
+	clean := profiles.SanitizeText(strings.TrimSpace(reason))
+	e.mu.Lock()
+	e.killSwitchActive = false
+	e.killSwitchHook = nil
+	if clean != "" {
+		if e.lastErr == "" {
+			e.lastErr = clean
+		} else if !strings.Contains(e.lastErr, clean) {
+			e.lastErr = e.lastErr + "; " + clean
+		}
+		errObj := errors.New(clean)
+		if e.lastStopErr == nil {
+			e.lastStopErr = errObj
+		} else {
+			e.lastStopErr = errors.Join(e.lastStopErr, errObj)
+		}
+	}
+	e.emitLocked(Event{
+		SessionID:   e.sessionID,
+		State:       e.state,
+		ServerState: ServerUnknown,
+		Error:       e.lastErr,
+	})
+	e.mu.Unlock()
+}
+
+// DisengageKillSwitch manually turns off an engaged Kill Switch without
+// starting a new VPN session. Safe and idempotent when not active.
+func (e *Engine) DisengageKillSwitch() error {
+	e.mu.Lock()
+	if !e.killSwitchActive {
+		e.mu.Unlock()
+		return nil
+	}
+	hook := e.killSwitchHook
+	e.mu.Unlock()
+
+	if err := e.disengageKillSwitchHook(hook); err != nil {
+		return err
+	}
+
+	e.mu.Lock()
+	srvState := ServerUnknown
+	if e.active != nil {
+		srvState = e.active.currentServerState()
+	}
+	e.emitLocked(Event{
+		SessionID:   e.sessionID,
+		State:       e.state,
+		ServerState: srvState,
+		Notice:      "kill switch disengaged",
+	})
+	e.mu.Unlock()
+	return nil
+}
+
+// OnNetworkOrPowerChange notifies the Engine that the host network changed or
+// the system woke from sleep. If a session is running, it proactively closes
+// stale pooled transport connections and resets backoff state across every
+// balanced server, then emits an informative event. Safe to call from any
+// goroutine in any engine state.
+func (e *Engine) OnNetworkOrPowerChange() {
+	e.mu.Lock()
+	if e.state != StateRunning || e.active == nil || !e.active.published || e.active.runtime == nil {
+		e.mu.Unlock()
+		return
+	}
+	sess := e.active
+	rt := sess.runtime
+	sid := sess.id
+	noticeFn := sess.notice
+	e.mu.Unlock()
+
+	rt.ResetConnections()
+
+	const msg = "network or power change detected; transport connections reset"
+	if noticeFn != nil {
+		noticeFn(msg)
+	}
+
+	e.mu.Lock()
+	if e.active == sess && e.state == StateRunning && e.sessionID == sid {
+		e.emitLocked(Event{
+			SessionID:   sid,
+			State:       StateRunning,
+			ServerState: sess.currentServerState(),
+			Notice:      msg,
+		})
+	}
+	e.mu.Unlock()
+}
+
+func teardownSessionResources(ctx context.Context, sess *session) error {
+	var restoreErr error
+	if sess.tunSess != nil {
+		if err := sess.tunSess.Close(); err != nil {
+			restoreErr = wrapRestoreErr("tun", err)
+		}
+	}
+	if sess.proxySet && sess.sysProxy != nil {
+		if err := sess.sysProxy.Restore(ctx); err != nil {
+			re := wrapRestoreErr("system-proxy", err)
+			if restoreErr == nil {
+				restoreErr = re
+			} else {
+				restoreErr = errors.Join(restoreErr, re)
+			}
+		}
+	}
+	if sess.httpEntry != nil {
+		_ = sess.httpEntry.Close()
+	}
+	if sess.socksEntry != nil {
+		_ = sess.socksEntry.Close()
+	}
+	if sess.runtime != nil {
+		sess.runtime.Close()
+	}
+	return restoreErr
+}
+
+func (e *Engine) handleFatalSessionError(sess *session, ferr error) {
+	if sess == nil {
+		return
+	}
+	if ferr == nil {
+		ferr = errors.New("tun device closed unexpectedly")
+	}
+	cleanErr := profiles.RedactError(ferr)
+
+	e.mu.Lock()
+	if e.active != sess {
+		e.mu.Unlock()
+		return
+	}
+	var (
+		useKS  bool
+		ksHook KillSwitchHook
+	)
+	switch e.state {
+	case StateStarting:
+		if sess.fatalErr == nil {
+			sess.fatalErr = ferr
+		}
+		sess.cancel()
+		e.mu.Unlock()
+		return
+	case StateRunning:
+		useKS = sess.killSwitch
+		ksHook = sess.killSwitchHook
+		e.state = StateStopping
+		sess.cancel()
+		e.emitLocked(Event{
+			SessionID:   sess.id,
+			State:       StateStopping,
+			ServerState: sess.currentServerState(),
+			Error:       cleanErr,
+		})
+		e.mu.Unlock()
+	default:
+		// Already idle, failed, or stopping.
+		e.mu.Unlock()
+		return
+	}
+
+	// Engage Kill Switch BEFORE tearing down TUN/session resources so there is
+	// no window where traffic leaks out the host default route.
+	var (
+		ksEngaged bool
+		ksErr     error
+		bypassIPs []netip.Addr
+	)
+	if useKS && ksHook != nil {
+		bypassIPs = sess.runtime.BypassIPs()
+		if err := ksHook.Engage(bypassIPs); err != nil {
+			ksErr = wrapRestoreErr("kill-switch", err)
+		} else {
+			ksEngaged = true
+		}
+	}
+
+	rctx, cancel := context.WithTimeout(context.Background(), rollbackTimeout)
+	defer cancel()
+
+	restoreErr := teardownSessionResources(rctx, sess)
+	// After TUN teardown deletes TUN-owned bypass host routes, refresh Kill
+	// Switch bypass routes so Kill Switch installs and owns <serverIP>/32 (/128).
+	if ksEngaged && len(bypassIPs) > 0 {
+		if upd, ok := ksHook.(interface{ UpdateBypassIPs([]netip.Addr) error }); ok {
+			if uerr := upd.UpdateBypassIPs(bypassIPs); uerr != nil {
+				re := wrapRestoreErr("kill-switch", uerr)
+				if restoreErr == nil {
+					restoreErr = re
+				} else {
+					restoreErr = errors.Join(restoreErr, re)
+				}
+			}
+		}
+	}
+	if ksErr != nil {
+		if restoreErr == nil {
+			restoreErr = ksErr
+		} else {
+			restoreErr = errors.Join(restoreErr, ksErr)
+		}
+	}
+	sess.wg.Wait()
+
+	e.mu.Lock()
+	if ksEngaged {
+		e.killSwitchActive = true
+		e.killSwitchHook = ksHook
+	}
+	if e.active == sess {
+		e.active = nil
+		e.state = StateFailed
+		e.lastErr = cleanErr
+		e.lastStopErr = restoreErr
+		e.emitLocked(Event{
+			SessionID:   sess.id,
+			State:       StateFailed,
+			ServerState: ServerUnknown,
+			Error:       cleanErr,
+		})
+	}
+	close(sess.stopDone)
+	e.mu.Unlock()
 }
 
 func (e *Engine) finishStop(sess *session, restoreErr error) {
@@ -625,33 +1093,45 @@ func (e *Engine) finishStop(sess *session, restoreErr error) {
 func (e *Engine) Snapshot() Snapshot {
 	e.mu.Lock()
 	snap := Snapshot{
-		SessionID:   e.sessionID,
-		State:       e.state,
-		ServerState: ServerUnknown,
-		LastError:   e.lastErr,
+		SessionID:        e.sessionID,
+		State:            e.state,
+		ServerState:      ServerUnknown,
+		LastError:        e.lastErr,
+		KillSwitchActive: e.killSwitchActive,
 	}
 	sess := e.active
+	var (
+		rt        *Runtime
+		startedAt time.Time
+		published bool
+	)
+	if sess != nil {
+		snap.Mode = sess.mode
+		snap.ProfileID = sess.profileID
+		snap.ProfileName = sess.profileName
+		if sess.published {
+			published = true
+			snap.SOCKS5Addr = sess.socksAddr
+			snap.HTTPAddr = sess.httpAddr
+			snap.StartedAt = sess.startedAt
+			startedAt = sess.startedAt
+			rt = sess.runtime
+		}
+	}
 	e.mu.Unlock()
 
-	if sess == nil {
+	if sess == nil || !published {
 		return snap
 	}
 
-	snap.Mode = sess.mode
-	snap.ProfileID = sess.profileID
-	snap.ProfileName = sess.profileName
-	snap.SOCKS5Addr = sess.socksAddr
-	snap.HTTPAddr = sess.httpAddr
-	snap.StartedAt = sess.startedAt
-	if !sess.startedAt.IsZero() && snap.State == StateRunning {
-		if d := time.Since(sess.startedAt); d > 0 {
+	if !startedAt.IsZero() && snap.State == StateRunning {
+		if d := time.Since(startedAt); d > 0 {
 			snap.UptimeSec = int64(d / time.Second)
 		}
 	}
 	snap.Counters.PayloadTxBytes = sess.payloadTx.Load()
 	snap.Counters.PayloadRxBytes = sess.payloadRx.Load()
 
-	rt := sess.runtime
 	if rt == nil {
 		return snap
 	}

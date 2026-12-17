@@ -1,6 +1,7 @@
 package profiles
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -22,6 +24,9 @@ const SchemaVersion = 1
 var (
 	// ErrProfileNotFound is returned when no profile matches the requested ID.
 	ErrProfileNotFound = errors.New("profiles: profile not found")
+	// ErrProfileConflict is returned when Update or Delete detects that the
+	// target profile was concurrently modified since this Store last observed it.
+	ErrProfileConflict = errors.New("profiles: profile was modified concurrently")
 	// ErrSchemaUnsupported is returned when profiles.json uses an unknown future version.
 	ErrSchemaUnsupported = errors.New("profiles: unsupported schema version")
 )
@@ -35,17 +40,18 @@ type ModeDefaults struct {
 
 // ProfileMeta is the non-secret metadata persisted in profiles.json.
 type ProfileMeta struct {
-	ID           string       `json:"id"`
-	Name         string       `json:"name"`
-	ServerCount  int          `json:"server_count"`
-	ServerNames  []string     `json:"server_names"`
-	ModeDefaults ModeDefaults `json:"mode_defaults"`
-	HasAuth      bool         `json:"has_auth"`
-	SecretRef    string       `json:"secret_ref"`
-	SecretVer    uint64       `json:"secret_ver"`
-	BlobFile     string       `json:"blob_file,omitempty"`
-	CreatedAt    time.Time    `json:"created_at"`
-	UpdatedAt    time.Time    `json:"updated_at"`
+	ID             string       `json:"id"`
+	Name           string       `json:"name"`
+	SubscriptionID string       `json:"subscription_id,omitempty"`
+	ServerCount    int          `json:"server_count"`
+	ServerNames    []string     `json:"server_names"`
+	ModeDefaults   ModeDefaults `json:"mode_defaults"`
+	HasAuth        bool         `json:"has_auth"`
+	SecretRef      string       `json:"secret_ref"`
+	SecretVer      uint64       `json:"secret_ver"`
+	BlobFile       string       `json:"blob_file,omitempty"`
+	CreatedAt      time.Time    `json:"created_at"`
+	UpdatedAt      time.Time    `json:"updated_at"`
 }
 
 // LoadedProfile holds both non-secret metadata and the decrypted client config.
@@ -57,6 +63,7 @@ type LoadedProfile struct {
 
 type indexFile struct {
 	SchemaVersion int           `json:"schema_version"`
+	Revision      uint64        `json:"revision,omitempty"`
 	Profiles      []ProfileMeta `json:"profiles"`
 }
 
@@ -66,11 +73,14 @@ type StoreOptions struct {
 	// Ignored when running in explicit in-memory-only mode.
 	Dir string
 	// Backend overrides OS secret store discovery (e.g. Android Keystore bridge
-	// or tests). When nil, DefaultSecretBackend(Dir) is probed.
+	// or tests). When nil, DefaultSecretBackend(Dir) is probed unless MemoryOnly is true.
 	Backend SecretBackend
 	// AllowInMemoryOnly opts into volatile in-memory storage when the OS secret
 	// store is unavailable. Store NEVER silently falls back to plaintext files.
 	AllowInMemoryOnly bool
+	// MemoryOnly forces volatile in-memory storage regardless of whether Backend
+	// or an OS secret store is persistent. Nothing is read from or written to Dir.
+	MemoryOnly bool
 
 	// test hook: if non-nil, invoked right before atomically writing profiles.json.
 	beforeIndexWrite func(indexPath string, data []byte) error
@@ -78,20 +88,24 @@ type StoreOptions struct {
 
 // Store manages encrypted protoM profiles and non-secret metadata.
 type Store struct {
-	mu               sync.RWMutex
+	mu               sync.Mutex
 	dir              string
 	backend          SecretBackend
 	inMemoryOnly     bool
 	index            indexFile
+	lastIndexRaw     []byte
 	memBlobs         map[string][]byte // used when inMemoryOnly or !backend.Persistent()
 	beforeIndexWrite func(indexPath string, data []byte) error
 }
 
 // OpenStore initializes a profile Store, loading existing metadata if present.
 func OpenStore(opts StoreOptions) (*Store, error) {
-	backend := opts.Backend
+	var backend SecretBackend
 	inMemOnly := false
-	if backend == nil {
+	if opts.MemoryOnly {
+		backend = NewMemorySecretBackend()
+		inMemOnly = true
+	} else if opts.Backend == nil {
 		b, err := DefaultSecretBackend(opts.Dir)
 		if err != nil {
 			if !opts.AllowInMemoryOnly {
@@ -102,16 +116,22 @@ func OpenStore(opts StoreOptions) (*Store, error) {
 		} else {
 			backend = b
 		}
-	} else if !backend.Persistent() {
-		inMemOnly = true
+	} else {
+		backend = opts.Backend
+		if !backend.Persistent() {
+			inMemOnly = true
+		}
 	}
 
-	if !inMemOnly && opts.Dir == "" {
+	dir := opts.Dir
+	if inMemOnly {
+		dir = ""
+	} else if dir == "" {
 		return nil, errors.New("profiles: store directory is required for persistent backend")
 	}
 
 	s := &Store{
-		dir:              opts.Dir,
+		dir:              dir,
 		backend:          backend,
 		inMemoryOnly:     inMemOnly,
 		index:            indexFile{SchemaVersion: SchemaVersion},
@@ -120,11 +140,17 @@ func OpenStore(opts StoreOptions) (*Store, error) {
 	}
 
 	if !inMemOnly {
-		if err := os.MkdirAll(filepath.Join(opts.Dir, "blobs"), 0o700); err != nil {
+		if err := os.MkdirAll(filepath.Join(dir, "blobs"), 0o700); err != nil {
 			return nil, fmt.Errorf("profiles: create store dir: %w", err)
 		}
-		if err := s.loadIndexLocked(); err != nil {
+		unlock, err := s.lockShared()
+		if err != nil {
 			return nil, err
+		}
+		loadErr := s.loadIndexLocked()
+		unlock()
+		if loadErr != nil {
+			return nil, loadErr
 		}
 	}
 	return s, nil
@@ -146,10 +172,31 @@ func (s *Store) IndexPath() string {
 	return filepath.Join(s.dir, "profiles.json")
 }
 
-// List returns a copy of all stored profile metadata entries.
+// Revision returns the current monotonic index revision, refreshing from disk
+// for persistent stores.
+func (s *Store) Revision() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.inMemoryOnly {
+		if unlock, err := s.lockShared(); err == nil {
+			_ = s.loadIndexLocked()
+			unlock()
+		}
+	}
+	return s.index.Revision
+}
+
+// List returns a copy of all stored profile metadata entries, refreshing from
+// disk for persistent stores so changes from other Store instances are visible.
 func (s *Store) List() []ProfileMeta {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.inMemoryOnly {
+		if unlock, err := s.lockShared(); err == nil {
+			_ = s.loadIndexLocked()
+			unlock()
+		}
+	}
 	out := make([]ProfileMeta, len(s.index.Profiles))
 	for i, p := range s.index.Profiles {
 		p.ServerNames = slices.Clone(p.ServerNames)
@@ -158,10 +205,22 @@ func (s *Store) List() []ProfileMeta {
 	return out
 }
 
-// GetMeta returns metadata for a single profile ID without decrypting secrets.
+// GetMeta returns metadata for a single profile ID without decrypting secrets,
+// refreshing from disk for persistent stores.
 func (s *Store) GetMeta(id string) (ProfileMeta, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.inMemoryOnly {
+		unlock, err := s.lockShared()
+		if err != nil {
+			return ProfileMeta{}, err
+		}
+		loadErr := s.loadIndexLocked()
+		unlock()
+		if loadErr != nil {
+			return ProfileMeta{}, loadErr
+		}
+	}
 	for _, p := range s.index.Profiles {
 		if p.ID == id {
 			p.ServerNames = slices.Clone(p.ServerNames)
@@ -173,12 +232,14 @@ func (s *Store) GetMeta(id string) (ProfileMeta, error) {
 
 // ImportAndSave validates raw profile data in memory, encrypts the whole
 // profile with a fresh 32-byte XChaCha20-Poly1305 key stored in SecretBackend,
-// writes the encrypted blob, and atomically updates profiles.json.
+// writes the encrypted blob, and atomically updates profiles.json under the
+// cross-process directory lock.
 func (s *Store) ImportAndSave(raw []byte, opts ImportOptions, defaults ModeDefaults) (ProfileMeta, error) {
 	imported, err := ImportRaw(raw, opts)
 	if err != nil {
 		return ProfileMeta{}, err
 	}
+	defer clear(imported.Canonical)
 	defaults.AllowExternalListen = defaults.AllowExternalListen || opts.AllowExternalListen
 	defaults.AllowEmptySOCKS5 = defaults.AllowEmptySOCKS5 || opts.AllowEmptySOCKS5
 
@@ -189,6 +250,16 @@ func (s *Store) ImportAndSave(raw []byte, opts ImportOptions, defaults ModeDefau
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	unlock, err := s.lockExclusive()
+	if err != nil {
+		return ProfileMeta{}, err
+	}
+	defer unlock()
+
+	if err := s.loadIndexLocked(); err != nil {
+		return ProfileMeta{}, err
+	}
 
 	now := time.Now().UTC()
 	ver := uint64(1)
@@ -210,27 +281,33 @@ func (s *Store) ImportAndSave(raw []byte, opts ImportOptions, defaults ModeDefau
 	}
 
 	meta := ProfileMeta{
-		ID:           id,
-		Name:         imported.Name,
-		ServerCount:  len(imported.Servers),
-		ServerNames:  slices.Clone(imported.ServerNames),
-		ModeDefaults: defaults,
-		HasAuth:      imported.HasAuth,
-		SecretRef:    secretRef,
-		SecretVer:    ver,
-		BlobFile:     blobFile,
-		CreatedAt:    now,
-		UpdatedAt:    now,
+		ID:             id,
+		Name:           imported.Name,
+		SubscriptionID: strings.TrimSpace(opts.SubscriptionID),
+		ServerCount:    len(imported.Servers),
+		ServerNames:    slices.Clone(imported.ServerNames),
+		ModeDefaults:   defaults,
+		HasAuth:        imported.HasAuth,
+		SecretRef:      secretRef,
+		SecretVer:      ver,
+		BlobFile:       blobFile,
+		CreatedAt:      now,
+		UpdatedAt:      now,
 	}
 
 	next := s.cloneIndexLocked()
+	next.Revision++
 	next.Profiles = append(next.Profiles, meta)
-	if err := s.commitIndexLocked(next); err != nil {
+	data, err := s.commitIndexLocked(next)
+	if err != nil {
 		_ = s.backend.Delete(secretRef)
 		s.removeBlobLocked(blobFile)
 		return ProfileMeta{}, err
 	}
 	s.index = next
+	if !s.inMemoryOnly {
+		s.lastIndexRaw = data
+	}
 	meta.ServerNames = slices.Clone(meta.ServerNames)
 	return meta, nil
 }
@@ -239,14 +316,29 @@ func (s *Store) ImportAndSave(raw []byte, opts ImportOptions, defaults ModeDefau
 // (ref_vN+1) and encrypted blob, atomically replaces profiles.json, and only
 // then deletes the previous secret version and blob. If any step fails before
 // the metadata rename commits, the previous profile remains intact and openable.
+// If the target profile was modified by another Store since this Store last
+// observed it, Update refreshes this Store's cache and returns ErrProfileConflict.
 func (s *Store) Update(id string, raw []byte, opts ImportOptions, defaults *ModeDefaults) (ProfileMeta, error) {
 	imported, err := ImportRaw(raw, opts)
 	if err != nil {
 		return ProfileMeta{}, err
 	}
+	defer clear(imported.Canonical)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	cachedPrev, hadCached := findProfileMeta(s.index.Profiles, id)
+
+	unlock, err := s.lockExclusive()
+	if err != nil {
+		return ProfileMeta{}, err
+	}
+	defer unlock()
+
+	if err := s.loadIndexLocked(); err != nil {
+		return ProfileMeta{}, err
+	}
 
 	idx := -1
 	for i, p := range s.index.Profiles {
@@ -260,6 +352,9 @@ func (s *Store) Update(id string, raw []byte, opts ImportOptions, defaults *Mode
 	}
 
 	prev := s.index.Profiles[idx]
+	if hadCached && prev.SecretVer != cachedPrev.SecretVer {
+		return ProfileMeta{}, fmt.Errorf("%w: expected version %d, found %d", ErrProfileConflict, cachedPrev.SecretVer, prev.SecretVer)
+	}
 	nextVer := prev.SecretVer + 1
 	if nextVer == 0 {
 		nextVer = 1
@@ -293,29 +388,40 @@ func (s *Store) Update(id string, raw []byte, opts ImportOptions, defaults *Mode
 		name = prev.Name
 	}
 
+	subID := prev.SubscriptionID
+	if trimmedSub := strings.TrimSpace(opts.SubscriptionID); trimmedSub != "" {
+		subID = trimmedSub
+	}
+
 	updated := ProfileMeta{
-		ID:           prev.ID,
-		Name:         name,
-		ServerCount:  len(imported.Servers),
-		ServerNames:  slices.Clone(imported.ServerNames),
-		ModeDefaults: md,
-		HasAuth:      imported.HasAuth,
-		SecretRef:    newSecretRef,
-		SecretVer:    nextVer,
-		BlobFile:     newBlobFile,
-		CreatedAt:    prev.CreatedAt,
-		UpdatedAt:    time.Now().UTC(),
+		ID:             prev.ID,
+		Name:           name,
+		SubscriptionID: subID,
+		ServerCount:    len(imported.Servers),
+		ServerNames:    slices.Clone(imported.ServerNames),
+		ModeDefaults:   md,
+		HasAuth:        imported.HasAuth,
+		SecretRef:      newSecretRef,
+		SecretVer:      nextVer,
+		BlobFile:       newBlobFile,
+		CreatedAt:      prev.CreatedAt,
+		UpdatedAt:      time.Now().UTC(),
 	}
 
 	next := s.cloneIndexLocked()
+	next.Revision++
 	next.Profiles[idx] = updated
-	if err := s.commitIndexLocked(next); err != nil {
+	data, err := s.commitIndexLocked(next)
+	if err != nil {
 		// Roll back only the newly written version; previous secret and blob remain intact.
 		_ = s.backend.Delete(newSecretRef)
 		s.removeBlobLocked(newBlobFile)
 		return ProfileMeta{}, err
 	}
 	s.index = next
+	if !s.inMemoryOnly {
+		s.lastIndexRaw = data
+	}
 
 	// Only after profiles.json is durably replaced, clean up the old secret & blob.
 	_ = s.backend.Delete(prev.SecretRef)
@@ -325,9 +431,20 @@ func (s *Store) Update(id string, raw []byte, opts ImportOptions, defaults *Mode
 	return updated, nil
 }
 
-// Load decrypts and validates a stored profile by ID.
+// Load decrypts and validates a stored profile by ID, refreshing metadata from
+// disk for persistent stores.
 func (s *Store) Load(id string) (*LoadedProfile, error) {
-	s.mu.RLock()
+	s.mu.Lock()
+	unlock, err := s.lockShared()
+	if err != nil {
+		s.mu.Unlock()
+		return nil, err
+	}
+	if err := s.loadIndexLocked(); err != nil {
+		unlock()
+		s.mu.Unlock()
+		return nil, err
+	}
 	var meta ProfileMeta
 	found := false
 	for _, p := range s.index.Profiles {
@@ -339,16 +456,19 @@ func (s *Store) Load(id string) (*LoadedProfile, error) {
 		}
 	}
 	if !found {
-		s.mu.RUnlock()
+		unlock()
+		s.mu.Unlock()
 		return nil, ErrProfileNotFound
 	}
 	ciphertext, err := s.readBlobLocked(meta.BlobFile)
-	s.mu.RUnlock()
 	if err != nil {
+		unlock()
+		s.mu.Unlock()
 		return nil, fmt.Errorf("profiles: read encrypted blob: %w", err)
 	}
-
 	key, err := s.backend.Get(meta.SecretRef)
+	unlock()
+	s.mu.Unlock()
 	if err != nil {
 		return nil, fmt.Errorf("profiles: fetch secret: %w", err)
 	}
@@ -381,9 +501,23 @@ func (s *Store) Load(id string) (*LoadedProfile, error) {
 }
 
 // Delete removes a profile from profiles.json and deletes its key and encrypted blob.
+// If the target profile was modified by another Store since this Store last
+// observed it, Delete refreshes this Store's cache and returns ErrProfileConflict.
 func (s *Store) Delete(id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	cachedPrev, hadCached := findProfileMeta(s.index.Profiles, id)
+
+	unlock, err := s.lockExclusive()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	if err := s.loadIndexLocked(); err != nil {
+		return err
+	}
 
 	idx := -1
 	for i, p := range s.index.Profiles {
@@ -396,12 +530,20 @@ func (s *Store) Delete(id string) error {
 		return ErrProfileNotFound
 	}
 	removed := s.index.Profiles[idx]
+	if hadCached && removed.SecretVer != cachedPrev.SecretVer {
+		return fmt.Errorf("%w: expected version %d, found %d", ErrProfileConflict, cachedPrev.SecretVer, removed.SecretVer)
+	}
 	next := s.cloneIndexLocked()
+	next.Revision++
 	next.Profiles = append(next.Profiles[:idx], next.Profiles[idx+1:]...)
-	if err := s.commitIndexLocked(next); err != nil {
+	data, err := s.commitIndexLocked(next)
+	if err != nil {
 		return err
 	}
 	s.index = next
+	if !s.inMemoryOnly {
+		s.lastIndexRaw = data
+	}
 
 	errSecret := s.backend.Delete(removed.SecretRef)
 	s.removeBlobLocked(removed.BlobFile)
@@ -411,14 +553,231 @@ func (s *Store) Delete(id string) error {
 	return nil
 }
 
+type migratedItem struct {
+	meta  ProfileMeta
+	plain []byte
+}
+
+type secretBlobRef struct {
+	secretRef string
+	blobFile  string
+}
+
+func (s *Store) snapshotPlaintextProfiles() ([]migratedItem, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	unlock, err := s.lockShared()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
+	if err := s.loadIndexLocked(); err != nil {
+		return nil, err
+	}
+
+	items := make([]migratedItem, 0, len(s.index.Profiles))
+	clearItems := func() {
+		for i := range items {
+			clear(items[i].plain)
+		}
+	}
+
+	for _, p := range s.index.Profiles {
+		ciphertext, err := s.readBlobLocked(p.BlobFile)
+		if err != nil {
+			clearItems()
+			return nil, fmt.Errorf("profiles: migrate read blob %s: %w", p.ID, err)
+		}
+		key, err := s.backend.Get(p.SecretRef)
+		if err != nil {
+			clearItems()
+			return nil, fmt.Errorf("profiles: migrate fetch secret %s: %w", p.ID, err)
+		}
+		plain, err := decryptProfileBlob(SchemaVersion, p.ID, p.SecretRef, key, ciphertext)
+		clear(key)
+		if err != nil {
+			clearItems()
+			return nil, fmt.Errorf("profiles: migrate decrypt %s: %w", p.ID, err)
+		}
+		var cfg *config.Client
+		if p.ModeDefaults.AllowEmptySOCKS5 {
+			cfg, err = config.ParseClientJSONWithOptions(plain, false)
+		} else {
+			cfg, err = config.ParseClientJSON(plain)
+		}
+		if err != nil {
+			clear(plain)
+			clearItems()
+			return nil, classifyConfigError(err, nil)
+		}
+		if _, err := cfg.Servers(); err != nil {
+			clear(plain)
+			clearItems()
+			return nil, classifyConfigError(err, cfg)
+		}
+		metaCopy := p
+		metaCopy.ServerNames = slices.Clone(p.ServerNames)
+		items = append(items, migratedItem{
+			meta:  metaCopy,
+			plain: plain,
+		})
+	}
+	return items, nil
+}
+
+// MigrateFrom copies all profiles from src into s under s's store lock,
+// decrypting via src and re-encrypting with fresh keys in s's SecretBackend.
+// Exact profile IDs, names, timestamps, server metadata, and ModeDefaults are
+// preserved so active/selected profile IDs remain valid.
+//
+// Existing profiles already present in s are preserved; if an ID already exists
+// in s it is atomically updated to a new secret version. If any profile fails to
+// read, decrypt, validate, encrypt, store its secret, or commit profiles.json,
+// all newly written blobs and secrets in s are rolled back and src is never
+// mutated.
+func (s *Store) MigrateFrom(src *Store) error {
+	if s == nil {
+		return errors.New("profiles: nil destination store")
+	}
+	if src == nil || src == s {
+		return nil
+	}
+
+	items, err := src.snapshotPlaintextProfiles()
+	if err != nil {
+		return err
+	}
+	defer func() {
+		for i := range items {
+			clear(items[i].plain)
+		}
+	}()
+	if len(items) == 0 {
+		return nil
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	unlock, err := s.lockExclusive()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	if err := s.loadIndexLocked(); err != nil {
+		return err
+	}
+
+	next := s.cloneIndexLocked()
+	var written []secretBlobRef
+	var replaced []secretBlobRef
+	rollback := func() {
+		for _, w := range written {
+			_ = s.backend.Delete(w.secretRef)
+			s.removeBlobLocked(w.blobFile)
+		}
+	}
+
+	for _, item := range items {
+		existingIdx := -1
+		for i, p := range next.Profiles {
+			if p.ID == item.meta.ID {
+				existingIdx = i
+				break
+			}
+		}
+
+		ver := uint64(1)
+		if existingIdx >= 0 {
+			ver = next.Profiles[existingIdx].SecretVer + 1
+			if ver == 0 {
+				ver = 1
+			}
+		}
+		secretRef := formatSecretRef(item.meta.ID, ver)
+		blobFile := formatBlobFile(item.meta.ID, ver)
+
+		ciphertext, key, err := encryptProfileBlob(SchemaVersion, item.meta.ID, secretRef, item.plain)
+		if err != nil {
+			rollback()
+			return err
+		}
+		if err := s.writeBlobLocked(blobFile, ciphertext); err != nil {
+			clear(key)
+			rollback()
+			return err
+		}
+		err = s.backend.Set(secretRef, key)
+		clear(key)
+		if err != nil {
+			s.removeBlobLocked(blobFile)
+			rollback()
+			return fmt.Errorf("profiles: store secret: %w", err)
+		}
+		written = append(written, secretBlobRef{secretRef: secretRef, blobFile: blobFile})
+
+		migratedMeta := item.meta
+		migratedMeta.ServerNames = slices.Clone(item.meta.ServerNames)
+		migratedMeta.SecretRef = secretRef
+		migratedMeta.SecretVer = ver
+		migratedMeta.BlobFile = blobFile
+
+		if existingIdx >= 0 {
+			replaced = append(replaced, secretBlobRef{
+				secretRef: next.Profiles[existingIdx].SecretRef,
+				blobFile:  next.Profiles[existingIdx].BlobFile,
+			})
+			next.Profiles[existingIdx] = migratedMeta
+		} else {
+			next.Profiles = append(next.Profiles, migratedMeta)
+		}
+	}
+
+	next.Revision++
+	data, err := s.commitIndexLocked(next)
+	if err != nil {
+		rollback()
+		return err
+	}
+	s.index = next
+	if !s.inMemoryOnly {
+		s.lastIndexRaw = data
+	}
+
+	for _, old := range replaced {
+		_ = s.backend.Delete(old.secretRef)
+		s.removeBlobLocked(old.blobFile)
+	}
+	return nil
+}
+
+func findProfileMeta(profiles []ProfileMeta, id string) (ProfileMeta, bool) {
+	for _, p := range profiles {
+		if p.ID == id {
+			return p, true
+		}
+	}
+	return ProfileMeta{}, false
+}
+
 func (s *Store) loadIndexLocked() error {
+	if s.inMemoryOnly {
+		return nil
+	}
 	raw, err := os.ReadFile(s.IndexPath())
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			s.index = indexFile{SchemaVersion: SchemaVersion}
+			s.lastIndexRaw = nil
 			return nil
 		}
 		return fmt.Errorf("profiles: read index: %w", err)
+	}
+	if s.lastIndexRaw != nil && bytes.Equal(raw, s.lastIndexRaw) {
+		return nil
 	}
 	var idx indexFile
 	if err := json.Unmarshal(raw, &idx); err != nil {
@@ -431,12 +790,14 @@ func (s *Store) loadIndexLocked() error {
 		return fmt.Errorf("%w: got %d, want %d", ErrSchemaUnsupported, idx.SchemaVersion, SchemaVersion)
 	}
 	s.index = idx
+	s.lastIndexRaw = raw
 	return nil
 }
 
 func (s *Store) cloneIndexLocked() indexFile {
 	cp := indexFile{
 		SchemaVersion: SchemaVersion,
+		Revision:      s.index.Revision,
 		Profiles:      make([]ProfileMeta, len(s.index.Profiles)),
 	}
 	for i, p := range s.index.Profiles {
@@ -446,21 +807,24 @@ func (s *Store) cloneIndexLocked() indexFile {
 	return cp
 }
 
-func (s *Store) commitIndexLocked(next indexFile) error {
+func (s *Store) commitIndexLocked(next indexFile) ([]byte, error) {
 	data, err := json.MarshalIndent(next, "", "  ")
 	if err != nil {
-		return fmt.Errorf("profiles: encode index: %w", err)
+		return nil, fmt.Errorf("profiles: encode index: %w", err)
 	}
 	data = append(data, '\n')
 	if s.beforeIndexWrite != nil {
 		if err := s.beforeIndexWrite(s.IndexPath(), data); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	if s.inMemoryOnly {
-		return nil
+		return data, nil
 	}
-	return writeFileAtomic(s.IndexPath(), data, 0o600)
+	if err := writeFileAtomic(s.IndexPath(), data, 0o600); err != nil {
+		return nil, err
+	}
+	return data, nil
 }
 
 func (s *Store) writeBlobLocked(blobFile string, data []byte) error {

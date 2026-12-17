@@ -43,12 +43,19 @@ type Config struct {
 	// OnTraffic, if set, receives application payload byte deltas (tx, rx)
 	// forwarded through this HTTP proxy server.
 	OnTraffic func(tx, rx int64)
+	// ShouldBypass, if set, reports whether traffic to host (domain or IP
+	// literal) should bypass the protoM tunnel and dial directly.
+	ShouldBypass func(host string) bool
+	// DirectDial, if set, dials bypassed TCP connections directly without the
+	// protoM tunnel. If nil when ShouldBypass returns true, net.Dialer is used.
+	DirectDial func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
 // Server is a local HTTP/HTTPS proxy listener.
 type Server struct {
-	cfg Config
-	ln  net.Listener
+	cfg     Config
+	ln      net.Listener
+	closeCh chan struct{}
 
 	mu     sync.Mutex
 	closed bool
@@ -63,7 +70,11 @@ func New(cfg Config) *Server {
 	if cfg.MaxHeaderBytes <= 0 {
 		cfg.MaxHeaderBytes = defaultMaxHeaderBytes
 	}
-	return &Server{cfg: cfg, conns: make(map[net.Conn]struct{})}
+	return &Server{
+		cfg:     cfg,
+		closeCh: make(chan struct{}),
+		conns:   make(map[net.Conn]struct{}),
+	}
 }
 
 // Listen binds the configured address.
@@ -121,6 +132,7 @@ func (s *Server) Close() error {
 		return nil
 	}
 	s.closed = true
+	close(s.closeCh)
 	conns := make([]net.Conn, 0, len(s.conns))
 	for c := range s.conns {
 		conns = append(conns, c)
@@ -254,6 +266,25 @@ func (s *Server) handleConnect(conn net.Conn, br *bufio.Reader, target string) {
 		io.WriteString(conn, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 		return
 	}
+	if s.shouldBypass(addr.Host) {
+		direct, err := s.dialDirect(addr)
+		if err != nil {
+			writeHTTPError(conn, err)
+			return
+		}
+		if !s.trackConn(direct) {
+			direct.Close()
+			return
+		}
+		defer s.untrackAndClose(direct)
+
+		if _, err := io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+			return
+		}
+		conn.SetDeadline(time.Time{})
+		netx.Bridge(conn, br, s.wrapTunnelStream(&directStream{conn: direct, dying: s.closeCh}), nil)
+		return
+	}
 	if s.cfg.FirstDataWait > 0 {
 		if _, err := io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 			return
@@ -303,11 +334,76 @@ func (s *Server) handleConnect(conn net.Conn, br *bufio.Reader, target string) {
 }
 
 func (s *Server) wrapStream(st *mux.Stream) netx.TunnelStream {
+	return s.wrapTunnelStream(st)
+}
+
+func (s *Server) wrapTunnelStream(st netx.TunnelStream) netx.TunnelStream {
 	if s.cfg.OnTraffic == nil {
 		return st
 	}
 	return &netx.CountingStream{TunnelStream: st, OnTraffic: s.cfg.OnTraffic}
 }
+
+func (s *Server) shouldBypass(host string) bool {
+	return s.cfg.ShouldBypass != nil && host != "" && s.cfg.ShouldBypass(host)
+}
+
+func (s *Server) dialDirect(addr mux.Addr) (net.Conn, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), s.cfg.HandshakeTimeout)
+	defer cancel()
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-s.closeCh:
+			cancel()
+		case <-done:
+		}
+	}()
+	target := net.JoinHostPort(addr.Host, strconv.Itoa(int(addr.Port)))
+	if s.cfg.DirectDial != nil {
+		return s.cfg.DirectDial(ctx, "tcp", target)
+	}
+	d := net.Dialer{Timeout: s.cfg.HandshakeTimeout}
+	return d.DialContext(ctx, "tcp", target)
+}
+
+func (s *Server) trackConn(c net.Conn) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
+	s.conns[c] = struct{}{}
+	return true
+}
+
+func (s *Server) untrackAndClose(c net.Conn) {
+	s.mu.Lock()
+	delete(s.conns, c)
+	s.mu.Unlock()
+	_ = c.Close()
+}
+
+type directStream struct {
+	conn      net.Conn
+	dying     <-chan struct{}
+	halfClose bool
+}
+
+func (d *directStream) Read(p []byte) (int, error)  { return d.conn.Read(p) }
+func (d *directStream) Write(p []byte) (int, error) { return d.conn.Write(p) }
+func (d *directStream) Close() error {
+	if cw, ok := d.conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	if d.halfClose {
+		return nil
+	}
+	return d.conn.Close()
+}
+func (d *directStream) Reset()                     { _ = d.conn.Close() }
+func (d *directStream) ConnDying() <-chan struct{} { return d.dying }
 
 var baseSkipRequestHeaders = map[string]bool{
 	"Host":                true,
@@ -357,16 +453,32 @@ func (s *Server) handleHTTP(conn net.Conn, br *bufio.Reader, req *http.Request) 
 		io.WriteString(conn, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 		return
 	}
-	st, err := s.cfg.Dial(addr, nil)
-	if err != nil {
-		writeHTTPError(conn, err)
-		return
-	}
-	if err := st.WaitReady(); err != nil {
-		st.Reset()
-		logConnectError(err)
-		writeHTTPError(conn, err)
-		return
+	var wst netx.TunnelStream
+	if s.shouldBypass(addr.Host) {
+		direct, derr := s.dialDirect(addr)
+		if derr != nil {
+			writeHTTPError(conn, derr)
+			return
+		}
+		if !s.trackConn(direct) {
+			direct.Close()
+			return
+		}
+		defer s.untrackAndClose(direct)
+		wst = s.wrapTunnelStream(&directStream{conn: direct, dying: s.closeCh, halfClose: true})
+	} else {
+		st, err := s.cfg.Dial(addr, nil)
+		if err != nil {
+			writeHTTPError(conn, err)
+			return
+		}
+		if err := st.WaitReady(); err != nil {
+			st.Reset()
+			logConnectError(err)
+			writeHTTPError(conn, err)
+			return
+		}
+		wst = s.wrapStream(st)
 	}
 	conn.SetDeadline(time.Time{})
 
@@ -403,7 +515,6 @@ func (s *Server) handleHTTP(conn net.Conn, br *bufio.Reader, req *http.Request) 
 	req.Header.WriteSubset(&hdrBuf, skip)
 	hdrBuf.WriteString("\r\n")
 
-	wst := s.wrapStream(st)
 	if _, err := wst.Write(hdrBuf.Bytes()); err != nil {
 		wst.Reset()
 		return

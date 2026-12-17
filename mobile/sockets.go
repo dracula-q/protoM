@@ -208,6 +208,35 @@ func buildSocketHooks(bridge PlatformBridge, tracker *socketTracker) core.Socket
 			}
 			return nil, fmt.Errorf("mobile: no IP addresses resolved for host")
 		},
+
+		ResolveIPs: func(ctx context.Context, host string) ([]net.IP, error) {
+			trimmed := strings.TrimSpace(host)
+			if ip := net.ParseIP(trimmed); ip != nil {
+				return []net.IP{ip}, nil
+			}
+			if bridge != nil {
+				if ips := resolveHostAll(bridge, trimmed); len(ips) > 0 {
+					return ips, nil
+				}
+			}
+			addrs, err := net.DefaultResolver.LookupIPAddr(ctx, trimmed)
+			if err != nil {
+				return nil, err
+			}
+			var v4s, v6s []net.IP
+			for _, a := range addrs {
+				if v4 := a.IP.To4(); v4 != nil {
+					v4s = append(v4s, v4)
+				} else if len(a.IP) > 0 {
+					v6s = append(v6s, a.IP)
+				}
+			}
+			out := append(v4s, v6s...)
+			if len(out) == 0 {
+				return nil, fmt.Errorf("mobile: no IP addresses resolved for host")
+			}
+			return out, nil
+		},
 	}
 }
 

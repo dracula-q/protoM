@@ -3,6 +3,9 @@ package core
 import (
 	"context"
 	"fmt"
+	"net"
+	"net/netip"
+	"strings"
 	"sync"
 	"time"
 
@@ -53,6 +56,7 @@ func BuildClientConfig(link config.Link, cfg *config.Client, hooks SocketHooks, 
 		DialContext:    hooks.DialContext,
 		ListenUDP:      hooks.ListenUDP,
 		ResolveIP:      hooks.ResolveIP,
+		ResolveIPs:     hooks.ResolveIPs,
 	}
 }
 
@@ -143,6 +147,64 @@ func (r *Runtime) DirectUDPStats(index int) (tx, rx int64) {
 		return 0, 0
 	}
 	return r.udpTrackers[index].totals()
+}
+
+// ResetConnections resets pooled transport connections and backoff state across
+// all servers (for example after system wake from sleep or a network switch).
+func (r *Runtime) ResetConnections() {
+	if r == nil {
+		return
+	}
+	for _, tc := range r.Clients {
+		if tc != nil {
+			tc.ResetConnections()
+		}
+	}
+}
+
+// BypassIPs collects unique server/entry IP literals and currently resolved
+// remote transport IPs so a Kill Switch firewall can keep VPN servers reachable.
+func (r *Runtime) BypassIPs() []netip.Addr {
+	if r == nil {
+		return nil
+	}
+	seen := make(map[netip.Addr]struct{})
+	var out []netip.Addr
+	addIP := func(ip netip.Addr) {
+		if !ip.IsValid() {
+			return
+		}
+		ip = ip.Unmap()
+		if _, ok := seen[ip]; !ok {
+			seen[ip] = struct{}{}
+			out = append(out, ip)
+		}
+	}
+	addHostPort := func(hp string) {
+		host, _, err := net.SplitHostPort(hp)
+		if err != nil {
+			host = hp
+		}
+		host = strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(host), "["), "]")
+		if ip, err := netip.ParseAddr(host); err == nil {
+			addIP(ip)
+		}
+	}
+	for _, s := range r.Servers {
+		addHostPort(s.Server)
+		for _, via := range s.Via {
+			addHostPort(via)
+		}
+	}
+	for _, tc := range r.Clients {
+		if tc == nil {
+			continue
+		}
+		for _, ip := range tc.ResolvedRemoteIPs() {
+			addIP(ip)
+		}
+	}
+	return out
 }
 
 // Close closes the balancer, all transport clients, and any tracked UDP associations.

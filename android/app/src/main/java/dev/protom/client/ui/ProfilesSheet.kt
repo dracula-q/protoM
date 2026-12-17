@@ -36,11 +36,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import dev.protom.client.R
 import dev.protom.client.state.ClientUiState
 import dev.protom.client.state.ImportUiState
 import dev.protom.client.state.ProfileMetaUi
@@ -92,7 +94,7 @@ fun ProfilesSheet(
                 .navigationBarsPadding(),
         ) {
             PmSheetHeader(
-                title = "Profiles",
+                title = stringResource(R.string.profiles_title),
                 count = uiState.profiles.size,
                 gutter = gutter,
                 onClose = onDismiss,
@@ -105,7 +107,7 @@ fun ProfilesSheet(
                         .fillMaxWidth()
                         .padding(horizontal = gutter, vertical = PmSpace.s8),
                 ) {
-                    Text(text = "No profiles yet", style = PmType.Caption)
+                    Text(text = stringResource(R.string.profiles_empty), style = PmType.Caption)
                 }
             } else {
                 LazyColumn(
@@ -215,16 +217,16 @@ private fun ProfileRowItem(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = "Delete \"${profile.name}\"?",
+                    text = stringResource(R.string.profile_delete_confirm, profile.name),
                     style = PmType.Body,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
                 Spacer(modifier = Modifier.width(PmSpace.s3))
-                PmGhostButton(label = "Cancel", onClick = onCancelDelete)
+                PmGhostButton(label = stringResource(R.string.action_cancel), onClick = onCancelDelete)
                 Spacer(modifier = Modifier.width(PmSpace.s2))
-                PmDestructiveButton(label = "Delete", onClick = onConfirmDelete)
+                PmDestructiveButton(label = stringResource(R.string.action_delete), onClick = onConfirmDelete)
             }
         } else if (isRenaming) {
             Row(
@@ -257,8 +259,12 @@ private fun ProfileRowItem(
                     )
                 }
                 Spacer(modifier = Modifier.width(PmSpace.s2))
-                PmGhostButton(label = "Save", tint = PmColor.AccentBase, onClick = onCommitRename)
-                PmGhostButton(label = "Cancel", onClick = onCancelRename)
+                PmGhostButton(
+                    label = stringResource(R.string.action_save),
+                    tint = PmColor.AccentBase,
+                    onClick = onCommitRename,
+                )
+                PmGhostButton(label = stringResource(R.string.action_cancel), onClick = onCancelRename)
             }
         } else {
             Row(
@@ -286,11 +292,16 @@ private fun ProfileRowItem(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    val srvLabel = if (profile.serverCount == 1) "1 server" else "${profile.serverCount} servers"
-                    val metaText = if (isRunningThis) {
-                        "$srvLabel · ${profile.balanceMode} · Disconnect to delete"
+                    val srvLabel = serversLabel(profile.serverCount)
+                    val baseMeta = if (profile.subscriptionId.isNotEmpty()) {
+                        "$srvLabel · ${profile.balanceMode} · ${stringResource(R.string.profile_from_subscription)}"
                     } else {
                         "$srvLabel · ${profile.balanceMode}"
+                    }
+                    val metaText = if (isRunningThis) {
+                        "$baseMeta · ${stringResource(R.string.profile_disconnect_to_delete)}"
+                    } else {
+                        baseMeta
                     }
                     Text(
                         text = metaText,
@@ -322,11 +333,15 @@ private fun ProfileRowItem(
                     horizontalArrangement = Arrangement.spacedBy(PmSpace.s2),
                 ) {
                     if (!isActive) {
-                        PmGhostButton(label = "Set active", tint = PmColor.AccentBase, onClick = onTapRow)
+                        PmGhostButton(
+                            label = stringResource(R.string.action_set_active),
+                            tint = PmColor.AccentBase,
+                            onClick = onTapRow,
+                        )
                     }
-                    PmGhostButton(label = "Rename", onClick = onStartRename)
+                    PmGhostButton(label = stringResource(R.string.action_rename), onClick = onStartRename)
                     PmDestructiveButton(
-                        label = "Delete",
+                        label = stringResource(R.string.action_delete),
                         enabled = !isRunningThis,
                         onClick = onRequestDelete,
                     )
@@ -365,7 +380,7 @@ private fun ImportPanel(
             .fillMaxWidth()
             .padding(horizontal = gutter, vertical = PmSpace.s6),
     ) {
-        Text(text = "IMPORT", style = PmType.Overline, maxLines = 1)
+        Text(text = stringResource(R.string.import_overline), style = PmType.Overline, maxLines = 1)
         Spacer(modifier = Modifier.height(PmSpace.s3))
 
         // Write-only paste well: displays ONLY count + size summary, NEVER raw secrets.
@@ -380,7 +395,7 @@ private fun ImportPanel(
         ) {
             if (!importState.hasBuffer || importState.summary == null) {
                 Text(
-                    text = "Paste a protom:// link, several links (one per line), or client JSON",
+                    text = stringResource(R.string.import_placeholder),
                     style = PmType.Body.copy(color = PmColor.TextTertiary),
                 )
             } else {
@@ -393,8 +408,14 @@ private fun ImportPanel(
                         size = 6.dp,
                     )
                     Spacer(modifier = Modifier.width(PmSpace.s3))
+                    val summary = importState.summary
+                    val summaryLabel = if (summary.format == "json") {
+                        stringResource(R.string.import_client_json)
+                    } else {
+                        linksLabel(summary.count)
+                    }
                     Text(
-                        text = "${importState.summary.label} · ${importState.summary.sizeText} held in memory",
+                        text = stringResource(R.string.import_held_in_memory, summaryLabel, summary.sizeText),
                         style = PmType.Body,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
@@ -402,7 +423,7 @@ private fun ImportPanel(
                     )
                 }
                 PmGhostButton(
-                    label = "Clear",
+                    label = stringResource(R.string.action_clear),
                     onClick = onClear,
                     modifier = Modifier.align(Alignment.BottomEnd),
                 )
@@ -424,16 +445,15 @@ private fun ImportPanel(
                 PmStatusDot(kind = dot, size = 6.dp)
                 Spacer(modifier = Modifier.width(PmSpace.s3))
                 val lineText = when {
-                    valResult.valid -> {
-                        val sWord = if (valResult.serverCount == 1) "1 server" else "${valResult.serverCount} servers"
-                        "Valid · $sWord · ${valResult.balanceMode.ifEmpty { "site" }}"
-                    }
-                    importState.requiresExternalAck -> {
-                        "External listen address requires confirmation"
-                    }
+                    valResult.valid -> stringResource(
+                        R.string.import_valid,
+                        serversLabel(valResult.serverCount),
+                        valResult.balanceMode.ifEmpty { "site" },
+                    )
+                    importState.requiresExternalAck -> stringResource(R.string.import_needs_ack)
                     else -> {
                         val fieldSuffix = if (valResult.field.isNotEmpty()) " · ${valResult.field}" else ""
-                        "${valResult.message.ifEmpty { "Invalid profile" }}$fieldSuffix"
+                        "${valResult.message.ifEmpty { stringResource(R.string.import_invalid) }}$fieldSuffix"
                     }
                 }
                 val textColor = when {
@@ -463,14 +483,17 @@ private fun ImportPanel(
                 )
                 Spacer(modifier = Modifier.width(PmSpace.s2))
                 Text(
-                    text = "Allow listening on ${importState.externalListenAddress.ifEmpty { "external address" }} (reachable from your network)",
+                    text = stringResource(
+                        R.string.import_allow_external,
+                        importState.externalListenAddress.ifEmpty { stringResource(R.string.import_external_fallback) },
+                    ),
                     style = PmType.Caption.copy(color = PmColor.TextPrimary),
                     modifier = Modifier.weight(1f),
                 )
             }
             if (importState.externalWithoutAuth) {
                 Text(
-                    text = "No proxy auth: anyone on this network can use it.",
+                    text = stringResource(R.string.import_no_auth_warning),
                     style = PmType.Caption.copy(color = PmColor.StatusWarning),
                     modifier = Modifier.padding(start = PmSpace.s7, top = PmSpace.s1),
                 )
@@ -481,16 +504,16 @@ private fun ImportPanel(
         if (importState.hasBuffer && importState.pendingMemoryOnlyConfirm) {
             Spacer(modifier = Modifier.height(PmSpace.s4))
             Text(
-                text = "Secure storage unavailable. Profiles imported now are kept in memory only and lost on exit.",
+                text = stringResource(R.string.import_memory_only_warning),
                 style = PmType.Caption.copy(color = PmColor.StatusWarning),
             )
             Spacer(modifier = Modifier.height(PmSpace.s3))
             Row(horizontalArrangement = Arrangement.spacedBy(PmSpace.s3)) {
                 PmOutlineButton(
-                    label = "Keep in memory only",
+                    label = stringResource(R.string.import_keep_in_memory),
                     onClick = onConfirmMemoryOnly,
                 )
-                PmGhostButton(label = "Cancel", onClick = onClear)
+                PmGhostButton(label = stringResource(R.string.action_cancel), onClick = onClear)
             }
         }
 
@@ -500,12 +523,12 @@ private fun ImportPanel(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            PmOutlineButton(label = "Paste", onClick = onPasteFromClipboard)
+            PmOutlineButton(label = stringResource(R.string.action_paste), onClick = onPasteFromClipboard)
             Spacer(modifier = Modifier.width(PmSpace.s2))
-            PmGhostButton(label = "Open file…", onClick = onOpenFile)
+            PmGhostButton(label = stringResource(R.string.action_open_file), onClick = onOpenFile)
             Spacer(modifier = Modifier.weight(1f))
             PmSmallPrimaryButton(
-                label = if (importState.importing) "Importing…" else "Import",
+                label = stringResource(if (importState.importing) R.string.action_importing else R.string.action_import),
                 enabled = importState.canImport && !importState.pendingMemoryOnlyConfirm,
                 onClick = onCommitImport,
             )

@@ -104,7 +104,7 @@ func (e *Engine) Probe(ctx context.Context, cfg *config.Client, serverIndex int,
 	var sessID uint64
 	if e.active != nil {
 		sessID = e.active.id
-		if cfg == nil && e.active.runtime != nil {
+		if cfg == nil && e.active.published && e.active.runtime != nil {
 			cfg = e.active.runtime.Config
 		}
 	}
@@ -124,7 +124,7 @@ func (e *Engine) Diagnose(ctx context.Context, cfg *config.Client, serverIndex i
 	var sessID uint64
 	if e.active != nil {
 		sessID = e.active.id
-		if cfg == nil && e.active.runtime != nil {
+		if cfg == nil && e.active.published && e.active.runtime != nil {
 			cfg = e.active.runtime.Config
 		}
 	}

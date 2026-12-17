@@ -4,8 +4,10 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
@@ -15,15 +17,22 @@ import android.net.VpnService
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
+import android.os.ParcelFileDescriptor
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
 import dev.protom.client.MainActivity
 import dev.protom.client.R
 import dev.protom.client.crypto.KeystoreSecretBridge
+import dev.protom.client.state.BootPreferences
 import dev.protom.client.state.Formatters
 import dev.protom.client.state.LifecycleEventUi
+import dev.protom.client.state.LocaleHelper
 import dev.protom.client.state.MobileJsonParser
 import dev.protom.client.state.SessionState
+import dev.protom.client.state.SplitTunnelUi
+import dev.protom.client.state.SubscriptionSyncWorker
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -31,8 +40,11 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import mobile.Controller
@@ -45,12 +57,13 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Android VpnService owning the Android TUN interface, socket protection,
- * physical-network DNS resolution, foreground notification, and network-change
- * monitoring for protoM.
+ * Android VpnService owning the Android TUN interface, per-app split tunneling,
+ * fail-closed Kill Switch blocking interface, socket protection, physical-network
+ * DNS resolution, foreground notification, network-change monitoring, and
+ * Doze/sleep wake-up recovery for protoM.
  *
  * Go (`mobile.Controller`) owns the session state machine, gVisor netstack,
- * and protocol transport.
+ * settings/subscriptions stores, and protocol transport.
  */
 class ProtomVpnService : VpnService() {
 
@@ -67,16 +80,27 @@ class ProtomVpnService : VpnService() {
 
     private val activePhysicalNetwork = AtomicReference<Network?>(null)
     private val callbackRegistered = AtomicBoolean(false)
+    private val powerReceiverRegistered = AtomicBoolean(false)
     private val stopping = AtomicBoolean(false)
+    private val startCoordinator = VpnStartCoordinator()
+    private val killSwitchManager = KillSwitchStateMachine()
+
+    @Volatile
+    private var lastStartedProfileId: String? = null
 
     private var notifTickerJob: Job? = null
+    private var subscriptionSyncWorker: SubscriptionSyncWorker? = null
     private var connectivityManager: ConnectivityManager? = null
+    private var powerManager: PowerManager? = null
 
     private val _events = MutableSharedFlow<LifecycleEventUi>(extraBufferCapacity = 32)
     val events: SharedFlow<LifecycleEventUi> = _events.asSharedFlow()
 
     private val _startErrors = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val startErrors: SharedFlow<String> = _startErrors.asSharedFlow()
+
+    private val _killSwitchActive = MutableStateFlow(false)
+    val killSwitchActive: StateFlow<Boolean> = _killSwitchActive.asStateFlow()
 
     private val platformBridge = object : PlatformBridge {
         override fun protectFD(fd: Int): Boolean {
@@ -115,6 +139,30 @@ class ProtomVpnService : VpnService() {
     private val eventListener = EventListener { eventJSON ->
         if (eventJSON.isNullOrEmpty()) return@EventListener
         val parsed = MobileJsonParser.parseEvent(eventJSON) ?: return@EventListener
+        if (parsed.state == SessionState.FAILED && parsed.killSwitchActive) {
+            serviceScope.launch {
+                val engaged = engageKillSwitchBlocking()
+                val confirmedEvent = if (engaged) {
+                    parsed
+                } else {
+                    val ksErr = killSwitchManager.lastError
+                    val combinedErr = listOfNotNull(
+                        parsed.error.takeIf { it.isNotBlank() },
+                        ksErr?.takeIf { it.isNotBlank() },
+                    ).joinToString("; ")
+                    parsed.copy(killSwitchActive = false, error = combinedErr)
+                }
+                _events.tryEmit(confirmedEvent)
+            }
+            return@EventListener
+        }
+        if ((parsed.state == SessionState.RUNNING && !parsed.killSwitchActive) || parsed.state == SessionState.IDLE) {
+            _killSwitchActive.value = false
+        }
+        updateQuickSettingsTile(
+            sessionState = parsed.state,
+            killSwitchActive = killSwitchManager.isActive && _killSwitchActive.value,
+        )
         _events.tryEmit(parsed)
     }
 
@@ -134,11 +182,34 @@ class ProtomVpnService : VpnService() {
         }
     }
 
+    private val powerReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val action = intent?.action ?: return
+            when (action) {
+                PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED -> {
+                    val idle = powerManager?.isDeviceIdleMode ?: false
+                    if (!idle) {
+                        serviceScope.launch {
+                            runCatching { controller?.notifyPowerResume() }
+                        }
+                    }
+                }
+                Intent.ACTION_SCREEN_ON -> {
+                    serviceScope.launch {
+                        runCatching { controller?.notifyPowerResume() }
+                    }
+                }
+            }
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         connectivityManager = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager
         ensureNotificationChannel()
         ensureController()
+        startSubscriptionSyncWorker()
     }
 
     override fun onBind(intent: Intent?): IBinder? {
@@ -153,11 +224,23 @@ class ProtomVpnService : VpnService() {
             ACTION_STOP -> {
                 stopSession(userRequested = true)
             }
+            ACTION_DISENGAGE_KILL_SWITCH -> {
+                disengageKillSwitch()
+            }
+            ACTION_RECONNECT -> {
+                startWithResolvedProfile(intent.getStringExtra(EXTRA_PROFILE_ID))
+            }
             ACTION_START -> {
                 val profileId = intent.getStringExtra(EXTRA_PROFILE_ID)
                 if (!profileId.isNullOrBlank()) {
                     startVpnSession(profileId)
+                } else {
+                    startWithResolvedProfile(null)
                 }
+            }
+            null, SERVICE_INTERFACE -> {
+                // System Always-on VPN start intent (no custom action or SERVICE_INTERFACE).
+                startWithResolvedProfile(null)
             }
         }
         // Explicitly forbid Android from auto-restarting after stop or revoke.
@@ -172,7 +255,14 @@ class ProtomVpnService : VpnService() {
     override fun onDestroy() {
         notifTickerJob?.cancel()
         notifTickerJob = null
+        subscriptionSyncWorker?.stop()
+        subscriptionSyncWorker = null
+        unregisterPowerReceiver()
         unregisterPhysicalNetworkCallback()
+        killSwitchManager.disengage()
+        _killSwitchActive.value = false
+        VpnTileRuntimeState.update(null)
+        ProtomTileService.requestRefresh(this)
         synchronized(controllerLock) {
             runCatching { controller?.stop() }
             runCatching { controller?.close() }
@@ -201,52 +291,138 @@ class ProtomVpnService : VpnService() {
         }
     }
 
+    private fun startWithResolvedProfile(explicitProfileId: String?) {
+        serviceScope.launch {
+            val ctrl = ensureController()
+            val settings = runCatching { MobileJsonParser.parseSettings(ctrl.getSettingsJSON()) }.getOrNull()
+            val profiles = runCatching { MobileJsonParser.parseProfiles(ctrl.listProfiles()) }.getOrDefault(emptyList())
+            val availableIds = profiles.map { it.id }
+            val resolved = BootAutoConnectDecider.resolveAlwaysOnProfileId(
+                intentProfileId = explicitProfileId ?: lastStartedProfileId,
+                persistedSelectedProfileId = settings?.selectedProfileId,
+                bootPrefsProfileId = BootPreferences.getSelectedProfileId(this@ProtomVpnService),
+                availableProfileIds = availableIds,
+            )
+            if (resolved != null) {
+                startVpnSession(resolved)
+            } else {
+                val ctx = localizedContext()
+                _startErrors.tryEmit(ctx.getString(R.string.notif_text_always_on_no_profile))
+            }
+        }
+    }
+
     fun startVpnSession(profileId: String) {
         serviceScope.launch {
-            stopping.set(false)
             val ctrl = ensureController()
+            val settings = runCatching { MobileJsonParser.parseSettings(ctrl.getSettingsJSON()) }
+                .getOrDefault(dev.protom.client.state.SettingsUi())
+            lastStartedProfileId = profileId
 
-            startForegroundWithNotification(
-                title = "protoM · Connecting…",
-                text = "TX 0 B · RX 0 B",
-            )
-            registerPhysicalNetworkCallback()
-
-            val result = runCatching {
-                TunFdOwnership.handoffAndStart(
-                    establish = {
-                        val pfd = buildVpnInterface()
-                        pfd?.let { ParcelTunDescriptor(it) }
-                    },
-                    startWithDetachedFd = { fd ->
-                        ctrl.startVPN(
-                            profileId,
-                            fd,
-                            DEFAULT_MTU,
-                            TUN_IPV4_CIDR,
-                            TUN_DNS_ADDR,
-                            IPV6_POLICY_BLOCK,
-                        )
-                    },
-                )
-            }
-
-            result.fold(
-                onSuccess = { handoff ->
-                    when (handoff) {
-                        TunHandoffResult.EstablishNull -> {
-                            _startErrors.tryEmit("VPN establish returned null")
-                            stopSession(userRequested = false)
-                        }
-                        is TunHandoffResult.Started -> {
-                            startNotificationTicker()
-                        }
+            val outcome = startCoordinator.tryStart(
+                isStopping = { stopping.get() },
+                currentState = {
+                    val snapJson = runCatching { ctrl.snapshotJSON() }.getOrNull()
+                    if (snapJson != null) {
+                        MobileJsonParser.parseSnapshot(snapJson).state
+                    } else {
+                        SessionState.IDLE
                     }
                 },
-                onFailure = { err ->
-                    _startErrors.tryEmit(Formatters.sanitizeText(err.message ?: "Failed to start VPN"))
-                    stopSession(userRequested = false)
+                onBeforeEstablish = {
+                    val ksStillActive = killSwitchManager.isActive
+                    updateQuickSettingsTile(
+                        sessionState = SessionState.STARTING,
+                        killSwitchActive = ksStillActive,
+                        profileId = profileId,
+                    )
+                    val ctx = localizedContext()
+                    startForegroundWithNotification(
+                        title = ctx.getString(R.string.notif_title_connecting),
+                        text = ctx.getString(R.string.notif_text_starting),
+                        killSwitchMode = ksStillActive,
+                    )
+                    registerPhysicalNetworkCallback()
+                    // Keep any held fail-closed Kill Switch blocking TUN open until the
+                    // replacement VPN interface is established and started, preventing an
+                    // unprotected gap if establish() fails or is slow.
                 },
+                establish = {
+                    val pfd = buildVpnInterface(settings.splitTunnel)
+                    pfd?.let { ParcelTunDescriptor(it) }
+                },
+                startWithDetachedFd = { fd ->
+                    ctrl.startVPN(
+                        profileId,
+                        fd,
+                        DEFAULT_MTU,
+                        TUN_IPV4_CIDR,
+                        TUN_DNS_ADDR,
+                        IPV6_POLICY_BLOCK,
+                    )
+                },
+            )
+
+            when (outcome) {
+                is VpnStartOutcome.Started -> {
+                    // Close the old blocking TUN descriptor only after the real VPN TUN is running.
+                    if (killSwitchManager.isActive) {
+                        killSwitchManager.disengage()
+                    }
+                    _killSwitchActive.value = false
+                    registerPowerReceiver()
+                    startNotificationTicker()
+                    updateQuickSettingsTile(
+                        sessionState = SessionState.RUNNING,
+                        killSwitchActive = false,
+                        profileId = profileId,
+                    )
+                }
+                is VpnStartOutcome.Busy -> {
+                    // Preserve any active session's TUN, foreground service, and state.
+                    _startErrors.tryEmit(outcome.reason)
+                }
+                VpnStartOutcome.Cancelled -> Unit
+                VpnStartOutcome.EstablishNull -> {
+                    _startErrors.tryEmit("VPN establish returned null")
+                    if (settings.killSwitch) {
+                        engageKillSwitchBlocking(forceReestablish = false)
+                    } else {
+                        stopSession(userRequested = false)
+                    }
+                }
+                is VpnStartOutcome.Failed -> {
+                    _startErrors.tryEmit(Formatters.sanitizeText(outcome.error.message ?: "Failed to start VPN"))
+                    if (!outcome.isBusy) {
+                        if (settings.killSwitch) {
+                            engageKillSwitchBlocking(forceReestablish = true)
+                        } else {
+                            stopSession(userRequested = false)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun disengageKillSwitch() {
+        serviceScope.launch {
+            killSwitchManager.disengage()
+            _killSwitchActive.value = false
+            runCatching { controller?.disengageKillSwitch() }
+            val snap = runCatching {
+                controller?.snapshotJSON()?.let { MobileJsonParser.parseSnapshot(it) }
+            }.getOrNull()
+            if (snap == null || snap.state == SessionState.IDLE || snap.state == SessionState.FAILED) {
+                unregisterPowerReceiver()
+                unregisterPhysicalNetworkCallback()
+                runCatching {
+                    ServiceCompat.stopForeground(this@ProtomVpnService, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                }
+            }
+            updateQuickSettingsTile(
+                sessionState = snap?.state ?: SessionState.IDLE,
+                killSwitchActive = false,
             )
         }
     }
@@ -257,16 +433,96 @@ class ProtomVpnService : VpnService() {
         }
         notifTickerJob?.cancel()
         notifTickerJob = null
+        unregisterPowerReceiver()
         unregisterPhysicalNetworkCallback()
+        killSwitchManager.disengage()
+        _killSwitchActive.value = false
 
         serviceScope.launch {
-            runCatching { controller?.stop() }
-            ServiceCompat.stopForeground(this@ProtomVpnService, ServiceCompat.STOP_FOREGROUND_REMOVE)
-            if (userRequested) {
-                stopSelf()
+            try {
+                runCatching { controller?.stop() }
+                runCatching { controller?.disengageKillSwitch() }
+                runCatching {
+                    ServiceCompat.stopForeground(this@ProtomVpnService, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                }
+                if (userRequested) {
+                    stopSelf()
+                }
+            } finally {
+                stopping.set(false)
+                updateQuickSettingsTile(
+                    sessionState = SessionState.IDLE,
+                    killSwitchActive = false,
+                )
             }
-            stopping.set(false)
         }
+    }
+
+    private fun engageKillSwitchBlocking(forceReestablish: Boolean = false): Boolean {
+        notifTickerJob?.cancel()
+        notifTickerJob = null
+        unregisterPowerReceiver()
+        val establishBlocking: () -> TunDescriptor? = {
+            buildBlockingKillSwitchInterface()?.let { ParcelTunDescriptor(it) }
+        }
+        val engaged = if (forceReestablish) {
+            killSwitchManager.reengage(establishBlocking)
+        } else {
+            killSwitchManager.engage(establishBlocking)
+        }
+        if (engaged) {
+            _killSwitchActive.value = true
+            updateQuickSettingsTile(
+                sessionState = SessionState.FAILED,
+                killSwitchActive = true,
+            )
+            val ctx = localizedContext()
+            startForegroundWithNotification(
+                title = ctx.getString(R.string.notif_title_kill_switch),
+                text = ctx.getString(R.string.notif_text_kill_switch),
+                killSwitchMode = true,
+            )
+            return true
+        }
+
+        // Failed to establish a blocking VPN interface: never report active Kill Switch.
+        _killSwitchActive.value = false
+        val errMsg = killSwitchManager.lastError ?: "Failed to establish blocking Kill Switch VPN"
+        runCatching { controller?.reportKillSwitchFailure(errMsg) }
+        runCatching {
+            ServiceCompat.stopForeground(this@ProtomVpnService, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        }
+        updateQuickSettingsTile(
+            sessionState = SessionState.FAILED,
+            killSwitchActive = false,
+        )
+        _startErrors.tryEmit(errMsg)
+        return false
+    }
+
+    private fun updateQuickSettingsTile(
+        sessionState: SessionState,
+        killSwitchActive: Boolean,
+        profileId: String? = null,
+    ) {
+        val snap = runCatching {
+            controller?.snapshotJSON()?.let { MobileJsonParser.parseSnapshot(it) }
+        }.getOrNull()
+        val resolvedId = profileId?.takeIf { it.isNotBlank() }
+            ?: snap?.profileId?.takeIf { it.isNotBlank() }
+            ?: lastStartedProfileId?.takeIf { it.isNotBlank() }
+            ?: BootPreferences.getSelectedProfileId(this)
+        val resolvedName = snap?.profileName?.takeIf { it.isNotBlank() }
+            ?: BootPreferences.getSelectedProfileName(this)
+        VpnTileRuntimeState.update(
+            QsTileSnapshot(
+                sessionState = sessionState,
+                killSwitchActive = killSwitchActive,
+                profileId = resolvedId,
+                profileName = resolvedName,
+            )
+        )
+        ProtomTileService.requestRefresh(this)
     }
 
     private fun ensureController(): Controller {
@@ -281,7 +537,24 @@ class ProtomVpnService : VpnService() {
         }
     }
 
-    private fun buildVpnInterface(): android.os.ParcelFileDescriptor? {
+    private fun startSubscriptionSyncWorker() {
+        subscriptionSyncWorker?.stop()
+        val worker = SubscriptionSyncWorker(
+            scope = serviceScope,
+            listSubscriptions = {
+                val raw = controller?.listSubscriptionsJSON() ?: "[]"
+                MobileJsonParser.parseSubscriptions(raw)
+            },
+            syncSubscription = { id ->
+                val raw = controller?.updateSubscriptionJSON(id) ?: """{"ok":false}"""
+                MobileJsonParser.parseSubscriptionOpResult(raw)
+            },
+        )
+        subscriptionSyncWorker = worker
+        worker.start()
+    }
+
+    private fun buildVpnInterface(splitTunnel: SplitTunnelUi): ParcelFileDescriptor? {
         val builder = Builder()
             .setSession("protoM")
             .setMtu(DEFAULT_MTU)
@@ -291,7 +564,21 @@ class ProtomVpnService : VpnService() {
             .addRoute("::", 0)
             .addDnsServer(TUN_DNS_ADDR)
 
-        runCatching { builder.addDisallowedApplication(packageName) }
+        val filterTarget = object : VpnAppFilterTarget {
+            override fun addAllowedApplication(packageName: String) {
+                builder.addAllowedApplication(packageName)
+            }
+
+            override fun addDisallowedApplication(packageName: String) {
+                builder.addDisallowedApplication(packageName)
+            }
+        }
+        SplitTunnelBuilderHelper.applyPerAppRules(
+            target = filterTarget,
+            ownPackageName = packageName,
+            splitTunnel = splitTunnel,
+        )
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             builder.setMetered(false)
         }
@@ -299,6 +586,24 @@ class ProtomVpnService : VpnService() {
             builder.setUnderlyingNetworks(arrayOf(net))
         }
         return builder.establish()
+    }
+
+    /**
+     * Builds a fail-closed blocking TUN interface that routes all IPv4 and IPv6
+     * traffic into an unread blackhole descriptor while disallowing protoM itself
+     * so reconnect attempts can still reach remote servers.
+     */
+    private fun buildBlockingKillSwitchInterface(): ParcelFileDescriptor? {
+        val builder = Builder()
+            .setSession("protoM Kill Switch")
+            .setMtu(DEFAULT_MTU)
+            .addAddress(TUN_IPV4_ADDR, TUN_IPV4_PREFIX)
+            .addRoute("0.0.0.0", 0)
+            .addRoute("::", 0)
+            .addDnsServer(TUN_DNS_ADDR)
+            .setBlocking(false)
+        runCatching { builder.addDisallowedApplication(packageName) }
+        return runCatching { builder.establish() }.getOrNull()
     }
 
     private fun registerPhysicalNetworkCallback() {
@@ -322,6 +627,29 @@ class ProtomVpnService : VpnService() {
         activePhysicalNetwork.set(null)
     }
 
+    private fun registerPowerReceiver() {
+        if (!powerReceiverRegistered.compareAndSet(false, true)) return
+        val filter = IntentFilter().apply {
+            addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
+            addAction(Intent.ACTION_SCREEN_ON)
+        }
+        runCatching {
+            ContextCompat.registerReceiver(
+                this,
+                powerReceiver,
+                filter,
+                ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+        }.onFailure {
+            powerReceiverRegistered.set(false)
+        }
+    }
+
+    private fun unregisterPowerReceiver() {
+        if (!powerReceiverRegistered.compareAndSet(true, false)) return
+        runCatching { unregisterReceiver(powerReceiver) }
+    }
+
     private fun updateUnderlyingNetwork(network: Network) {
         runCatching { setUnderlyingNetworks(arrayOf(network)) }
     }
@@ -337,24 +665,26 @@ class ProtomVpnService : VpnService() {
                     if (snap.state == SessionState.IDLE || snap.state == SessionState.FAILED) {
                         break
                     }
+                    val ctx = localizedContext()
                     val title = when (snap.state) {
-                        SessionState.RUNNING -> "protoM · Connected"
-                        SessionState.STARTING -> "protoM · Connecting…"
-                        SessionState.STOPPING -> "protoM · Disconnecting…"
-                        else -> "protoM"
+                        SessionState.RUNNING -> ctx.getString(R.string.notif_title_connected)
+                        SessionState.STARTING -> ctx.getString(R.string.notif_title_connecting)
+                        SessionState.STOPPING -> ctx.getString(R.string.notif_title_disconnecting)
+                        else -> ctx.getString(R.string.app_name)
                     }
                     // Never include hostnames, keys, or links in notification text.
                     val tx = Formatters.formatBytesInline(snap.counters.payloadTxBytes)
                     val rx = Formatters.formatBytesInline(snap.counters.payloadRxBytes)
-                    nm.notify(NOTIFICATION_ID, buildNotification(title, "TX $tx · RX $rx"))
+                    val text = ctx.getString(R.string.notif_text_traffic, tx, rx)
+                    nm.notify(NOTIFICATION_ID, buildNotification(title, text, killSwitchMode = false))
                 }
                 delay(1_000L)
             }
         }
     }
 
-    private fun startForegroundWithNotification(title: String, text: String) {
-        val notification = buildNotification(title, text)
+    private fun startForegroundWithNotification(title: String, text: String, killSwitchMode: Boolean) {
+        val notification = buildNotification(title, text, killSwitchMode)
         val serviceType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
         } else {
@@ -363,7 +693,8 @@ class ProtomVpnService : VpnService() {
         ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, serviceType)
     }
 
-    private fun buildNotification(title: String, text: String): Notification {
+    private fun buildNotification(title: String, text: String, killSwitchMode: Boolean): Notification {
+        val ctx = localizedContext()
         val openIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
@@ -374,17 +705,7 @@ class ProtomVpnService : VpnService() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
-        val stopIntent = Intent(this, ProtomVpnService::class.java).apply {
-            action = ACTION_STOP
-        }
-        val stopPi = PendingIntent.getService(
-            this,
-            1,
-            stopIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-
-        return NotificationCompat.Builder(this, CHANNEL_ID)
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_protom)
             .setContentTitle(title)
             .setContentText(text)
@@ -393,22 +714,58 @@ class ProtomVpnService : VpnService() {
             .setSilent(true)
             .setColor(0xFF0A0A0A.toInt())
             .setContentIntent(contentPi)
-            .addAction(0, "Disconnect", stopPi)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
-            .build()
+            .setPriority(if (killSwitchMode) NotificationCompat.PRIORITY_HIGH else NotificationCompat.PRIORITY_LOW)
+
+        if (killSwitchMode) {
+            val disengageIntent = Intent(this, ProtomVpnService::class.java).apply {
+                action = ACTION_DISENGAGE_KILL_SWITCH
+            }
+            val disengagePi = PendingIntent.getService(
+                this,
+                2,
+                disengageIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            val reconnectIntent = Intent(this, ProtomVpnService::class.java).apply {
+                action = ACTION_RECONNECT
+                lastStartedProfileId?.let { putExtra(EXTRA_PROFILE_ID, it) }
+            }
+            val reconnectPi = PendingIntent.getService(
+                this,
+                3,
+                reconnectIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            builder.addAction(0, ctx.getString(R.string.notif_action_reconnect), reconnectPi)
+            builder.addAction(0, ctx.getString(R.string.notif_action_disengage), disengagePi)
+        } else {
+            val stopIntent = Intent(this, ProtomVpnService::class.java).apply {
+                action = ACTION_STOP
+            }
+            val stopPi = PendingIntent.getService(
+                this,
+                1,
+                stopIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            builder.addAction(0, ctx.getString(R.string.notif_action_disconnect), stopPi)
+        }
+
+        return builder.build()
     }
 
     private fun ensureNotificationChannel() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
         val existing = nm.getNotificationChannel(CHANNEL_ID)
         if (existing != null) return
+        val ctx = localizedContext()
         val channel = NotificationChannel(
             CHANNEL_ID,
-            getString(R.string.vpn_channel_name),
+            ctx.getString(R.string.vpn_channel_name),
             NotificationManager.IMPORTANCE_LOW,
         ).apply {
-            description = getString(R.string.vpn_channel_description)
+            description = ctx.getString(R.string.vpn_channel_description)
             setShowBadge(false)
             enableLights(false)
             enableVibration(false)
@@ -416,9 +773,14 @@ class ProtomVpnService : VpnService() {
         nm.createNotificationChannel(channel)
     }
 
+    private fun localizedContext(): Context =
+        LocaleHelper.wrapContext(this, BootPreferences.getLanguage(this))
+
     companion object {
         const val ACTION_START = "dev.protom.client.action.START_VPN"
         const val ACTION_STOP = "dev.protom.client.action.STOP_VPN"
+        const val ACTION_RECONNECT = "dev.protom.client.action.RECONNECT_VPN"
+        const val ACTION_DISENGAGE_KILL_SWITCH = "dev.protom.client.action.DISENGAGE_KILL_SWITCH"
         const val EXTRA_PROFILE_ID = "profile_id"
 
         const val CHANNEL_ID = "protom_vpn"

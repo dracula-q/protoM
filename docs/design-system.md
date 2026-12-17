@@ -1,6 +1,6 @@
 # protoM client: design system
 
-Version 1.0. Applies to the desktop client (`internal/gui`, Go Gio, Linux amd64 and Windows amd64) and the Android client (`android/`, Kotlin Jetpack Compose). Exact values live in [design-tokens.json](design-tokens.json). If this document and the JSON disagree, the JSON wins. Functional requirements come from [CLIENT_DEVELOPMENT.md](../CLIENT_DEVELOPMENT.md).
+Version 1.0. Applies to the desktop client (`internal/gui`, Go Gio, Linux amd64 and Windows amd64) and the Android client (`android/`, Kotlin Jetpack Compose). Exact values live in [design-tokens.json](design-tokens.json). If this document and the JSON disagree, the JSON wins. Client architecture and usage live in [clients.md](clients.md).
 
 ## 0. Direction
 

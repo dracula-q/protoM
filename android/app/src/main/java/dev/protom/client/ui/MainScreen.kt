@@ -31,16 +31,22 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import dev.protom.client.R
 import dev.protom.client.state.ActiveSheet
 import dev.protom.client.state.BannerAction
+import dev.protom.client.state.BannerTone
 import dev.protom.client.state.ClientUiState
 import dev.protom.client.state.Formatters
 import dev.protom.client.state.ServerHealth
@@ -55,8 +61,11 @@ fun MainScreen(
     onRetryStorage: () -> Unit,
     onHealthDotLongPress: (String) -> Unit,
     modifier: Modifier = Modifier,
+    onDisengageKillSwitch: () -> Unit = {},
+    onOpenUpdates: () -> Unit = {},
 ) {
     val view = LocalView.current
+    val killSwitchActive = uiState.killSwitchActive || uiState.snapshot.killSwitchActive
 
     // Tactile haptic confirmation on connected / rejection on failure only (§4.1).
     LaunchedEffect(uiState.snapshot.state) {
@@ -102,18 +111,42 @@ fun MainScreen(
                             uiState = uiState,
                             isNarrow = isNarrow,
                             gutter = gutter,
+                            killSwitchActive = killSwitchActive,
                             onOpenSheet = onOpenSheet,
                             onHealthDotLongPress = onHealthDotLongPress,
                         )
                         PmHairlineDivider()
 
-                        if (uiState.banner != null) {
-                            PmBanner(
-                                banner = uiState.banner,
+                        // Contextual banners only when relevant (§5.1): Kill Switch first.
+                        if (killSwitchActive) {
+                            PmBannerRow(
+                                message = stringResource(R.string.banner_kill_switch_active),
+                                tone = BannerTone.DANGER,
+                                actionLabel = stringResource(R.string.action_disengage),
+                                onAction = onDisengageKillSwitch,
+                            )
+                        }
+
+                        val banner = uiState.banner
+                        if (banner != null &&
+                            banner.actionType != BannerAction.DISENGAGE_KILL_SWITCH &&
+                            banner.actionType != BannerAction.OPEN_UPDATES
+                        ) {
+                            val isStorage = banner.actionType == BannerAction.RETRY_STORAGE
+                            PmBannerRow(
+                                message = if (isStorage) {
+                                    stringResource(R.string.banner_storage_unavailable)
+                                } else {
+                                    banner.message
+                                },
+                                tone = banner.tone,
+                                actionLabel = if (isStorage) {
+                                    stringResource(R.string.action_retry)
+                                } else {
+                                    banner.actionLabel
+                                },
                                 onAction = {
-                                    if (uiState.banner.actionType == BannerAction.RETRY_STORAGE) {
-                                        onRetryStorage()
-                                    }
+                                    if (isStorage) onRetryStorage()
                                 },
                             )
                         }
@@ -122,8 +155,10 @@ fun MainScreen(
                             uiState = uiState,
                             gutter = gutter,
                             compact = isCompactHeight,
+                            killSwitchActive = killSwitchActive,
                             onConnectKeyClick = onConnectKeyClick,
                             onOpenProfiles = { onOpenSheet(ActiveSheet.PROFILES) },
+                            onOpenUpdates = onOpenUpdates,
                         )
                     }
 
@@ -131,6 +166,7 @@ fun MainScreen(
                         TelemetryStrip(
                             uiState = uiState,
                             gutter = gutter,
+                            killSwitchActive = killSwitchActive,
                             onOpenDiagnostics = { onOpenSheet(ActiveSheet.DIAGNOSTICS) },
                         )
                     }
@@ -155,19 +191,29 @@ private fun TopBar(
     uiState: ClientUiState,
     isNarrow: Boolean,
     gutter: Dp,
+    killSwitchActive: Boolean,
     onOpenSheet: (ActiveSheet) -> Unit,
     onHealthDotLongPress: (String) -> Unit,
 ) {
     val healthKind = when {
+        killSwitchActive -> DotKind.DANGER
         uiState.snapshot.state == SessionState.FAILED -> DotKind.DANGER
         uiState.snapshot.inMemoryOnly -> DotKind.WARNING
         else -> DotKind.OK
     }
-    val healthSummary = when (healthKind) {
-        DotKind.DANGER -> "Session error · ${uiState.snapshot.lastError.ifEmpty { "check diagnostics" }}"
-        DotKind.WARNING -> "Secure storage unavailable · memory-only mode"
-        else -> "Secure storage active"
+    val healthSummary = when {
+        killSwitchActive -> stringResource(R.string.health_kill_switch)
+        healthKind == DotKind.DANGER -> stringResource(
+            R.string.health_session_error,
+            localizedErrorReason(
+                uiState.snapshot.lastErrorCode,
+                uiState.snapshot.lastError.ifEmpty { stringResource(R.string.health_check_diagnostics) },
+            ),
+        )
+        healthKind == DotKind.WARNING -> stringResource(R.string.health_memory_only)
+        else -> stringResource(R.string.health_secure)
     }
+    val healthA11y = stringResource(R.string.a11y_health_dot, healthSummary)
 
     Row(
         modifier = Modifier
@@ -192,6 +238,7 @@ private fun TopBar(
                     onClick = { onHealthDotLongPress(healthSummary) },
                     onLongClick = { onHealthDotLongPress(healthSummary) },
                 )
+                .semantics { contentDescription = healthA11y }
                 .padding(PmSpace.s2),
             contentAlignment = Alignment.Center,
         ) {
@@ -199,14 +246,19 @@ private fun TopBar(
         }
         Spacer(modifier = Modifier.weight(1f))
         PmGhostButton(
-            label = "Profiles",
+            label = stringResource(R.string.top_profiles),
             active = uiState.activeSheet == ActiveSheet.PROFILES,
             onClick = { onOpenSheet(ActiveSheet.PROFILES) },
         )
         PmGhostButton(
-            label = if (isNarrow) "Diag" else "Diagnostics",
+            label = stringResource(if (isNarrow) R.string.top_diagnostics_short else R.string.top_diagnostics),
             active = uiState.activeSheet == ActiveSheet.DIAGNOSTICS,
             onClick = { onOpenSheet(ActiveSheet.DIAGNOSTICS) },
+        )
+        PmGhostButton(
+            label = stringResource(R.string.top_settings),
+            active = uiState.activeSheet == ActiveSheet.SETTINGS,
+            onClick = { onOpenSheet(ActiveSheet.SETTINGS) },
         )
     }
 }
@@ -216,8 +268,10 @@ private fun HeroSection(
     uiState: ClientUiState,
     gutter: Dp,
     compact: Boolean,
+    killSwitchActive: Boolean,
     onConnectKeyClick: () -> Unit,
     onOpenProfiles: () -> Unit,
+    onOpenUpdates: () -> Unit,
 ) {
     val topPad = if (compact) PmSpace.s6 else PmSpace.s8
     val gapAfterTitle = if (compact) PmSpace.s5 else PmSpace.s6
@@ -228,6 +282,8 @@ private fun HeroSection(
     val profile = uiState.activeProfile
     val snap = uiState.snapshot
     val isLive = snap.state == SessionState.RUNNING
+    val rateLive = isLive || snap.state == SessionState.STOPPING
+    val latest = uiState.trafficHistory.lastOrNull()
 
     Column(
         modifier = Modifier
@@ -235,7 +291,21 @@ private fun HeroSection(
             .padding(horizontal = gutter)
             .padding(top = topPad, bottom = topPad),
     ) {
-        Text(text = "PROFILE", style = PmType.Overline, maxLines = 1)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = stringResource(R.string.hero_profile),
+                style = PmType.Overline,
+                maxLines = 1,
+                modifier = Modifier.weight(1f),
+            )
+            val release = uiState.updateState.release
+            if (uiState.showUpdatePill && release != null) {
+                PmUpdateChip(version = release.version, onClick = onOpenUpdates)
+            }
+        }
         Spacer(modifier = Modifier.height(PmSpace.s2))
 
         Row(
@@ -254,7 +324,7 @@ private fun HeroSection(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = profile?.name ?: "No profile",
+                    text = profile?.name ?: stringResource(R.string.hero_no_profile),
                     style = PmType.Title.copy(
                         color = if (profile != null) PmColor.TextPrimary else PmColor.TextTertiary,
                     ),
@@ -268,14 +338,14 @@ private fun HeroSection(
             Spacer(modifier = Modifier.width(PmSpace.s3))
             if (uiState.activeProfileNeedsReconnect) {
                 Text(
-                    text = "Reconnect to apply",
+                    text = stringResource(R.string.hero_reconnect_to_apply),
                     style = PmType.Caption.copy(color = PmColor.AccentBase),
                     maxLines = 1,
                 )
             } else if (profile != null) {
                 val n = profile.serverCount
                 Text(
-                    text = if (n == 1) "1 server" else "$n servers",
+                    text = serversLabel(n),
                     style = PmType.MonoSmall,
                     maxLines = 1,
                 )
@@ -296,7 +366,7 @@ private fun HeroSection(
 
         Spacer(modifier = Modifier.height(gapAfterKey))
 
-        StateLine(uiState = uiState)
+        StateLine(uiState = uiState, killSwitchActive = killSwitchActive)
 
         Spacer(modifier = Modifier.height(gapAfterState))
 
@@ -306,41 +376,73 @@ private fun HeroSection(
             wireTx = snap.counters.totalWireTxBytes,
             wireRx = snap.counters.totalWireRxBytes,
             isLive = isLive,
+            txRate = if (rateLive) localizedRate(latest?.txBps ?: 0.0) else null,
+            rxRate = if (rateLive) localizedRate(latest?.rxBps ?: 0.0) else null,
         )
+
+        // Live throughput sparkline: live while a session runs (flat baseline
+        // until the first 1 s sample), dimmed history after it ends, hidden on
+        // a fresh idle screen.
+        val history = uiState.trafficHistory
+        if (rateLive || (history.isNotEmpty() && snap.sessionId > 0L)) {
+            Spacer(modifier = Modifier.height(PmSpace.s4))
+            PmThroughputSparkline(
+                samples = history,
+                live = rateLive,
+                a11yLabel = stringResource(
+                    R.string.spark_a11y,
+                    localizedRate(latest?.rxBps ?: 0.0),
+                    localizedRate(latest?.txBps ?: 0.0),
+                ),
+            )
+        }
     }
 }
 
 @Composable
-private fun StateLine(uiState: ClientUiState) {
+private fun StateLine(uiState: ClientUiState, killSwitchActive: Boolean) {
     val snap = uiState.snapshot
-    val dotKind = when (snap.state) {
-        SessionState.IDLE -> DotKind.UNKNOWN
-        SessionState.STARTING, SessionState.STOPPING -> DotKind.DIM_CREAM
-        SessionState.RUNNING -> DotKind.OK
-        SessionState.FAILED -> DotKind.DANGER
-    }
-    val stateWord = when (snap.state) {
-        SessionState.IDLE -> "Idle"
-        SessionState.STARTING -> "Connecting…"
-        SessionState.RUNNING -> "Connected"
-        SessionState.STOPPING -> "Disconnecting…"
-        SessionState.FAILED -> {
-            val reason = snap.lastError.ifEmpty { "connection failed" }
-            "Failed · $reason"
+    val dotKind = when {
+        killSwitchActive -> DotKind.DANGER
+        else -> when (snap.state) {
+            SessionState.IDLE -> DotKind.UNKNOWN
+            SessionState.STARTING, SessionState.STOPPING -> DotKind.DIM_CREAM
+            SessionState.RUNNING -> DotKind.OK
+            SessionState.FAILED -> DotKind.DANGER
         }
     }
-    val wordColor = if (snap.state == SessionState.FAILED) PmColor.StatusDanger else PmColor.TextPrimary
-
-    val rightText = when (snap.state) {
-        SessionState.IDLE -> "VPN · MTU ${snap.mtu}"
-        SessionState.STARTING -> "opening tunnel"
-        SessionState.RUNNING -> Formatters.formatUptime(snap.uptimeSec)
-        SessionState.STOPPING -> "—"
-        SessionState.FAILED -> snap.lastErrorCode.ifEmpty { "ERROR" }
+    val stateWord = when {
+        killSwitchActive && snap.state != SessionState.STARTING && snap.state != SessionState.STOPPING ->
+            stringResource(R.string.state_kill_switch)
+        else -> when (snap.state) {
+            SessionState.IDLE -> stringResource(R.string.state_idle)
+            SessionState.STARTING -> stringResource(R.string.state_connecting)
+            SessionState.RUNNING -> stringResource(R.string.state_connected)
+            SessionState.STOPPING -> stringResource(R.string.state_disconnecting)
+            SessionState.FAILED -> stringResource(
+                R.string.state_failed_reason,
+                localizedErrorReason(snap.lastErrorCode, snap.lastError),
+            )
+        }
     }
-    val rightStyle = when (snap.state) {
-        SessionState.RUNNING -> PmType.MonoState
-        SessionState.FAILED -> PmType.MonoSmall
+    val isDanger = dotKind == DotKind.DANGER
+    val wordColor = if (isDanger) PmColor.StatusDanger else PmColor.TextPrimary
+
+    val rightText = when {
+        killSwitchActive && snap.state != SessionState.STARTING && snap.state != SessionState.STOPPING ->
+            stringResource(R.string.state_kill_switch_detail)
+        else -> when (snap.state) {
+            SessionState.IDLE -> stringResource(R.string.state_idle_detail, snap.mtu)
+            SessionState.STARTING -> stringResource(R.string.state_starting_detail)
+            SessionState.RUNNING -> Formatters.formatUptime(snap.uptimeSec)
+            SessionState.STOPPING -> "—"
+            SessionState.FAILED -> snap.lastErrorCode.ifEmpty { stringResource(R.string.state_error_code_fallback) }
+        }
+    }
+    val rightStyle = when {
+        killSwitchActive -> PmType.Caption
+        snap.state == SessionState.RUNNING -> PmType.MonoState
+        snap.state == SessionState.FAILED -> PmType.MonoSmall
         else -> PmType.Caption
     }
 
@@ -373,23 +475,29 @@ private fun CounterRow(
     wireTx: Long,
     wireRx: Long,
     isLive: Boolean,
+    txRate: String? = null,
+    rxRate: String? = null,
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(PmSpace.s7),
     ) {
         CounterColumn(
-            label = "TX",
+            label = stringResource(R.string.counter_tx),
             payloadBytes = payloadTx,
             wireBytes = wireTx,
             isLive = isLive,
+            rate = txRate?.let { "↑ $it" },
+            rateColor = PmColor.TextSecondary,
             modifier = Modifier.weight(1f),
         )
         CounterColumn(
-            label = "RX",
+            label = stringResource(R.string.counter_rx),
             payloadBytes = payloadRx,
             wireBytes = wireRx,
             isLive = isLive,
+            rate = rxRate?.let { "↓ $it" },
+            rateColor = PmColor.AccentBase,
             modifier = Modifier.weight(1f),
         )
     }
@@ -402,13 +510,27 @@ private fun CounterColumn(
     wireBytes: Long,
     isLive: Boolean,
     modifier: Modifier = Modifier,
+    rate: String? = null,
+    rateColor: Color = PmColor.TextSecondary,
 ) {
     val formatted = Formatters.formatBytes(payloadBytes)
     val valueColor = if (isLive) PmColor.TextPrimary else PmColor.TextTertiary
     val unitColor = if (isLive) PmColor.TextSecondary else PmColor.TextTertiary
 
     Column(modifier = modifier) {
-        Text(text = label, style = PmType.Overline, maxLines = 1)
+        // Overline + live rate readout (mono, tabular) on one quiet row.
+        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text(text = label, style = PmType.Overline, maxLines = 1)
+            if (rate != null) {
+                Spacer(modifier = Modifier.weight(1f))
+                Text(
+                    text = rate,
+                    style = PmType.MonoSmall.copy(color = rateColor),
+                    maxLines = 1,
+                    overflow = TextOverflow.Clip,
+                )
+            }
+        }
         Spacer(modifier = Modifier.height(PmSpace.s2))
         Row(verticalAlignment = Alignment.Bottom) {
             Text(
@@ -418,7 +540,7 @@ private fun CounterColumn(
             )
             Spacer(modifier = Modifier.width(4.dp))
             Text(
-                text = formatted.unit,
+                text = localizedUnit(formatted.unit),
                 style = PmType.MonoUnit.copy(color = unitColor),
                 maxLines = 1,
                 modifier = Modifier.padding(bottom = 2.dp),
@@ -426,7 +548,7 @@ private fun CounterColumn(
         }
         Spacer(modifier = Modifier.height(PmSpace.s2))
         Text(
-            text = "wire ${Formatters.formatBytesInline(wireBytes)}",
+            text = stringResource(R.string.counter_wire, localizedBytesInline(wireBytes)),
             style = PmType.MonoSmall,
             maxLines = 1,
         )
@@ -437,6 +559,7 @@ private fun CounterColumn(
 private fun TelemetryStrip(
     uiState: ClientUiState,
     gutter: Dp,
+    killSwitchActive: Boolean,
     onOpenDiagnostics: () -> Unit,
 ) {
     val snap = uiState.snapshot
@@ -444,9 +567,15 @@ private fun TelemetryStrip(
     val isLive = snap.state == SessionState.RUNNING
     val liveColor = if (isLive) PmColor.TextPrimary else PmColor.TextTertiary
 
-    val vpnValue = if (isLive) "active · MTU ${snap.mtu}" else "ready · MTU ${snap.mtu}"
-    val ipv6Word = if (snap.ipv6Policy == "tunnel") "IPv6 tunnelled" else "IPv6 blocked"
-    val dnsValue = "via tunnel · $ipv6Word"
+    val vpnValue = when {
+        killSwitchActive -> stringResource(R.string.tel_vpn_blocked)
+        isLive -> stringResource(R.string.tel_vpn_active, snap.mtu)
+        else -> stringResource(R.string.tel_vpn_ready, snap.mtu)
+    }
+    val ipv6Word = stringResource(
+        if (snap.ipv6Policy == "tunnel") R.string.tel_ipv6_tunnelled else R.string.tel_ipv6_blocked,
+    )
+    val dnsValue = stringResource(R.string.tel_dns_value, ipv6Word)
 
     val firstServer = snap.servers.firstOrNull()
     val serverName = firstServer?.name?.ifEmpty { null }
@@ -467,18 +596,23 @@ private fun TelemetryStrip(
         else -> DotKind.UNKNOWN
     }
     val serverStatusWord = when {
-        firstServer?.cooling == true -> "cooling"
-        snap.serverState == ServerHealth.OK -> "ok"
-        snap.serverState == ServerHealth.DEGRADED -> "degraded"
-        snap.serverState == ServerHealth.FAILED -> "failed"
-        probeEntry?.reachable == true -> "ok"
-        else -> "unknown"
+        firstServer?.cooling == true -> stringResource(R.string.server_status_cooling)
+        snap.serverState == ServerHealth.OK -> stringResource(R.string.server_status_ok)
+        snap.serverState == ServerHealth.DEGRADED -> stringResource(R.string.server_status_degraded)
+        snap.serverState == ServerHealth.FAILED -> stringResource(R.string.server_status_failed)
+        probeEntry?.reachable == true -> stringResource(R.string.server_status_ok)
+        else -> stringResource(R.string.server_status_unknown)
     }
 
     val poolText = if (snap.counters.cutoffLimit > 0) {
-        "${snap.counters.activeStreams} active · pool ${snap.counters.poolConns}/${snap.counters.cutoffLimit}"
+        stringResource(
+            R.string.tel_streams_value,
+            snap.counters.activeStreams,
+            snap.counters.poolConns,
+            snap.counters.cutoffLimit,
+        )
     } else {
-        "${snap.counters.activeStreams} active · pool ${snap.counters.poolConns}"
+        stringResource(R.string.tel_streams_value_nolimit, snap.counters.activeStreams, snap.counters.poolConns)
     }
 
     PmHairlineDivider()
@@ -487,8 +621,12 @@ private fun TelemetryStrip(
             .fillMaxWidth()
             .padding(horizontal = gutter, vertical = PmSpace.s3),
     ) {
-        TelemetryRow(label = "VPN", value = vpnValue, valueColor = liveColor)
-        TelemetryRow(label = "DNS", value = dnsValue, valueColor = liveColor)
+        TelemetryRow(
+            label = stringResource(R.string.tel_vpn),
+            value = vpnValue,
+            valueColor = if (killSwitchActive) PmColor.StatusDanger else liveColor,
+        )
+        TelemetryRow(label = stringResource(R.string.tel_dns), value = dnsValue, valueColor = liveColor)
 
         // SERVER row taps open Diagnostics (§5.1).
         Row(
@@ -503,7 +641,7 @@ private fun TelemetryStrip(
                 ),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(text = "SERVER", style = PmType.Overline, maxLines = 1)
+            Text(text = stringResource(R.string.tel_server), style = PmType.Overline, maxLines = 1)
             Spacer(modifier = Modifier.width(PmSpace.s4))
             Row(
                 modifier = Modifier.weight(1f),
@@ -542,7 +680,7 @@ private fun TelemetryStrip(
                 .height(PmSize.TelemetryRowHeight),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(text = "STREAMS", style = PmType.Overline, maxLines = 1)
+            Text(text = stringResource(R.string.tel_streams), style = PmType.Overline, maxLines = 1)
             Spacer(modifier = Modifier.width(PmSpace.s4))
             Row(
                 modifier = Modifier.weight(1f),
@@ -557,7 +695,7 @@ private fun TelemetryStrip(
                 )
                 if (snap.counters.failures > 0) {
                     Text(
-                        text = " · ${snap.counters.failures} fail",
+                        text = " " + stringResource(R.string.tel_streams_fail, snap.counters.failures),
                         style = PmType.MonoBody.copy(color = PmColor.StatusWarning),
                         maxLines = 1,
                     )

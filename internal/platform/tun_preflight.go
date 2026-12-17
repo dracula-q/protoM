@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -144,4 +145,77 @@ func preflightTunWith(cfg TunConfig, probe tunPreflightProbe) error {
 		}
 	}
 	return nil
+}
+
+// ResolveWintunDLLPath resolves the canonical absolute path to wintun.dll
+// without ever searching PATH or implicitly probing the current working
+// directory.
+//
+// Resolution rules:
+//  1. If explicit is non-empty, it may be either a directory containing
+//     wintun.dll or a direct file path to wintun.dll (or a .dll file).
+//  2. If explicit is empty, the directory containing the running executable
+//     (os.Executable()) is searched for wintun.dll.
+//
+// Returns the cleaned absolute file path when the regular file exists,
+// ErrWintunMissing when the file is absent, or ErrWintunInvalid when the path
+// is invalid or does not point to a regular file.
+func ResolveWintunDLLPath(explicit string) (string, error) {
+	return resolveWintunDLLPathWith(explicit, os.Executable)
+}
+
+func resolveWintunDLLPathWith(explicit string, exeFn func() (string, error)) (string, error) {
+	explicit = strings.TrimSpace(explicit)
+	var fullPath string
+
+	if explicit != "" {
+		abs, err := filepath.Abs(explicit)
+		if err != nil {
+			return "", fmt.Errorf("%w: resolve explicit wintun path %q: %v", ErrWintunInvalid, explicit, err)
+		}
+		abs = filepath.Clean(abs)
+		if strings.EqualFold(filepath.Base(abs), "wintun.dll") {
+			fullPath = abs
+		} else if fi, err := os.Lstat(abs); err == nil {
+			if fi.IsDir() {
+				fullPath = filepath.Join(abs, "wintun.dll")
+			} else if strings.HasSuffix(strings.ToLower(abs), ".dll") {
+				fullPath = abs
+			} else {
+				return "", fmt.Errorf("%w: %s is not a directory or .dll file", ErrWintunInvalid, abs)
+			}
+		} else if strings.HasSuffix(strings.ToLower(abs), ".dll") {
+			fullPath = abs
+		} else {
+			fullPath = filepath.Join(abs, "wintun.dll")
+		}
+	} else {
+		if exeFn == nil {
+			exeFn = os.Executable
+		}
+		exe, err := exeFn()
+		if err != nil || strings.TrimSpace(exe) == "" {
+			return "", fmt.Errorf("%w: resolve executable directory: %v", ErrWintunMissing, err)
+		}
+		exeDir := filepath.Dir(filepath.Clean(exe))
+		if !filepath.IsAbs(exeDir) {
+			exeDir, err = filepath.Abs(exeDir)
+			if err != nil {
+				return "", fmt.Errorf("%w: resolve executable directory: %v", ErrWintunInvalid, err)
+			}
+		}
+		fullPath = filepath.Join(exeDir, "wintun.dll")
+	}
+
+	fi, err := os.Lstat(fullPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("%w: %s", ErrWintunMissing, fullPath)
+		}
+		return "", fmt.Errorf("%w: stat %s: %v", ErrWintunInvalid, fullPath, err)
+	}
+	if !fi.Mode().IsRegular() {
+		return "", fmt.Errorf("%w: %s is not a regular file", ErrWintunInvalid, fullPath)
+	}
+	return fullPath, nil
 }

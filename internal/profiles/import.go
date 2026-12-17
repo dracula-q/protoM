@@ -65,6 +65,9 @@ type ImportOptions struct {
 	// When false (default), any non-loopback listen address is rejected with
 	// CodeExternalListen.
 	AllowExternalListen bool
+	// SubscriptionID optionally tags the profile as managed by a subscription.
+	// Empty means a manually imported profile.
+	SubscriptionID string
 }
 
 // ImportedProfile is the validated in-memory result of ImportRaw.

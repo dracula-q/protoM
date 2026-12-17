@@ -2,6 +2,8 @@ package tunnel
 
 import (
 	"bytes"
+	"encoding/binary"
+	"net"
 	"net/netip"
 	"sync"
 	"sync/atomic"
@@ -18,6 +20,8 @@ import (
 	"protom/internal/mux"
 )
 
+const maxPendingDNSPerAssoc = 256
+
 type udpFlowKey struct {
 	client netip.AddrPort
 	dst    netip.AddrPort
@@ -27,8 +31,10 @@ type udpFlow struct {
 	key        udpFlowKey
 	forwardDst mux.Addr
 	isDNS      bool
+	direct     bool
 	ep         tcpip.Endpoint
 	conn       *gonet.UDPConn
+	directSock *net.UDPConn
 	assoc      *udpClientAssoc
 
 	lastActive atomic.Int64 // unix nanos
@@ -42,6 +48,9 @@ func (f *udpFlow) touch() {
 func (f *udpFlow) close() {
 	f.closeOnce.Do(func() {
 		_ = f.conn.Close()
+		if f.directSock != nil {
+			_ = f.directSock.Close()
+		}
 	})
 }
 
@@ -52,10 +61,11 @@ type udpClientAssoc struct {
 	client netip.AddrPort
 	dgram  balance.Datagrams
 
-	mu     sync.Mutex
-	flows  map[netip.AddrPort]*udpFlow // keyed by original dst IP:port
-	dns    *udpFlow                    // virtual DNS flow for this client socket, if any
-	closed bool
+	mu         sync.Mutex
+	flows      map[netip.AddrPort]*udpFlow // keyed by original dst IP:port
+	pendingDNS map[uint16]*udpFlow         // DNS TXID -> hijacked DNS flow (preserves original queried dst IP)
+	lastDNS    *udpFlow                    // fallback for hijacked DNS replies
+	closed     bool
 }
 
 func (a *udpClientAssoc) close() {
@@ -71,7 +81,8 @@ func (a *udpClientAssoc) close() {
 		flows = append(flows, f)
 	}
 	a.flows = nil
-	a.dns = nil
+	a.pendingDNS = nil
+	a.lastDNS = nil
 	a.mu.Unlock()
 
 	for _, f := range flows {
@@ -118,14 +129,22 @@ func (st *Stack) handleUDP(r *udp.ForwarderRequest) bool {
 
 	var forwardDst mux.Addr
 	var isDNS bool
-	if up, ok := st.dns.match(dst); ok {
-		forwardDst = up
-		isDNS = true
-	} else {
-		var err error
-		forwardDst, err = addrPortToMux(dst)
-		if err != nil {
-			return false
+	var direct bool
+	if !st.isDNSBypassed(dst.Addr()) {
+		if up, ok := st.dns.match(dst); ok {
+			forwardDst = up
+			isDNS = true
+		}
+	}
+	if !isDNS {
+		if st.shouldDirect(dst.Addr()) {
+			direct = true
+		} else {
+			var err error
+			forwardDst, err = addrPortToMux(dst)
+			if err != nil {
+				return false
+			}
 		}
 	}
 
@@ -146,12 +165,17 @@ func (st *Stack) handleUDP(r *udp.ForwarderRequest) bool {
 		key:        key,
 		forwardDst: forwardDst,
 		isDNS:      isDNS,
+		direct:     direct,
 		ep:         ep,
 		conn:       conn,
 	}
 	flow.touch()
 
-	go st.udpMgr.serveFlow(flow)
+	if direct {
+		go st.udpMgr.serveDirectFlow(flow)
+	} else {
+		go st.udpMgr.serveFlow(flow)
+	}
 	return true
 }
 
@@ -168,8 +192,9 @@ func (t *udpTable) getOrCreateAssoc(client netip.AddrPort) (*udpClientAssoc, err
 	t.mu.Unlock()
 
 	assoc := &udpClientAssoc{
-		client: client,
-		flows:  make(map[netip.AddrPort]*udpFlow),
+		client:     client,
+		flows:      make(map[netip.AddrPort]*udpFlow),
+		pendingDNS: make(map[uint16]*udpFlow),
 	}
 	dgram, err := t.st.dialer.DialUDP(func(from mux.Addr, payload []byte) {
 		t.deliverReply(assoc, from, payload)
@@ -231,6 +256,10 @@ func (t *udpTable) registerFlow(flow *udpFlow, assoc *udpClientAssoc) bool {
 		evicted.close()
 	}
 
+	if assoc == nil {
+		return true
+	}
+
 	assoc.mu.Lock()
 	if assoc.closed {
 		assoc.mu.Unlock()
@@ -239,7 +268,7 @@ func (t *udpTable) registerFlow(flow *udpFlow, assoc *udpClientAssoc) bool {
 	}
 	assoc.flows[flow.key.dst] = flow
 	if flow.isDNS {
-		assoc.dns = flow
+		assoc.lastDNS = flow
 	}
 	assoc.mu.Unlock()
 	return true
@@ -254,8 +283,19 @@ func (t *udpTable) detachFromAssoc(flow *udpFlow) {
 	if cur, ok := a.flows[flow.key.dst]; ok && cur == flow {
 		delete(a.flows, flow.key.dst)
 	}
-	if a.dns == flow {
-		a.dns = nil
+	for txid, f := range a.pendingDNS {
+		if f == flow {
+			delete(a.pendingDNS, txid)
+		}
+	}
+	if a.lastDNS == flow {
+		a.lastDNS = nil
+		for _, f := range a.flows {
+			if f.isDNS {
+				a.lastDNS = f
+				break
+			}
+		}
 	}
 	empty := len(a.flows) == 0
 	a.mu.Unlock()
@@ -313,11 +353,82 @@ func (t *udpTable) serveFlow(flow *udpFlow) {
 		flow.touch()
 		if flow.isDNS {
 			t.st.dnsQueriesUDP.Add(1)
+			assoc.mu.Lock()
+			if !assoc.closed {
+				assoc.lastDNS = flow
+				if n >= 2 {
+					if len(assoc.pendingDNS) >= maxPendingDNSPerAssoc {
+						clear(assoc.pendingDNS)
+					}
+					txid := binary.BigEndian.Uint16(buf[:2])
+					assoc.pendingDNS[txid] = flow
+				}
+			}
+			assoc.mu.Unlock()
 		}
 		if err := assoc.dgram.Send(flow.forwardDst, buf[:n]); err != nil {
 			return
 		}
 	}
+}
+
+func (t *udpTable) serveDirectFlow(flow *udpFlow) {
+	defer t.st.wg.Done()
+	defer flow.close()
+
+	dst := netip.AddrPortFrom(flow.key.dst.Addr().Unmap(), flow.key.dst.Port())
+	sock, err := t.st.listenDirectUDP(t.st.ctx, dst.Addr().Is6())
+	if err != nil {
+		return
+	}
+	flow.directSock = sock
+	if !t.registerFlow(flow, nil) {
+		return
+	}
+	t.st.directUDP.Add(1)
+	defer t.removeFlow(flow)
+
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		rbuf := make([]byte, 65535)
+		for {
+			rn, from, rerr := sock.ReadFromUDPAddrPort(rbuf)
+			if rerr != nil {
+				return
+			}
+			if rn == 0 {
+				continue
+			}
+			flow.touch()
+			if dst.Port() == 53 {
+				t.st.inspectDNSResponse(rbuf[:rn])
+			}
+			fromUnmapped := netip.AddrPortFrom(from.Addr().Unmap(), from.Port())
+			if fromUnmapped == dst {
+				_, _ = flow.conn.Write(rbuf[:rn])
+			} else {
+				t.injectReplyPacket(fromUnmapped, flow.key.client, rbuf[:rn])
+			}
+		}
+	}()
+
+	buf := make([]byte, 65535)
+	for {
+		n, err := flow.conn.Read(buf)
+		if err != nil {
+			break
+		}
+		if n == 0 {
+			continue
+		}
+		flow.touch()
+		if _, err := sock.WriteToUDPAddrPort(buf[:n], dst); err != nil {
+			break
+		}
+	}
+	flow.close()
+	<-readDone
 }
 
 func (t *udpTable) deliverReply(assoc *udpClientAssoc, from mux.Addr, payload []byte) {
@@ -332,15 +443,33 @@ func (t *udpTable) deliverReply(assoc *udpClientAssoc, from mux.Addr, payload []
 	}
 
 	var target *udpFlow
-	if fromAP, ok := muxToAddrPort(from); ok {
+	if t.st.dns.matchesUpstream(from) {
+		if len(payload) >= 2 {
+			txid := binary.BigEndian.Uint16(payload[:2])
+			if f, ok := assoc.pendingDNS[txid]; ok {
+				target = f
+				delete(assoc.pendingDNS, txid)
+			}
+		}
+		if target == nil {
+			if fromAP, ok := muxToAddrPort(from); ok {
+				target = assoc.flows[fromAP]
+			}
+		}
+		if target == nil {
+			target = assoc.lastDNS
+		}
+	} else if fromAP, ok := muxToAddrPort(from); ok {
 		target = assoc.flows[fromAP]
-	}
-	if target == nil && assoc.dns != nil && t.st.dns.matchesUpstream(from) {
-		target = assoc.dns
 	}
 	assoc.mu.Unlock()
 
 	if target != nil {
+		if target.isDNS {
+			// Record resolved IPs in SplitMatcher BEFORE writing the DNS reply
+			// back to the client so subsequent TCP/UDP connections see them immediately.
+			t.st.inspectDNSResponse(payload)
+		}
 		target.touch()
 		_, _ = target.conn.Write(payload)
 		return

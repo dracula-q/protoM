@@ -240,6 +240,17 @@ type SystemProxyDriver interface {
 	WriteState(state ProxyState) error
 }
 
+// MultiMechanismProxyDriver is an optional interface implemented by
+// SystemProxyDriver backends that control multiple independent OS proxy
+// mechanisms (such as Linux sessions with both GNOME gsettings and KDE
+// kconfig). Each mechanism is snapshotted, applied, verified, conflict-checked,
+// and restored independently so one mechanism never clobbers another.
+type MultiMechanismProxyDriver interface {
+	SystemProxyDriver
+	ReadMechanismStates() (map[string]ProxyState, error)
+	WriteMechanismState(mechanism string, state ProxyState) error
+}
+
 // ProxyManager applies and restores OS system proxy settings safely using an
 // exclusive inter-process lock file and an atomic crash-recovery journal.
 type ProxyManager struct {
@@ -331,6 +342,10 @@ func (m *ProxyManager) Apply(target ProxyState) error {
 		}
 	}
 
+	if mm, ok := m.driver.(MultiMechanismProxyDriver); ok {
+		return m.applyMultiLocked(mm, target, releaseOnErr)
+	}
+
 	var original ProxyState
 	if m.active && m.journal != nil {
 		original = m.journal.Original
@@ -385,6 +400,118 @@ func (m *ProxyManager) Apply(target ProxyState) error {
 
 	m.journal = j
 	m.active = true
+	return nil
+}
+
+func (m *ProxyManager) applyMultiLocked(mm MultiMechanismProxyDriver, target ProxyState, releaseOnErr func()) error {
+	var (
+		origMap     map[string]ProxyState
+		origPrimary ProxyState
+	)
+	if m.active && m.journal != nil && len(m.journal.MechanismOriginals) > 0 {
+		origMap = cloneProxyStateMap(m.journal.MechanismOriginals)
+		origPrimary = m.journal.Original
+	} else {
+		var err error
+		origMap, err = mm.ReadMechanismStates()
+		if err != nil {
+			releaseOnErr()
+			return fmt.Errorf("platform: read original system proxy state: %w", err)
+		}
+		if len(origMap) == 0 {
+			releaseOnErr()
+			return fmt.Errorf("%w: no active proxy mechanisms", ErrUnsupported)
+		}
+		for k, v := range origMap {
+			origMap[k] = v.Normalize()
+		}
+		if kde, ok := origMap["kde"]; ok {
+			origPrimary = kde
+		} else {
+			mechs := sortedMechanismKeys(origMap)
+			origPrimary = origMap[mechs[0]]
+		}
+	}
+
+	mechs := sortedMechanismKeys(origMap)
+	appliedMap := make(map[string]ProxyState, len(origMap))
+	for _, mech := range mechs {
+		appliedMap[mech] = target
+	}
+
+	j := &ProxyJournal{
+		Version:            proxyJournalVersion,
+		OwnerID:            m.ownerID,
+		CreatedAt:          time.Now().UTC(),
+		Original:           origPrimary,
+		Applied:            target,
+		MechanismOriginals: origMap,
+		MechanismApplied:   appliedMap,
+	}
+	if err := writeProxyJournal(m.JournalPath(), j); err != nil {
+		releaseOnErr()
+		return fmt.Errorf("platform: write proxy recovery journal: %w", err)
+	}
+
+	written := make([]string, 0, len(mechs))
+	for _, mech := range mechs {
+		written = append(written, mech)
+		if err := mm.WriteMechanismState(mech, target); err != nil {
+			rollbackErr := m.rollbackMultiAfterFailedApply(mm, origMap, written)
+			releaseOnErr()
+			if rollbackErr != nil {
+				return fmt.Errorf("platform: apply system proxy (%s): %w (rollback also failed; recovery journal retained: %v)", mech, err, rollbackErr)
+			}
+			return fmt.Errorf("platform: apply system proxy (%s): %w", mech, err)
+		}
+	}
+
+	verifiedMap, err := mm.ReadMechanismStates()
+	if err != nil {
+		rollbackErr := m.rollbackMultiAfterFailedApply(mm, origMap, mechs)
+		releaseOnErr()
+		if rollbackErr != nil {
+			return fmt.Errorf("platform: verify system proxy after write: %w (rollback also failed; recovery journal retained: %v)", err, rollbackErr)
+		}
+		return fmt.Errorf("platform: verify system proxy after write: %w", err)
+	}
+	for _, mech := range mechs {
+		cur, ok := verifiedMap[mech]
+		if !ok || !cur.Equal(target) {
+			rollbackErr := m.rollbackMultiAfterFailedApply(mm, origMap, mechs)
+			releaseOnErr()
+			if rollbackErr != nil {
+				return fmt.Errorf("%w (%s) (rollback also failed; recovery journal retained: %v)", ErrProxyVerifyFailed, mech, rollbackErr)
+			}
+			return fmt.Errorf("%w: mechanism %s", ErrProxyVerifyFailed, mech)
+		}
+	}
+
+	m.journal = j
+	m.active = true
+	return nil
+}
+
+func (m *ProxyManager) rollbackMultiAfterFailedApply(mm MultiMechanismProxyDriver, origMap map[string]ProxyState, mechs []string) error {
+	var errs []error
+	for _, mech := range mechs {
+		if err := mm.WriteMechanismState(mech, origMap[mech]); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", mech, err))
+		}
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	curMap, err := mm.ReadMechanismStates()
+	if err != nil {
+		return err
+	}
+	for _, mech := range mechs {
+		if cur, ok := curMap[mech]; !ok || !cur.Equal(origMap[mech]) {
+			return fmt.Errorf("%w: mechanism %s", ErrProxyVerifyFailed, mech)
+		}
+	}
+	_ = removeProxyJournal(m.JournalPath())
 	return nil
 }
 
@@ -486,6 +613,9 @@ func (m *ProxyManager) recoverStaleLocked() error {
 }
 
 func (m *ProxyManager) restoreFromJournalLocked(j *ProxyJournal) error {
+	if mm, ok := m.driver.(MultiMechanismProxyDriver); ok && len(j.MechanismOriginals) > 0 {
+		return m.restoreMultiFromJournalLocked(mm, j)
+	}
 	current, err := m.driver.ReadState()
 	if err != nil {
 		return fmt.Errorf("platform: read system proxy for restore: %w", err)
@@ -513,4 +643,106 @@ func (m *ProxyManager) restoreFromJournalLocked(j *ProxyJournal) error {
 		return fmt.Errorf("platform: remove proxy recovery journal: %w", err)
 	}
 	return nil
+}
+
+func (m *ProxyManager) restoreMultiFromJournalLocked(mm MultiMechanismProxyDriver, j *ProxyJournal) error {
+	curMap, err := mm.ReadMechanismStates()
+	if err != nil {
+		return fmt.Errorf("platform: read system proxy for restore: %w", err)
+	}
+
+	mechs := sortedMechanismKeys(j.MechanismOriginals)
+	var (
+		conflictMechs    []string
+		restoredMechs    []string
+		restoreErrs      []error
+		remainingOrig    = make(map[string]ProxyState)
+		remainingApplied = make(map[string]ProxyState)
+	)
+
+	appliedFor := func(mech string) ProxyState {
+		if a, ok := j.MechanismApplied[mech]; ok {
+			return a.Normalize()
+		}
+		return j.Applied.Normalize()
+	}
+
+	for _, mech := range mechs {
+		orig := j.MechanismOriginals[mech].Normalize()
+		applied := appliedFor(mech)
+		cur, present := curMap[mech]
+		if !present || !cur.Equal(applied) {
+			// User modified this mechanism externally (or it is no longer active):
+			// preserve the user's newer setting without clobbering it.
+			conflictMechs = append(conflictMechs, mech)
+			continue
+		}
+		if err := mm.WriteMechanismState(mech, orig); err != nil {
+			restoreErrs = append(restoreErrs, fmt.Errorf("%s: %w", mech, err))
+			remainingOrig[mech] = orig
+			remainingApplied[mech] = applied
+			continue
+		}
+		restoredMechs = append(restoredMechs, mech)
+	}
+
+	if len(restoredMechs) > 0 {
+		verifiedMap, err := mm.ReadMechanismStates()
+		if err != nil {
+			restoreErrs = append(restoreErrs, fmt.Errorf("verify restored system proxy: %w", err))
+			for _, mech := range restoredMechs {
+				remainingOrig[mech] = j.MechanismOriginals[mech].Normalize()
+				remainingApplied[mech] = appliedFor(mech)
+			}
+		} else {
+			for _, mech := range restoredMechs {
+				orig := j.MechanismOriginals[mech].Normalize()
+				if got, ok := verifiedMap[mech]; !ok || !got.Equal(orig) {
+					restoreErrs = append(restoreErrs, fmt.Errorf("%w: mechanism %s restored proxy state mismatch", ErrProxyVerifyFailed, mech))
+					remainingOrig[mech] = orig
+					remainingApplied[mech] = appliedFor(mech)
+				}
+			}
+		}
+	}
+
+	if len(restoreErrs) > 0 {
+		if len(remainingOrig) > 0 {
+			updated := *j
+			updated.MechanismOriginals = remainingOrig
+			updated.MechanismApplied = remainingApplied
+			if writeErr := writeProxyJournal(m.JournalPath(), &updated); writeErr == nil {
+				*j = updated
+			}
+		}
+		return fmt.Errorf("platform: restore original system proxy: %w", errors.Join(restoreErrs...))
+	}
+
+	if rmErr := removeProxyJournal(m.JournalPath()); rmErr != nil {
+		if len(conflictMechs) > 0 {
+			return fmt.Errorf("%w (%s) (failed to remove journal: %v)", ErrProxyConflict, strings.Join(conflictMechs, ", "), rmErr)
+		}
+		return fmt.Errorf("platform: remove proxy recovery journal: %w", rmErr)
+	}
+	if len(conflictMechs) > 0 {
+		return fmt.Errorf("%w: %s", ErrProxyConflict, strings.Join(conflictMechs, ", "))
+	}
+	return nil
+}
+
+func sortedMechanismKeys(m map[string]ProxyState) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+func cloneProxyStateMap(m map[string]ProxyState) map[string]ProxyState {
+	out := make(map[string]ProxyState, len(m))
+	for k, v := range m {
+		out[k] = v.Normalize()
+	}
+	return out
 }

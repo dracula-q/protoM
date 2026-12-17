@@ -16,6 +16,8 @@ import (
 	"container/list"
 	"context"
 	"crypto/rand"
+	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"io"
 	"math/big"
@@ -52,9 +54,21 @@ const (
 // Version is the protoM release.
 const Version = "1.0"
 
+// UserAccount configures a user's keys and live accounting/quota policy.
+type UserAccount struct {
+	Name          string
+	Keys          handshake.User
+	Enabled       bool
+	QuotaBytes    int64 // 0 = unlimited (upload + download)
+	ExpireUnix    int64 // 0 = never
+	UploadBytes   int64 // initial upload bytes (client to server / server RX)
+	DownloadBytes int64 // initial download bytes (server to client / server TX)
+}
+
 // ServerConfig configures a protoM TCP server.
 type ServerConfig struct {
 	Users          []handshake.User
+	Accounts       []UserAccount // optional extended accounts; when non-empty takes precedence over Users
 	DialectSecret  [32]byte
 	Epoch          string
 	Listen         string // host:port or host:low-high
@@ -92,35 +106,65 @@ const (
 // replayCache, udp.Server, or blocking socket I/O (collect targets under mu,
 // release mu, then close/revoke).
 type Server struct {
-	cfg    ServerConfig
-	d      *dialect.Dialect // the dialect in force at start
-	src    *dialectSource
-	policy *exitpolicy.Policy
-	lns    []net.Listener // one per port of the range
-	replay *replayCache
-	udp    *udp.Server
+	cfg       ServerConfig
+	d         *dialect.Dialect // the dialect in force at start
+	src       *dialectSource
+	policy    *exitpolicy.Policy
+	lns       []net.Listener // one per port of the range
+	replay    *replayCache
+	udp       *udp.Server
+	startedAt time.Time
 
-	mu       sync.Mutex
-	state    serverState
-	closedCh chan struct{}
-	conns    map[*serverConn]struct{}
-	pending  *list.List // unauthenticated connections, oldest first
-	nConns   int        // authenticated connections
-	accepts  atomic.Int64
+	mu         sync.Mutex
+	state      serverState
+	closedCh   chan struct{}
+	conns      map[*serverConn]struct{}
+	pending    *list.List // unauthenticated connections, oldest first
+	nConns     int        // authenticated connections
+	userStates map[[8]byte]*userState
+	userOrder  [][8]byte
+
+	accepts            atomic.Int64
+	handshakesOK       atomic.Int64
+	handshakesFailed   atomic.Int64
+	handshakesRejected atomic.Int64
+	bytesTX            atomic.Int64
+	bytesRX            atomic.Int64
+	udpPacketsTX       atomic.Int64
+	udpPacketsRX       atomic.Int64
+}
+
+type userState struct {
+	name          string
+	keys          handshake.User
+	enabled       atomic.Bool
+	quotaBytes    atomic.Int64
+	expireUnix    atomic.Int64
+	uploadBytes   atomic.Int64
+	downloadBytes atomic.Int64
+	activeSess    atomic.Int64
+}
+
+func (u *userState) label() string {
+	if u.name != "" {
+		return u.name
+	}
+	return hex.EncodeToString(u.keys.ID[:])
 }
 
 type serverConn struct {
-	c        net.Conn
-	sess     *mux.Conn
-	pendEl   *list.Element // nil once authenticated or evicted
-	admitted bool
-	user     handshake.User
-	revoked  bool
+	c         net.Conn
+	sess      *mux.Conn
+	pendEl    *list.Element // nil once authenticated or evicted
+	admitted  bool
+	user      handshake.User
+	userState *userState
+	revoked   bool
 }
 
 // NewServer derives the dialect and prepares the listener state.
 func NewServer(cfg ServerConfig) (*Server, error) {
-	if len(cfg.Users) == 0 {
+	if len(cfg.Users) == 0 && len(cfg.Accounts) == 0 {
 		return nil, errors.New("transport: no users configured")
 	}
 	if cfg.MaxConns <= 0 {
@@ -137,16 +181,43 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		return nil, err
 	}
 	src := newDialectSource(cfg.DialectSecret, cfg.Epoch, cfg.EpochDays, cfg.NoShield)
-	cfg.Users = slices.Clone(cfg.Users)
+
+	accounts := cfg.Accounts
+	if len(accounts) == 0 {
+		accounts = make([]UserAccount, len(cfg.Users))
+		for i, u := range cfg.Users {
+			accounts[i] = UserAccount{Keys: u, Enabled: true}
+		}
+	}
+	users := make([]handshake.User, len(accounts))
+	userStates := make(map[[8]byte]*userState, len(accounts))
+	userOrder := make([][8]byte, 0, len(accounts))
+	for i, acc := range accounts {
+		users[i] = acc.Keys
+		us := &userState{name: acc.Name, keys: acc.Keys}
+		us.enabled.Store(acc.Enabled)
+		us.quotaBytes.Store(acc.QuotaBytes)
+		us.expireUnix.Store(acc.ExpireUnix)
+		us.uploadBytes.Store(acc.UploadBytes)
+		us.downloadBytes.Store(acc.DownloadBytes)
+		userStates[acc.Keys.ID] = us
+		userOrder = append(userOrder, acc.Keys.ID)
+	}
+	cfg.Users = users
+	cfg.Accounts = nil
+
 	return &Server{
-		cfg:      cfg,
-		d:        src.current(time.Now()),
-		src:      src,
-		policy:   exitpolicy.New(cfg.AllowPrivate),
-		replay:   replay,
-		closedCh: make(chan struct{}),
-		conns:    make(map[*serverConn]struct{}),
-		pending:  list.New(),
+		cfg:        cfg,
+		d:          src.current(time.Now()),
+		src:        src,
+		policy:     exitpolicy.New(cfg.AllowPrivate),
+		replay:     replay,
+		startedAt:  time.Now(),
+		closedCh:   make(chan struct{}),
+		conns:      make(map[*serverConn]struct{}),
+		pending:    list.New(),
+		userStates: userStates,
+		userOrder:  userOrder,
 	}, nil
 }
 
@@ -220,6 +291,93 @@ func (s *Server) Status() ServerStatus {
 		st.UDPSessions = udpSrv.Sessions()
 	}
 	return st
+}
+
+// UserMetricsSnapshot is a point-in-time view of one user's runtime counters.
+type UserMetricsSnapshot struct {
+	Name           string
+	Label          string
+	ID             [8]byte
+	Enabled        bool
+	QuotaBytes     int64
+	ExpireUnix     int64
+	UploadBytes    int64
+	DownloadBytes  int64
+	ActiveSessions int64
+}
+
+// ServerMetricsSnapshot is a point-in-time view of all server metrics.
+type ServerMetricsSnapshot struct {
+	StartedAt          time.Time
+	UptimeSeconds      float64
+	ActiveSessions     int
+	ActiveStreams      int
+	Pending            int
+	UDPSessions        int
+	Accepts            int64
+	HandshakesOK       int64
+	HandshakesFailed   int64
+	HandshakesRejected int64
+	BytesTX            int64
+	BytesRX            int64
+	UDPPacketsTX       int64
+	UDPPacketsRX       int64
+	Users              []UserMetricsSnapshot
+}
+
+// MetricsSnapshot returns a consistent snapshot of server and per-user metrics
+// without violating lock ordering (mux.Conn.Stats and udp.Server.Sessions are
+// called outside Server.mu).
+func (s *Server) MetricsSnapshot() ServerMetricsSnapshot {
+	s.mu.Lock()
+	snap := ServerMetricsSnapshot{
+		StartedAt:          s.startedAt,
+		UptimeSeconds:      time.Since(s.startedAt).Seconds(),
+		ActiveSessions:     s.nConns,
+		Pending:            s.pending.Len(),
+		Accepts:            s.accepts.Load(),
+		HandshakesOK:       s.handshakesOK.Load(),
+		HandshakesFailed:   s.handshakesFailed.Load(),
+		HandshakesRejected: s.handshakesRejected.Load(),
+		BytesTX:            s.bytesTX.Load(),
+		BytesRX:            s.bytesRX.Load(),
+		UDPPacketsTX:       s.udpPacketsTX.Load(),
+		UDPPacketsRX:       s.udpPacketsRX.Load(),
+		Users:              make([]UserMetricsSnapshot, 0, len(s.userOrder)),
+	}
+	sessions := make([]*mux.Conn, 0, s.nConns)
+	for sc := range s.conns {
+		if sc.sess != nil {
+			sessions = append(sessions, sc.sess)
+		}
+	}
+	for _, id := range s.userOrder {
+		us, ok := s.userStates[id]
+		if !ok {
+			continue
+		}
+		snap.Users = append(snap.Users, UserMetricsSnapshot{
+			Name:           us.name,
+			Label:          us.label(),
+			ID:             us.keys.ID,
+			Enabled:        us.enabled.Load(),
+			QuotaBytes:     us.quotaBytes.Load(),
+			ExpireUnix:     us.expireUnix.Load(),
+			UploadBytes:    us.uploadBytes.Load(),
+			DownloadBytes:  us.downloadBytes.Load(),
+			ActiveSessions: us.activeSess.Load(),
+		})
+	}
+	udpSrv := s.udp
+	s.mu.Unlock()
+
+	for _, mc := range sessions {
+		snap.ActiveStreams += mc.Stats().Streams
+	}
+	if udpSrv != nil {
+		snap.UDPSessions = udpSrv.Sessions()
+	}
+	return snap
 }
 
 // Serve accepts connections on every port until Close. Each connection is
@@ -352,33 +510,176 @@ func (s *Server) Close() error {
 	return nil
 }
 
-// ReplaceUsers applies a fully validated list. UDP associations can outlive the
-// TCP connection that registered them, so revoke them by user as well.
+// ReplaceUsers applies a fully validated key list. Existing users keep their
+// runtime accounting counters; removed users are disconnected and their UDP
+// associations revoked immediately.
 func (s *Server) ReplaceUsers(users []handshake.User) {
-	active := make(map[handshake.User]bool, len(users))
-	for _, u := range users {
-		active[u] = true
-	}
 	s.mu.Lock()
-	if s.udp != nil {
-		for _, u := range s.cfg.Users {
-			if !active[u] {
-				s.udp.RevokeUser(u.ID)
-			}
+	accounts := make([]UserAccount, len(users))
+	for i, u := range users {
+		acc := UserAccount{Keys: u, Enabled: true}
+		if prev, ok := s.userStates[u.ID]; ok && prev.keys == u {
+			acc.Name = prev.name
+			acc.Enabled = prev.enabled.Load()
+			acc.QuotaBytes = prev.quotaBytes.Load()
+			acc.ExpireUnix = prev.expireUnix.Load()
+			acc.UploadBytes = prev.uploadBytes.Load()
+			acc.DownloadBytes = prev.downloadBytes.Load()
+		}
+		accounts[i] = acc
+	}
+	s.mu.Unlock()
+	s.ReplaceAccounts(accounts)
+}
+
+// ReplaceAccounts updates the server's user table and policies live. Live
+// traffic counters are preserved for unchanged user IDs/keys; removed,
+// disabled, expired, or over-quota users have active sessions disconnected and
+// UDP associations revoked immediately.
+func (s *Server) ReplaceAccounts(accounts []UserAccount) {
+	now := time.Now().Unix()
+	active := make(map[handshake.User]bool, len(accounts))
+	newUsers := make([]handshake.User, len(accounts))
+
+	s.mu.Lock()
+	newStates := make(map[[8]byte]*userState, len(accounts))
+	newOrder := make([][8]byte, 0, len(accounts))
+	for i, acc := range accounts {
+		newUsers[i] = acc.Keys
+		newOrder = append(newOrder, acc.Keys.ID)
+		us, existed := s.userStates[acc.Keys.ID]
+		if !existed || us.keys != acc.Keys {
+			us = &userState{name: acc.Name, keys: acc.Keys}
+			us.uploadBytes.Store(acc.UploadBytes)
+			us.downloadBytes.Store(acc.DownloadBytes)
+		} else {
+			us.name = acc.Name
+		}
+		us.enabled.Store(acc.Enabled)
+		us.quotaBytes.Store(acc.QuotaBytes)
+		us.expireUnix.Store(acc.ExpireUnix)
+		newStates[acc.Keys.ID] = us
+
+		if isUserAllowedLocked(us, now) {
+			active[acc.Keys] = true
 		}
 	}
-	s.cfg.Users = slices.Clone(users)
-	var revoked []net.Conn
+
+	var revokedUDP [][8]byte
+	for _, u := range s.cfg.Users {
+		if !active[u] {
+			revokedUDP = append(revokedUDP, u.ID)
+		}
+	}
+	s.cfg.Users = newUsers
+	s.userStates = newStates
+	s.userOrder = newOrder
+
+	var revokedConns []net.Conn
 	for sc := range s.conns {
 		if sc.admitted && !active[sc.user] {
+			sc.revoked = true
+			revokedConns = append(revokedConns, sc.c)
+		}
+	}
+	udpSrv := s.udp
+	s.mu.Unlock()
+
+	if udpSrv != nil {
+		for _, id := range revokedUDP {
+			udpSrv.RevokeUser(id)
+		}
+	}
+	for _, c := range revokedConns {
+		c.Close()
+	}
+}
+
+// KickUser immediately disconnects all active sessions and revokes UDP
+// associations for users with the given name.
+func (s *Server) KickUser(name string) int {
+	if name == "" {
+		return 0
+	}
+	s.mu.Lock()
+	var ids [][8]byte
+	for id, us := range s.userStates {
+		if us.name == name {
+			ids = append(ids, id)
+		}
+	}
+	idSet := make(map[[8]byte]bool, len(ids))
+	for _, id := range ids {
+		idSet[id] = true
+	}
+	var revoked []net.Conn
+	for sc := range s.conns {
+		if sc.admitted && idSet[sc.user.ID] {
 			sc.revoked = true
 			revoked = append(revoked, sc.c)
 		}
 	}
+	udpSrv := s.udp
 	s.mu.Unlock()
+
+	if udpSrv != nil {
+		for _, id := range ids {
+			udpSrv.RevokeUser(id)
+		}
+	}
 	for _, c := range revoked {
 		c.Close()
 	}
+	return len(revoked)
+}
+
+// KickUserID immediately disconnects all active sessions and revokes UDP
+// associations for the user identified by id.
+func (s *Server) KickUserID(id [8]byte) int {
+	s.mu.Lock()
+	var revoked []net.Conn
+	for sc := range s.conns {
+		if sc.admitted && sc.user.ID == id {
+			sc.revoked = true
+			revoked = append(revoked, sc.c)
+		}
+	}
+	udpSrv := s.udp
+	s.mu.Unlock()
+
+	if udpSrv != nil {
+		udpSrv.RevokeUser(id)
+	}
+	for _, c := range revoked {
+		c.Close()
+	}
+	return len(revoked)
+}
+
+// ResetUserTraffic zeroes the live upload and download counters for user id.
+func (s *Server) ResetUserTraffic(id [8]byte) bool {
+	s.mu.Lock()
+	us, ok := s.userStates[id]
+	s.mu.Unlock()
+	if !ok {
+		return false
+	}
+	us.uploadBytes.Store(0)
+	us.downloadBytes.Store(0)
+	return true
+}
+
+func isUserAllowedLocked(us *userState, nowUnix int64) bool {
+	if us == nil || !us.enabled.Load() {
+		return false
+	}
+	if exp := us.expireUnix.Load(); exp > 0 && nowUnix > exp {
+		return false
+	}
+	if q := us.quotaBytes.Load(); q > 0 && (us.uploadBytes.Load()+us.downloadBytes.Load()) >= q {
+		return false
+	}
+	return true
 }
 
 // addPendingLocked tracks an unauthenticated connection. At the limit, the
@@ -395,17 +696,24 @@ func (s *Server) addPendingLocked(sc *serverConn) {
 }
 
 // admit moves an authenticated connection out of the pending set. It reports
-// false at MaxConns; the connection then stays a stranger, because any answer
-// would distinguish a full server from an idle one.
+// false at MaxConns or when the user is disabled, expired, or over quota; the
+// connection then stays a stranger, because any answer would distinguish a
+// rejection from a failed handshake.
 func (s *Server) admit(sc *serverConn, user handshake.User) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.state != stateRunning || s.nConns >= s.cfg.MaxConns || !slices.Contains(s.cfg.Users, user) {
 		return false
 	}
+	us, ok := s.userStates[user.ID]
+	if !ok || us.keys != user || !isUserAllowedLocked(us, time.Now().Unix()) {
+		return false
+	}
 	s.nConns++
 	sc.admitted = true
 	sc.user = user
+	sc.userState = us
+	us.activeSess.Add(1)
 	if sc.pendEl != nil {
 		s.pending.Remove(sc.pendEl)
 		sc.pendEl = nil
@@ -423,6 +731,9 @@ func (s *Server) forget(sc *serverConn) {
 	}
 	if sc.admitted {
 		s.nConns--
+		if sc.userState != nil {
+			sc.userState.activeSess.Add(-1)
+		}
 	}
 }
 
@@ -472,6 +783,7 @@ func (s *Server) serveConn(sc *serverConn) {
 	var d *dialect.Dialect
 	buf := make([]byte, readChunk)
 	var result *handshake.ServerResult
+	var rejected bool
 
 	for result == nil {
 		n, err := conn.Read(buf)
@@ -481,9 +793,13 @@ func (s *Server) serveConn(sc *serverConn) {
 				r, ferr := a.f.Feed(buf[:n])
 				switch {
 				case ferr == nil:
-					// At the limit the connection stays a stranger.
+					// At the limit or policy rejection the connection stays a stranger.
 					if s.admit(sc, r.User) {
 						result, d = r, a.d
+						s.handshakesOK.Add(1)
+					} else {
+						rejected = true
+						s.handshakesRejected.Add(1)
 					}
 				case errors.Is(ferr, handshake.ErrIncomplete):
 					live = append(live, a)
@@ -499,6 +815,9 @@ func (s *Server) serveConn(sc *serverConn) {
 			break
 		}
 		if err != nil {
+			if !rejected {
+				s.handshakesFailed.Add(1)
+			}
 			var ne net.Error
 			if errors.As(err, &ne) && ne.Timeout() {
 				closeQuietly(conn)
@@ -550,7 +869,12 @@ func (s *Server) serveConn(sc *serverConn) {
 		GoAwayGraceSec: s.cfg.GoAwayGraceSec,
 		DialTimeout:    s.cfg.DialTimeout,
 	}
-	mc := mux.New(mux.Server, withLeftover(conn, result.Leftover), w, r, p, opt)
+	sessionConn := &countingConn{
+		Conn: withLeftover(conn, result.Leftover),
+		srv:  s,
+		us:   sc.userState,
+	}
+	mc := mux.New(mux.Server, sessionConn, w, r, p, opt)
 	// Publish and start together: Close must never see a session that has
 	// not started, and no session may start after Close.
 	s.mu.Lock()
@@ -567,7 +891,15 @@ func (s *Server) serveConn(sc *serverConn) {
 // exitDialContext connects a stream target, canceling promptly with ctx.
 func (s *Server) exitDialContext(ctx context.Context, a mux.Addr) (io.ReadWriteCloser, error) {
 	if udp.IsTunnelAddr(a) {
-		return udp.ServeTunnel(s.policy)
+		rwc, err := udp.ServeTunnel(s.policy)
+		if err != nil {
+			return nil, err
+		}
+		return &udpTunnelCounter{
+			ReadWriteCloser: rwc,
+			tx:              &s.udpPacketsTX,
+			rx:              &s.udpPacketsRX,
+		}, nil
 	}
 	if IsCheckAddr(a) {
 		return serveCheck(), nil
@@ -653,4 +985,136 @@ func withLeftover(conn net.Conn, leftover []byte) net.Conn {
 		return conn
 	}
 	return &leftoverConn{Conn: conn, pending: leftover}
+}
+
+// countingConn tracks session wire bytes for server and per-user accounting
+// and disconnects immediately if a user's byte quota is reached mid-session.
+type countingConn struct {
+	net.Conn
+	srv    *Server
+	us     *userState
+	kicked atomic.Bool
+}
+
+func (c *countingConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.srv.bytesRX.Add(int64(n))
+		if c.us != nil {
+			c.us.uploadBytes.Add(int64(n))
+			c.enforceQuota()
+		}
+	}
+	return n, err
+}
+
+func (c *countingConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if n > 0 {
+		c.srv.bytesTX.Add(int64(n))
+		if c.us != nil {
+			c.us.downloadBytes.Add(int64(n))
+			c.enforceQuota()
+		}
+	}
+	return n, err
+}
+
+func (c *countingConn) enforceQuota() {
+	q := c.us.quotaBytes.Load()
+	if q <= 0 {
+		return
+	}
+	if c.us.uploadBytes.Load()+c.us.downloadBytes.Load() < q {
+		return
+	}
+	if c.kicked.Swap(true) {
+		return
+	}
+	_ = c.Conn.Close()
+	if c.srv.udp != nil {
+		id := c.us.keys.ID
+		go c.srv.udp.RevokeUser(id)
+	}
+}
+
+func (c *countingConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return c.Conn.Close()
+}
+
+// udpTunnelCounter counts length-prefixed datagram tunnel frames in both
+// directions (Write = client to exit = rx, Read = exit to client = tx).
+type udpTunnelCounter struct {
+	io.ReadWriteCloser
+	tx, rx *atomic.Int64
+
+	rMu    sync.Mutex
+	rState frameCounter
+
+	wMu    sync.Mutex
+	wState frameCounter
+}
+
+type frameCounter struct {
+	hdr    [2]byte
+	hdrN   int
+	remain int
+}
+
+func (f *frameCounter) feed(p []byte) int64 {
+	var completed int64
+	for len(p) > 0 {
+		if f.remain == 0 {
+			need := 2 - f.hdrN
+			take := min(need, len(p))
+			copy(f.hdr[f.hdrN:], p[:take])
+			f.hdrN += take
+			p = p[take:]
+			if f.hdrN < 2 {
+				break
+			}
+			f.remain = int(binary.BigEndian.Uint16(f.hdr[:]))
+			f.hdrN = 0
+			if f.remain == 0 {
+				completed++
+			}
+			continue
+		}
+		take := min(f.remain, len(p))
+		f.remain -= take
+		p = p[take:]
+		if f.remain == 0 {
+			completed++
+		}
+	}
+	return completed
+}
+
+func (u *udpTunnelCounter) Read(p []byte) (int, error) {
+	n, err := u.ReadWriteCloser.Read(p)
+	if n > 0 {
+		u.rMu.Lock()
+		pkts := u.rState.feed(p[:n])
+		u.rMu.Unlock()
+		if pkts > 0 {
+			u.tx.Add(pkts)
+		}
+	}
+	return n, err
+}
+
+func (u *udpTunnelCounter) Write(p []byte) (int, error) {
+	n, err := u.ReadWriteCloser.Write(p)
+	if n > 0 {
+		u.wMu.Lock()
+		pkts := u.wState.feed(p[:n])
+		u.wMu.Unlock()
+		if pkts > 0 {
+			u.rx.Add(pkts)
+		}
+	}
+	return n, err
 }

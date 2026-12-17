@@ -7,7 +7,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/netip"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -66,16 +69,35 @@ const (
 
 // Config configures a userspace TUN Stack.
 type Config struct {
-	MTU                  int
-	BlockQUIC            bool
-	IPv6Policy           IPv6Policy
-	DNSAddr              netip.Addr // optional virtual DNS server IP inside TUN (e.g. 198.18.0.2)
-	UpstreamDNS          string     // upstream DNS host:port forwarded through protoM (e.g. 1.1.1.1:53)
+	MTU         int
+	BlockQUIC   bool
+	IPv6Policy  IPv6Policy
+	DNSAddr     netip.Addr // optional virtual DNS server IP inside TUN (e.g. 198.18.0.2)
+	UpstreamDNS string     // upstream DNS host:port forwarded through protoM (e.g. 1.1.1.1:53)
+	// HijackDNS intercepts ALL UDP and TCP port-53 traffic entering the TUN stack
+	// regardless of destination IP (except explicitly excluded split-tunnel IPs),
+	// resolves it via UpstreamDNS through the tunnel, and replies using the
+	// original queried destination IP as source. Enabled by default whenever
+	// DNSAddr is configured (unless DisableDNSHijack is true).
+	HijackDNS        bool
+	DisableDNSHijack bool
+	// SplitMatcher optionally routes direct/bypassed destinations via DirectDial/DirectUDP.
+	SplitMatcher *SplitMatcher
+	// DirectDial opens a direct outbound TCP connection bypassing the protoM tunnel
+	// for split-tunnel direct destinations. Defaults to net.Dialer when nil.
+	DirectDial func(ctx context.Context, network, addr string) (net.Conn, error)
+	// DirectUDP opens a direct outbound UDP socket bypassing the protoM tunnel
+	// for split-tunnel direct UDP flows. Defaults to net.ListenUDP when nil.
+	DirectUDP            func(ctx context.Context, network, addr string) (*net.UDPConn, error)
 	MaxTCPInFlight       int
 	MaxUDPFlows          int
 	UDPIdleTimeout       time.Duration
 	TCPReceiveBufferSize int
 	Notice               func(string)
+	// OnFatal is invoked asynchronously at most once when the underlying
+	// PacketDevice encounters an unexpected fatal error while Close has not
+	// been called. Callers may safely invoke Stack.Close from inside OnFatal.
+	OnFatal func(error)
 }
 
 // Stats captures live counters for a Stack.
@@ -86,6 +108,8 @@ type Stats struct {
 	BlockedIPv6   int64
 	DNSQueriesUDP int64
 	DNSQueriesTCP int64
+	DirectTCP     int64
+	DirectUDP     int64
 	PacketsIn     int64
 	PacketsOut    int64
 }
@@ -97,6 +121,7 @@ type Stack struct {
 	dialer Dialer
 	cfg    Config
 	dns    dnsInterceptor
+	split  *SplitMatcher
 
 	netstack *stack.Stack
 	linkEP   *channel.Endpoint
@@ -107,6 +132,9 @@ type Stack struct {
 
 	closeMu   sync.Mutex
 	closing   bool
+	onFatal   func(error)
+	fatalErr  error
+	fatalSent bool
 	closeOnce sync.Once
 	wg        sync.WaitGroup
 
@@ -119,6 +147,8 @@ type Stack struct {
 	blockedIPv6   atomic.Int64
 	dnsQueriesUDP atomic.Int64
 	dnsQueriesTCP atomic.Int64
+	directTCP     atomic.Int64
+	directUDP     atomic.Int64
 	packetsIn     atomic.Int64
 	packetsOut    atomic.Int64
 }
@@ -159,7 +189,13 @@ func New(dev PacketDevice, dialer Dialer, cfg Config) (*Stack, error) {
 		cfg.TCPReceiveBufferSize = defaultTCPReceiveWindow
 	}
 
-	dns, err := newDNSInterceptor(cfg.DNSAddr, cfg.UpstreamDNS)
+	if cfg.SplitMatcher != nil {
+		if err := cfg.SplitMatcher.Validate(); err != nil {
+			return nil, err
+		}
+	}
+
+	dns, err := newDNSInterceptor(cfg.DNSAddr, cfg.UpstreamDNS, cfg.HijackDNS, cfg.DisableDNSHijack)
 	if err != nil {
 		return nil, err
 	}
@@ -222,10 +258,12 @@ func New(dev PacketDevice, dialer Dialer, cfg Config) (*Stack, error) {
 		dialer:     dialer,
 		cfg:        cfg,
 		dns:        dns,
+		split:      cfg.SplitMatcher,
 		netstack:   s,
 		linkEP:     linkEP,
 		ctx:        ctx,
 		cancel:     cancel,
+		onFatal:    cfg.OnFatal,
 		activeTCPs: make(map[*activeTCP]struct{}),
 	}
 	st.udpMgr = newUDPTable(st)
@@ -253,6 +291,8 @@ func (st *Stack) Stats() Stats {
 		BlockedIPv6:   st.blockedIPv6.Load(),
 		DNSQueriesUDP: st.dnsQueriesUDP.Load(),
 		DNSQueriesTCP: st.dnsQueriesTCP.Load(),
+		DirectTCP:     st.directTCP.Load(),
+		DirectUDP:     st.directUDP.Load(),
 		PacketsIn:     st.packetsIn.Load(),
 		PacketsOut:    st.packetsOut.Load(),
 	}
@@ -290,6 +330,69 @@ func (st *Stack) enterHandler() bool {
 	return true
 }
 
+// SetOnFatal registers a callback invoked asynchronously at most once when the
+// underlying PacketDevice fails unexpectedly while Close has not been called.
+// If an unexpected fatal device error already occurred before SetOnFatal was
+// called, fn is invoked asynchronously immediately.
+func (st *Stack) SetOnFatal(fn func(error)) {
+	if st == nil {
+		return
+	}
+	st.closeMu.Lock()
+	if st.closing {
+		st.closeMu.Unlock()
+		return
+	}
+	st.onFatal = fn
+	var fireErr error
+	if fn != nil && st.fatalErr != nil && !st.fatalSent {
+		st.fatalSent = true
+		fireErr = st.fatalErr
+	}
+	st.closeMu.Unlock()
+
+	if fireErr != nil {
+		go fn(fireErr)
+	}
+}
+
+func (st *Stack) reportFatal(err error) {
+	if err == nil {
+		err = errors.New("tunnel: device closed unexpectedly")
+	}
+	st.closeMu.Lock()
+	if st.closing {
+		st.closeMu.Unlock()
+		return
+	}
+	if st.fatalErr == nil {
+		st.fatalErr = err
+	}
+	var fn func(error)
+	if !st.fatalSent && st.onFatal != nil {
+		st.fatalSent = true
+		fn = st.onFatal
+	}
+	st.closeMu.Unlock()
+
+	if fn != nil {
+		go fn(err)
+	}
+}
+
+func isFatalWriteErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrClosedPipe) ||
+		errors.Is(err, os.ErrClosed) ||
+		errors.Is(err, net.ErrClosed) {
+		return true
+	}
+	return isFatalWriteErrno(err)
+}
+
 func (st *Stack) readLoop() {
 	defer st.wg.Done()
 	// Allocate room for jumbo/max IP packets cleanly above MTU.
@@ -298,6 +401,7 @@ func (st *Stack) readLoop() {
 	for {
 		n, err := st.dev.ReadPacket(buf)
 		if err != nil {
+			st.reportFatal(fmt.Errorf("tunnel: device read: %w", err))
 			return
 		}
 		if n < 1 {
@@ -354,6 +458,10 @@ func (st *Stack) writeLoop() {
 			case <-st.ctx.Done():
 				return
 			default:
+			}
+			if isFatalWriteErr(err) {
+				st.reportFatal(fmt.Errorf("tunnel: device write: %w", err))
+				return
 			}
 			continue
 		}

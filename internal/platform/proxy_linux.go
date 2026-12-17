@@ -15,7 +15,11 @@ import (
 	"time"
 )
 
-const linuxCmdTimeout = 10 * time.Second
+const (
+	linuxCmdTimeout          = 10 * time.Second
+	linuxProxyMechanismGNOME = "gnome"
+	linuxProxyMechanismKDE   = "kde"
+)
 
 // DefaultSystemProxyDriver returns the Linux desktop system proxy driver
 // supporting GNOME (via gsettings) and KDE (via kreadconfig/kwriteconfig +
@@ -175,6 +179,48 @@ func (d *linuxProxyDriver) WriteState(state ProxyState) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func (d *linuxProxyDriver) ReadMechanismStates() (map[string]ProxyState, error) {
+	t := d.detectTools()
+	if t.gsettings == "" && t.kwrite == "" {
+		return nil, fmt.Errorf("%w: no supported Linux desktop proxy backend", ErrUnsupported)
+	}
+	states := make(map[string]ProxyState, 2)
+	if t.gsettings != "" {
+		st, err := d.readGNOME(t)
+		if err != nil {
+			return nil, fmt.Errorf("gnome: %w", err)
+		}
+		states[linuxProxyMechanismGNOME] = st
+	}
+	if t.kreadconfig != "" {
+		st, err := d.readKDE(t)
+		if err != nil {
+			return nil, fmt.Errorf("kde: %w", err)
+		}
+		states[linuxProxyMechanismKDE] = st
+	}
+	return states, nil
+}
+
+func (d *linuxProxyDriver) WriteMechanismState(mechanism string, state ProxyState) error {
+	t := d.detectTools()
+	state = state.Normalize()
+	switch mechanism {
+	case linuxProxyMechanismGNOME:
+		if t.gsettings == "" {
+			return fmt.Errorf("%w: GNOME gsettings proxy backend unavailable", ErrUnsupported)
+		}
+		return d.writeGNOME(t, state)
+	case linuxProxyMechanismKDE:
+		if t.kwrite == "" {
+			return fmt.Errorf("%w: KDE kwriteconfig proxy backend unavailable", ErrUnsupported)
+		}
+		return d.writeKDE(t, state)
+	default:
+		return fmt.Errorf("%w: unknown Linux proxy mechanism %q", ErrUnsupported, mechanism)
+	}
 }
 
 func (d *linuxProxyDriver) readGNOME(t linuxProxyTools) (ProxyState, error) {

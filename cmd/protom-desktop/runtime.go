@@ -1,16 +1,16 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
-	"net"
 	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -19,9 +19,11 @@ import (
 	"protom/core"
 	"protom/internal/balance"
 	"protom/internal/config"
+	"protom/internal/desktopshared"
 	"protom/internal/mux"
 	"protom/internal/platform"
 	"protom/internal/profiles"
+	"protom/internal/settings"
 	"protom/internal/tunnel"
 )
 
@@ -56,6 +58,39 @@ func redactSnapshot(snap core.Snapshot, extraSecrets ...string) core.Snapshot {
 	return snap
 }
 
+func parseCSVList(raw string) []string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if s := strings.TrimSpace(p); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func settingsToCoreSplitTunnel(s settings.SplitTunnelSettings) core.SplitTunnelConfig {
+	mode := strings.ToLower(strings.TrimSpace(s.Mode))
+	switch mode {
+	case "", settings.SplitTunnelDisabled, settings.SplitTunnelOff:
+		mode = string(core.SplitTunnelDisabled)
+	case settings.SplitTunnelExclude, settings.SplitTunnelBypass:
+		mode = string(core.SplitTunnelExclude)
+	case settings.SplitTunnelInclude, settings.SplitTunnelOnly:
+		mode = string(core.SplitTunnelInclude)
+	}
+	return core.SplitTunnelConfig{
+		Mode:    core.SplitTunnelMode(mode),
+		Domains: slices.Clone(s.Domains),
+		CIDRs:   slices.Clone(s.CIDRs),
+		Apps:    slices.Clone(s.Apps),
+	}
+}
+
 type desktopProxyHook struct {
 	mgr    *platform.ProxyManager
 	notice func(string)
@@ -83,37 +118,51 @@ func (h *desktopProxyHook) Restore(_ context.Context) error {
 }
 
 type desktopTunOptions struct {
-	Name       string
-	CIDR       string
-	DNS        string
-	WintunPath string
-	IPv6Policy tunnel.IPv6Policy
-	OpenTun    func(platform.TunConfig) (platform.TunDevice, error)
-	Notice     func(string)
-	BypassIPs  []netip.Addr
+	Name          string
+	CIDR          string
+	DNS           string
+	WintunPath    string
+	HelperIPCPath string
+
+	IPv6Policy     tunnel.IPv6Policy
+	OpenTun        func(platform.TunConfig) (platform.TunDevice, error)
+	Notice         func(string)
+	BypassIPs      []netip.Addr
+	AddrCache      *serverAddrCache
+	KillSwitchHook core.KillSwitchHook
 }
 
 type desktopTunHook struct {
 	opts desktopTunOptions
 }
 
-func normalizeWintunDir(p string) (string, error) {
-	p = strings.TrimSpace(p)
-	if p == "" {
-		return "", nil
-	}
-	abs, err := filepath.Abs(p)
-	if err != nil {
-		return "", err
-	}
-	if strings.EqualFold(filepath.Base(abs), "wintun.dll") {
-		return filepath.Dir(abs), nil
-	}
-	fi, err := os.Stat(abs)
-	if err == nil && !fi.IsDir() {
-		return filepath.Dir(abs), nil
-	}
-	return abs, nil
+type desktopManagedTunSession struct {
+	core.TunSession
+	cancelWatch context.CancelFunc
+	watchDone   chan struct{}
+	addrCache   *serverAddrCache
+
+	closeOnce sync.Once
+	closeErr  error
+}
+
+func (s *desktopManagedTunSession) Close() error {
+	s.closeOnce.Do(func() {
+		if s.cancelWatch != nil {
+			s.cancelWatch()
+		}
+		if s.watchDone != nil {
+			<-s.watchDone
+		}
+		if s.addrCache != nil {
+			s.addrCache.SetBypassDetailsUpdater(nil)
+			s.addrCache.SetBypassUpdater(nil)
+			s.addrCache.SetTunActive(false)
+		}
+		s.closeErr = s.TunSession.Close()
+
+	})
+	return s.closeErr
 }
 
 func buildTunConfig(opts desktopTunOptions) (platform.TunConfig, netip.Addr, error) {
@@ -133,71 +182,19 @@ func buildTunConfig(opts desktopTunOptions) (platform.TunConfig, netip.Addr, err
 		return platform.TunConfig{}, netip.Addr{}, fmt.Errorf("invalid --tun-dns IP %q: %w", dnsStr, err)
 	}
 	cfg.DNSServers = []string{dnsAddr.String()}
-	cfg.BypassIPs = opts.BypassIPs
+	if opts.AddrCache != nil {
+		cfg.BypassIPs = opts.AddrCache.BypassIPs()
+		cfg.BypassEndpoints = opts.AddrCache.BypassEndpoints()
+	} else {
+		cfg.BypassIPs = opts.BypassIPs
+	}
 
-	if strings.TrimSpace(opts.WintunPath) != "" {
-		dir, err := normalizeWintunDir(opts.WintunPath)
-		if err != nil {
-			return platform.TunConfig{}, netip.Addr{}, err
-		}
-		cfg.WintunDLLDir = dir
+	if dllPath, rerr := platform.ResolveWintunDLLPath(opts.WintunPath); rerr == nil {
+		cfg.WintunDLLDir = dllPath
+	} else if trimmed := strings.TrimSpace(opts.WintunPath); trimmed != "" {
+		cfg.WintunDLLDir = trimmed
 	}
 	return cfg, dnsAddr, nil
-}
-
-func resolveServerBypassIPs(ctx context.Context, servers []config.Link) ([]netip.Addr, map[string]net.IP) {
-	var bypass []netip.Addr
-	seen := make(map[netip.Addr]bool)
-	cache := make(map[string]net.IP)
-
-	addHostPort := func(hp string) {
-		hp = strings.TrimSpace(hp)
-		if hp == "" {
-			return
-		}
-		host := hp
-		if h, _, err := net.SplitHostPort(hp); err == nil {
-			host = h
-		}
-		host = strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(host), "["), "]")
-		if host == "" {
-			return
-		}
-		if ip, err := netip.ParseAddr(host); err == nil {
-			u := ip.Unmap()
-			if !seen[u] {
-				seen[u] = true
-				bypass = append(bypass, u)
-			}
-			cache[strings.ToLower(host)] = net.IP(u.AsSlice())
-			return
-		}
-		rctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		addrs, err := net.DefaultResolver.LookupNetIP(rctx, "ip", host)
-		cancel()
-		if err != nil {
-			return
-		}
-		for _, ip := range addrs {
-			u := ip.Unmap()
-			if !seen[u] {
-				seen[u] = true
-				bypass = append(bypass, u)
-			}
-			key := strings.ToLower(host)
-			if _, ok := cache[key]; !ok || u.Is4() {
-				cache[key] = net.IP(u.AsSlice())
-			}
-		}
-	}
-
-	for _, s := range servers {
-		addHostPort(s.Server)
-		for _, v := range s.Via {
-			addHostPort(v)
-		}
-	}
-	return bypass, cache
 }
 
 type countingTunDevice struct {
@@ -256,20 +253,96 @@ func (h *desktopTunHook) Start(ctx context.Context, req core.TunStartRequest) (c
 	if err != nil {
 		return nil, err
 	}
+	bypassCIDRs, err := req.SplitTunnel.ExcludePrefixes()
+	if err != nil {
+		return nil, err
+	}
+	tunCfg.BypassCIDRs = bypassCIDRs
+	tunCfg.AllowDirectBypass = req.SplitTunnel.Mode == core.SplitTunnelInclude ||
+		(req.SplitTunnel.Mode == core.SplitTunnelExclude && len(req.SplitTunnel.Domains) > 0)
 	if err := tunCfg.Validate(); err != nil {
 		return nil, err
 	}
-	if err := platform.PreflightTun(tunCfg); err != nil {
-		return nil, err
+
+	useHelper := false
+	helperEP := ""
+	switch {
+	case h.opts.OpenTun != nil:
+	case strings.TrimSpace(h.opts.HelperIPCPath) != "":
+		useHelper = true
+		helperEP = strings.TrimSpace(h.opts.HelperIPCPath)
+	default:
+		if defaultEP, derr := resolveHelperEndpoint(""); derr == nil && isHelperAvailable(defaultEP) {
+			useHelper = true
+			helperEP = defaultEP
+		}
+	}
+	if !useHelper {
+		if err := platform.PreflightTun(tunCfg); err != nil {
+			return nil, err
+		}
 	}
 
-	opener := h.opts.OpenTun
-	if opener == nil {
-		opener = platform.OpenTun
+	var dev platform.TunDevice
+
+	var hostIPs map[string][]string
+	if h.opts.AddrCache != nil {
+		hostIPs = h.opts.AddrCache.FreshHostIPMap()
 	}
-	dev, err := opener(tunCfg)
+	helperOpts := helperTunOptions{KillSwitch: req.KillSwitch, HostIPs: hostIPs}
+	switch {
+	case h.opts.OpenTun != nil:
+		dev, err = h.opts.OpenTun(tunCfg)
+	case useHelper:
+		dev, err = openTunViaHelperWithOptions(ctx, helperEP, tunCfg, helperOpts)
+	default:
+		dev, err = desktopshared.OpenStandaloneTun(tunCfg)
+	}
 	if err != nil {
 		return nil, err
+	}
+	if h.opts.AddrCache != nil {
+		h.opts.AddrCache.SetTunActive(true)
+		var tunUpd func([]netip.Addr, []platform.BypassEndpoint, map[string][]string) error
+		isHelperDev := false
+		if updEp, ok := dev.(interface {
+			UpdateBypassEndpoints([]netip.Addr, []platform.BypassEndpoint, map[string][]string) error
+		}); ok {
+			isHelperDev = true
+			tunUpd = updEp.UpdateBypassEndpoints
+		} else if updEp2, ok := dev.(interface {
+			UpdateBypassEndpoints([]netip.Addr, []platform.BypassEndpoint) error
+		}); ok {
+			tunUpd = func(ips []netip.Addr, endpoints []platform.BypassEndpoint, _ map[string][]string) error {
+				return updEp2.UpdateBypassEndpoints(ips, endpoints)
+			}
+		} else if upd, ok := dev.(bypassRouteUpdater); ok {
+			tunUpd = func(ips []netip.Addr, _ []platform.BypassEndpoint, _ map[string][]string) error {
+				return upd.UpdateBypassIPs(ips)
+			}
+		}
+		var ksUpd func([]netip.Addr) error
+		if !isHelperDev {
+			if upd, ok := h.opts.KillSwitchHook.(bypassRouteUpdater); ok {
+				ksUpd = upd.UpdateBypassIPs
+			}
+		}
+		if tunUpd != nil || ksUpd != nil {
+			h.opts.AddrCache.SetBypassDetailsUpdater(func(ips []netip.Addr, endpoints []platform.BypassEndpoint, freshHostIPs map[string][]string) error {
+				var firstErr error
+				if tunUpd != nil {
+					if err := tunUpd(ips, endpoints, freshHostIPs); err != nil {
+						firstErr = err
+					}
+				}
+				if ksUpd != nil {
+					if err := ksUpd(ips); err != nil && firstErr == nil {
+						firstErr = err
+					}
+				}
+				return firstErr
+			})
+		}
 	}
 
 	wrappedDev := &countingTunDevice{
@@ -281,34 +354,115 @@ func (h *desktopTunHook) Start(ctx context.Context, req core.TunStartRequest) (c
 		onErr: req.OnServerErr,
 	}
 
+	directTCP, directUDP := desktopshared.ResolveDirectDialers(dev, req.DirectDial, req.DirectUDP)
+
 	st, err := tunnel.New(wrappedDev, dialer, tunnel.Config{
-		MTU:         dev.MTU(),
-		BlockQUIC:   req.Config.QUICBlocked(),
-		IPv6Policy:  h.opts.IPv6Policy,
-		DNSAddr:     dnsAddr,
-		UpstreamDNS: "1.1.1.1:53",
-		Notice:      h.opts.Notice,
+		MTU:          dev.MTU(),
+		BlockQUIC:    req.Config.QUICBlocked(),
+		IPv6Policy:   h.opts.IPv6Policy,
+		DNSAddr:      dnsAddr,
+		UpstreamDNS:  "1.1.1.1:53",
+		HijackDNS:    req.HijackDNS,
+		SplitMatcher: req.SplitMatcher,
+		DirectDial:   directTCP,
+		DirectUDP:    directUDP,
+		Notice:       h.opts.Notice,
+		OnFatal:      req.OnFatal,
 	})
 	if err != nil {
+		if h.opts.AddrCache != nil {
+			h.opts.AddrCache.SetBypassDetailsUpdater(nil)
+			h.opts.AddrCache.SetBypassUpdater(nil)
+			h.opts.AddrCache.SetTunActive(false)
+		}
 		_ = dev.Close()
+
 		return nil, err
 	}
-	return st, nil
+
+	watchCtx, watchCancel := context.WithCancel(context.Background())
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		if h.opts.AddrCache == nil {
+			return
+		}
+		watchNetworkChanges(watchCtx, dev.Name(), 3*time.Second, func(rctx context.Context) {
+			if rerr := h.opts.AddrCache.Refresh(rctx); rerr != nil && h.opts.Notice != nil {
+				h.opts.Notice("network change bypass refresh failed: " + profiles.RedactError(rerr))
+			}
+		})
+	}()
+	return &desktopManagedTunSession{
+		TunSession:  st,
+		cancelWatch: watchCancel,
+		watchDone:   watchDone,
+		addrCache:   h.opts.AddrCache,
+	}, nil
+}
+
+var (
+	defaultRootKillSwitchStateDir = platform.DefaultRootKillSwitchStateDir
+	recoverKillSwitchFn           = platform.RecoverIncompleteKillSwitch
+)
+
+func effectiveKillSwitchStateDir(stateDir string, memoryOnly bool) string {
+	if memoryOnly {
+		return ""
+	}
+	if rootKSDir := defaultRootKillSwitchStateDir(); rootKSDir != "" {
+		return rootKSDir
+	}
+	return stateDir
+}
+
+func recoverKillSwitchForStateDir(stateDir string, memoryOnly bool) {
+	// Root/elevated processes must never process a Kill Switch journal from a
+	// user-controlled stateDir; only the canonical root directory is trusted.
+	if rootKSDir := defaultRootKillSwitchStateDir(); rootKSDir != "" {
+		_ = recoverKillSwitchFn(rootKSDir)
+		return
+	}
+	if !memoryOnly && stateDir != "" {
+		_ = recoverKillSwitchFn(stateDir)
+	}
+}
+
+func (r *appRunner) selectKillSwitchHook(stateDir, helperIPC string, memoryOnly bool) core.KillSwitchHook {
+	if r.killSwitchHook != nil {
+		return r.killSwitchHook
+	}
+	if r.openTun == nil {
+		if ep := strings.TrimSpace(helperIPC); ep != "" {
+			return newHelperKillSwitchHook(ep)
+		}
+		if defaultEP, derr := resolveHelperEndpoint(""); derr == nil && isHelperAvailable(defaultEP) {
+			return newHelperKillSwitchHook(defaultEP)
+		}
+	}
+	return platform.NewKillSwitch(effectiveKillSwitchStateDir(stateDir, memoryOnly))
 }
 
 func (r *appRunner) cmdStart(ctx context.Context, args []string) int {
 	fs := newFlagSet("start")
 	profileID := fs.String("profile", "", "stored profile ID to start")
+	filePath := fs.String("file", "", "path to link/JSON file to start directly (use '-' for stdin)")
+	profileName := fs.String("name", "", "optional profile display name when starting via --file or stdin")
 	modeStr := fs.String("mode", string(core.ModeLocal), "session mode: local | system-proxy | tun")
 	stateDirFlag := fs.String("state-dir", "", "state directory")
 	ipcPath := fs.String("ipc-path", "", "local IPC socket / named pipe path")
+	helperIPC := fs.String("helper-ipc", "", "privileged TUN helper IPC socket / named pipe path (auto-detected when omitted)")
 	wintunDLL := fs.String("wintun-dll", "", "trusted absolute directory or path to wintun.dll (Windows)")
 	tunName := fs.String("tun-name", platform.DefaultTunName, "TUN interface name")
 	tunCIDR := fs.String("tun-cidr", platform.DefaultTunIPv4CIDR, "TUN IPv4 CIDR")
 	tunDNS := fs.String("tun-dns", platform.DefaultTunDNSIP, "virtual DNS IP inside TUN")
 	ipv6Str := fs.String("ipv6", string(tunnel.IPv6Block), "TUN IPv6 policy: block | tunnel")
 	allowExternal := fs.Bool("allow-external", false, "allow non-loopback local proxy listen addresses")
-	memoryOnly := fs.Bool("memory-only", false, "load profile from volatile in-memory store")
+	memoryOnly := fs.Bool("memory-only", false, "load profile in volatile in-memory storage (reads stdin when --file and --profile are omitted)")
+	killSwitch := fs.Bool("kill-switch", false, "engage OS Kill Switch if VPN session drops unexpectedly")
+	splitMode := fs.String("split-mode", "", "split-tunnel mode: disabled | exclude | include")
+	splitDomains := fs.String("split-domain", "", "comma-separated split-tunnel domains")
+	splitCIDRs := fs.String("split-cidr", "", "comma-separated split-tunnel CIDRs")
 
 	if err := fs.Parse(args); err != nil {
 		r.logf("error: start flags: %s", profiles.RedactError(err))
@@ -318,16 +472,59 @@ func (r *appRunner) cmdStart(ctx context.Context, args []string) int {
 		r.logf("error: unexpected positional arguments for start")
 		return 2
 	}
-	if strings.TrimSpace(*profileID) == "" {
-		r.logf("error: start requires --profile ID")
+
+	setFlags := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) {
+		setFlags[f.Name] = true
+	})
+
+	// Determine state directory for crash-recovery journaling, settings, and profile loading.
+	stateDir, stateErr := resolveStateDir(*stateDirFlag)
+	if stateErr != nil {
+		if !*memoryOnly {
+			r.logf("error: %s", profiles.RedactError(stateErr))
+			return 1
+		}
+		stateDir = filepath.Join(os.TempDir(), fmt.Sprintf("protom-state-%d", os.Getpid()))
+	}
+
+	// Load persisted settings defaults when not in --memory-only mode (never creates settings.json on read).
+	var persisted settings.Settings
+	if *memoryOnly {
+		persisted = settings.Default()
+	} else {
+		stStore, err := settings.Open(stateDir, false)
+		if err != nil {
+			r.logf("error: load settings: %s", profiles.RedactError(err))
+			return 1
+		}
+		persisted = stStore.Get()
+	}
+
+	pid := strings.TrimSpace(*profileID)
+	fpath := strings.TrimSpace(*filePath)
+	if pid != "" && fpath != "" {
+		r.logf("error: start accepts either --profile ID or --file PATH, not both")
+		return 2
+	}
+	if !*memoryOnly && pid == "" && fpath == "" && persisted.SelectedProfileID != "" {
+		pid = persisted.SelectedProfileID
+	}
+	useDirectInput := fpath != "" || (pid == "" && *memoryOnly)
+	if !useDirectInput && pid == "" {
+		r.logf("error: start requires --profile ID or --file PATH (or --memory-only reading from stdin)")
 		return 2
 	}
 
-	mode := core.Mode(strings.TrimSpace(*modeStr))
+	effectiveModeStr := strings.TrimSpace(*modeStr)
+	if !setFlags["mode"] && !*memoryOnly && persisted.SelectedMode != "" {
+		effectiveModeStr = persisted.SelectedMode
+	}
+	mode := core.Mode(effectiveModeStr)
 	switch mode {
 	case core.ModeLocal, core.ModeSystemProxy, core.ModeTUN:
 	default:
-		r.logf("error: invalid --mode %q (must be local, system-proxy, or tun)", *modeStr)
+		r.logf("error: invalid --mode %q (must be local, system-proxy, or tun)", effectiveModeStr)
 		return 2
 	}
 
@@ -339,14 +536,28 @@ func (r *appRunner) cmdStart(ctx context.Context, args []string) int {
 		return 2
 	}
 
-	// Determine state directory for crash-recovery proxy journaling and profile loading.
-	stateDir, stateErr := resolveStateDir(*stateDirFlag)
-	if stateErr != nil {
-		if !*memoryOnly {
-			r.logf("error: %s", profiles.RedactError(stateErr))
-			return 1
-		}
-		stateDir = filepath.Join(os.TempDir(), fmt.Sprintf("protom-state-%d", os.Getpid()))
+	effectiveKillSwitch := *killSwitch
+	if !setFlags["kill-switch"] && !*memoryOnly {
+		effectiveKillSwitch = persisted.KillSwitch
+	}
+
+	splitSettings := settings.SplitTunnelSettings{Mode: settings.SplitTunnelDisabled}
+	if !*memoryOnly {
+		splitSettings = persisted.SplitTunnel.Clone()
+	}
+	if setFlags["split-mode"] {
+		splitSettings.Mode = strings.TrimSpace(*splitMode)
+	}
+	if setFlags["split-domain"] {
+		splitSettings.Domains = parseCSVList(*splitDomains)
+	}
+	if setFlags["split-cidr"] {
+		splitSettings.CIDRs = parseCSVList(*splitCIDRs)
+	}
+	splitCfg := settingsToCoreSplitTunnel(splitSettings)
+	if err := core.ValidateSplitTunnel(splitCfg); err != nil {
+		r.logf("error: invalid split-tunnel config: %s", profiles.RedactError(err))
+		return 2
 	}
 
 	proxyMgr, err := platform.NewProxyManager(stateDir, r.proxyDriver)
@@ -354,22 +565,69 @@ func (r *appRunner) cmdStart(ctx context.Context, args []string) int {
 		r.logf("error: init proxy manager: %s", profiles.RedactError(err))
 		return 1
 	}
-	// Recover any crashed prior session's OS proxy settings safely on startup.
+	// Recover any crashed prior session's OS proxy settings, Kill Switch routes,
+	// or Linux resolv.conf backup safely on startup.
 	if recErr := proxyMgr.RecoverStale(); recErr != nil &&
 		!errors.Is(recErr, platform.ErrUnsupported) &&
-		!errors.Is(recErr, platform.ErrProxyConflict) {
+		!errors.Is(recErr, platform.ErrProxyConflict) &&
+		!errors.Is(recErr, platform.ErrProxyLocked) {
 		r.logf("warning: stale system proxy recovery incomplete: %s", profiles.RedactError(recErr))
 	}
+	recoverKillSwitchForStateDir(stateDir, *memoryOnly)
+	// Always recover any stale Linux /etc/resolv.conf backup or orphaned TUN
+	// bypass routes BEFORE DNS resolution (addrCache.Prime) runs, even in
+	// --memory-only mode. Both are flock-protected and safe no-ops while a live
+	// VPN session holds the lock.
+	_ = recoverPlatformTunBypassRoutes()
+	_ = recoverPlatformResolvConf()
 
-	store, _, err := r.openStore(*stateDirFlag, *memoryOnly)
-	if err != nil {
-		r.logf("error: %s", profiles.RedactError(err))
-		return 1
-	}
-	loaded, err := store.Load(strings.TrimSpace(*profileID))
-	if err != nil {
-		r.logf("error: load profile: %s", profiles.RedactError(err))
-		return 1
+	var loaded *profiles.LoadedProfile
+	if useDirectInput {
+		raw, rerr := r.readProfileBytes(fpath)
+		if rerr != nil {
+			r.logf("error: read profile input: %s", profiles.RedactError(rerr))
+			return 1
+		}
+		defer clear(raw)
+
+		memStore, _, serr := r.openStore("", true)
+		if serr != nil {
+			r.logf("error: %s", profiles.RedactError(serr))
+			return 1
+		}
+		impOpts := profiles.ImportOptions{
+			Name:                *profileName,
+			AllowExternalListen: *allowExternal,
+			AllowEmptySOCKS5:    mode == core.ModeTUN,
+		}
+		meta, ierr := memStore.ImportAndSave(raw, impOpts, profiles.ModeDefaults{
+			AllowExternalListen: *allowExternal,
+			AllowEmptySOCKS5:    mode == core.ModeTUN,
+		})
+		if ierr != nil {
+			r.logf("error: load profile input: %s", profiles.RedactError(ierr))
+			return 1
+		}
+		loaded, err = memStore.Load(meta.ID)
+		if err != nil {
+			r.logf("error: load profile: %s", profiles.RedactError(err))
+			return 1
+		}
+	} else {
+		store, _, serr := r.openStore(*stateDirFlag, *memoryOnly)
+		if serr != nil {
+			r.logf("error: %s", profiles.RedactError(serr))
+			return 1
+		}
+		loaded, err = store.Load(pid)
+		if err != nil {
+			if *memoryOnly && errors.Is(err, profiles.ErrProfileNotFound) {
+				r.logf("error: load profile: %s (in --memory-only mode each process starts with an empty store; pass --file PATH or pipe profile via stdin)", profiles.RedactError(err))
+				return 1
+			}
+			r.logf("error: load profile: %s", profiles.RedactError(err))
+			return 1
+		}
 	}
 	extraSecrets := collectProfileSecrets(loaded.Config)
 
@@ -427,40 +685,62 @@ func (r *appRunner) cmdStart(ctx context.Context, args []string) int {
 		r.logf("notice: %s", profiles.SanitizeWithSecrets(msg, extraSecrets...))
 	}
 
-	var hooks core.SocketHooks
-	var tunHook core.TunHook
-	if mode == core.ModeTUN {
-		// Pre-resolve node and via addresses BEFORE switching routes/DNS so service
-		// sockets bypass TUN and never loop into tunnel DNS.
-		bypassIPs, ipCache := resolveServerBypassIPs(ctx, loaded.Servers)
-		if len(ipCache) > 0 {
-			hooks.ResolveIP = func(rctx context.Context, host string) (net.IP, error) {
-				key := strings.ToLower(strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(host), "["), "]"))
-				if ip, ok := ipCache[key]; ok {
-					cp := make(net.IP, len(ip))
-					copy(cp, ip)
-					return cp, nil
-				}
-				addrs, lerr := net.DefaultResolver.LookupIP(rctx, "ip", host)
-				if lerr != nil || len(addrs) == 0 {
-					if lerr != nil {
-						return nil, lerr
-					}
-					return nil, fmt.Errorf("no IP addresses for host")
-				}
-				return addrs[0], nil
+	if mode != core.ModeTUN && r.openTun == nil && r.killSwitchHook == nil {
+		if ep, herr := resolveHelperEndpoint(*helperIPC); herr == nil && isHelperAvailable(ep) {
+			if active, kerr := callHelperKillSwitchStatus(ep); kerr == nil && active {
+				r.logf("error: start session: Kill Switch is active from a previous TUN session; reconnect in TUN mode or disengage Kill Switch first")
+				return 1
 			}
 		}
+	}
+
+	if mode == core.ModeTUN && r.openTun == nil {
+		ep, err := desktopshared.EnsureTunHelper(ctx, *helperIPC)
+		if err != nil {
+			r.logf("error: prepare TUN helper: %s", profiles.RedactError(err))
+			return 1
+		}
+		*helperIPC = ep
+	}
+	var ksHook core.KillSwitchHook
+	if effectiveKillSwitch {
+		ksHook = r.selectKillSwitchHook(stateDir, *helperIPC, *memoryOnly)
+	}
+
+	var hooks core.SocketHooks
+	var tunHook core.TunHook
+	var addrCache *serverAddrCache
+	if mode == core.ModeTUN {
+		// Pre-resolve node and via addresses BEFORE switching routes/DNS so service
+		// sockets bypass TUN and never loop into tunnel DNS. Verify at least one
+		// working server/relay chain resolved before disengaging Kill Switch or
+		// touching OS routes.
+		addrCache = newServerAddrCache(loaded.Servers, r.resolveHost)
+		addrCache.SetFallbackLookup(desktopshared.BuildFallbackHostLookup(stateDir, *memoryOnly, *helperIPC))
+		if _, err := addrCache.PrimeAndValidate(ctx); err != nil {
+			r.logf("error: start session: %s", profiles.SanitizeWithSecrets(err.Error(), extraSecrets...))
+			return 1
+		}
+		if !*memoryOnly && stateDir != "" {
+			if fresh := addrCache.FreshHostIPMap(); len(fresh) > 0 {
+				_ = desktopshared.SavePersistedHostCache(stateDir, fresh, desktopshared.DefaultHostCacheTTL, time.Now().UTC())
+			}
+		}
+		hooks.ResolveIP = addrCache.Resolve
+		hooks.ResolveIPs = addrCache.ResolveAll
 		tunHook = &desktopTunHook{
 			opts: desktopTunOptions{
-				Name:       *tunName,
-				CIDR:       *tunCIDR,
-				DNS:        *tunDNS,
-				WintunPath: *wintunDLL,
-				IPv6Policy: ipv6Policy,
-				OpenTun:    r.tunOpener(),
-				Notice:     notice,
-				BypassIPs:  bypassIPs,
+				Name:          *tunName,
+				CIDR:          *tunCIDR,
+				DNS:           *tunDNS,
+				WintunPath:    *wintunDLL,
+				HelperIPCPath: *helperIPC,
+
+				IPv6Policy:     ipv6Policy,
+				OpenTun:        r.openTun,
+				Notice:         notice,
+				AddrCache:      addrCache,
+				KillSwitchHook: ksHook,
 			},
 		}
 	}
@@ -479,6 +759,9 @@ func (r *appRunner) cmdStart(ctx context.Context, args []string) int {
 		SystemProxy:         &desktopProxyHook{mgr: proxyMgr, notice: notice},
 		TunHook:             tunHook,
 		Notice:              notice,
+		SplitTunnel:         splitCfg,
+		KillSwitch:          effectiveKillSwitch,
+		KillSwitchHook:      ksHook,
 	}
 
 	sid, err := engine.Start(sigCtx, startReq)
@@ -486,6 +769,32 @@ func (r *appRunner) cmdStart(ctx context.Context, args []string) int {
 		r.logf("error: start session: %s", profiles.SanitizeWithSecrets(err.Error(), extraSecrets...))
 		return 1
 	}
+
+	// Monitor host sleep/wake transitions while session is active so transport
+	// pools reset and bypass routes refresh immediately after laptop suspend.
+	sleepCtx, sleepCancel := context.WithCancel(context.Background())
+	var sleepWG sync.WaitGroup
+	watchSleep := r.watchSleepFn
+	if watchSleep == nil {
+		watchSleep = platform.WatchSleepResume
+	}
+	sleepWG.Add(1)
+	go func() {
+		defer sleepWG.Done()
+		watchSleep(sleepCtx, func() {
+			if sleepCtx.Err() != nil {
+				return
+			}
+			engine.OnNetworkOrPowerChange()
+			if addrCache != nil {
+				rctx, cancel := context.WithTimeout(sleepCtx, 5*time.Second)
+				if rerr := addrCache.Refresh(rctx); rerr != nil {
+					notice("power resume bypass refresh failed: " + profiles.RedactError(rerr))
+				}
+				cancel()
+			}
+		})
+	}()
 
 	snap := redactSnapshot(engine.Snapshot(), extraSecrets...)
 	r.logf("session %d running (mode=%s socks5=%s http=%s ipc=%s)",
@@ -502,6 +811,9 @@ func (r *appRunner) cmdStart(ctx context.Context, args []string) int {
 			r.logf("error: control IPC server: %s", profiles.RedactError(serr))
 		}
 	}
+
+	sleepCancel()
+	sleepWG.Wait()
 
 	finalErr := stopEngine()
 	finalSnap := redactSnapshot(engine.Snapshot(), extraSecrets...)
@@ -685,154 +997,45 @@ func (r *appRunner) cmdDiagnose(ctx context.Context, args []string) int {
 	return 0
 }
 
-// helperTunUpParams defines the strict allowlisted JSON schema accepted by
-// helper `tun.up`. Any unknown field (such as profile keys, links, or commands)
-// is rejected immediately.
-type helperTunUpParams struct {
-	Name         string   `json:"name,omitempty"`
-	MTU          int      `json:"mtu,omitempty"`
-	IPv4CIDR     string   `json:"ipv4_cidr,omitempty"`
-	IPv6CIDR     string   `json:"ipv6_cidr,omitempty"`
-	DNSServers   []string `json:"dns_servers,omitempty"`
-	BypassIPs    []string `json:"bypass_ips,omitempty"`
-	RouteDefault *bool    `json:"route_default,omitempty"`
-	WintunDLLDir string   `json:"wintun_dll_dir,omitempty"`
-	WintunSHA256 string   `json:"wintun_sha256,omitempty"`
-}
-
-type helperTunStatus struct {
-	Active   bool   `json:"active"`
-	Name     string `json:"name,omitempty"`
-	MTU      int    `json:"mtu,omitempty"`
-	IPv4CIDR string `json:"ipv4_cidr,omitempty"`
-}
-
-type tunHelperState struct {
-	mu     sync.Mutex
-	dev    platform.TunDevice
-	cfg    platform.TunConfig
-	opener func(platform.TunConfig) (platform.TunDevice, error)
-}
-
-func (h *tunHelperState) handle(req platform.IPCRequest) (any, error) {
-	switch req.Op {
-	case platform.IPCOpTunUp:
-		return h.tunUp(req.Params)
-	case platform.IPCOpTunDown:
-		return h.tunDown()
-	case platform.IPCOpTunStatus:
-		return h.tunStatus(), nil
-	default:
-		// Minimal privileged helper strictly forbids all operations outside
-		// tun.up, tun.down, and tun.status.
-		return nil, fmt.Errorf("%w: %q", platform.ErrIPCUnknownOp, req.Op)
+// The session control socket dies with the client. Recovery must address
+// the independent helper directly, without starting a new session.
+func (r *appRunner) cmdHelperKillSwitch(args []string) int {
+	if len(args) == 0 || (args[0] != "status" && args[0] != "disengage") {
+		r.logf("usage: protom-desktop kill-switch status|disengage [--helper-ipc PATH]")
+		return 2
 	}
-}
-
-func (h *tunHelperState) tunUp(rawParams json.RawMessage) (any, error) {
-	var p helperTunUpParams
-	if len(bytes.TrimSpace(rawParams)) > 0 {
-		if looksLikeSecretArg(string(rawParams)) {
-			return nil, errors.New("helper refuses secret or link material in tun.up parameters")
-		}
-		dec := json.NewDecoder(bytes.NewReader(rawParams))
-		dec.DisallowUnknownFields()
-		if err := dec.Decode(&p); err != nil {
-			return nil, fmt.Errorf("invalid tun.up parameters: %s", profiles.RedactError(err))
-		}
-		if dec.More() {
-			return nil, errors.New("unexpected trailing JSON in tun.up parameters")
-		}
+	fs := newFlagSet("kill-switch")
+	path := fs.String("helper-ipc", "", "helper socket or named pipe")
+	if err := fs.Parse(args[1:]); err != nil || fs.NArg() != 0 {
+		r.logf("invalid kill-switch flags")
+		return 2
 	}
-
-	cfg := platform.DefaultTunConfig()
-	if strings.TrimSpace(p.Name) != "" {
-		cfg.Name = strings.TrimSpace(p.Name)
+	ep, err := resolveHelperEndpoint(*path)
+	if err == nil && args[0] == "disengage" {
+		err = callHelperKillSwitch(ep, "disengage", nil)
 	}
-	if p.MTU != 0 {
-		cfg.MTU = p.MTU
+	var active bool
+	if err == nil {
+		active, err = callHelperKillSwitchStatus(ep)
 	}
-	if strings.TrimSpace(p.IPv4CIDR) != "" {
-		cfg.IPv4CIDR = strings.TrimSpace(p.IPv4CIDR)
+	if err == nil {
+		err = r.writeJSON(helperKillSwitchStatus{Active: active})
 	}
-	if strings.TrimSpace(p.IPv6CIDR) != "" {
-		cfg.IPv6CIDR = strings.TrimSpace(p.IPv6CIDR)
-	}
-	if len(p.DNSServers) > 0 {
-		cfg.DNSServers = p.DNSServers
-	}
-	if p.RouteDefault != nil {
-		cfg.RouteDefault = *p.RouteDefault
-	}
-	cfg.WintunDLLDir = strings.TrimSpace(p.WintunDLLDir)
-	cfg.WintunSHA256 = strings.TrimSpace(p.WintunSHA256)
-
-	for _, s := range p.BypassIPs {
-		ip, err := netip.ParseAddr(strings.TrimSpace(s))
-		if err != nil {
-			return nil, fmt.Errorf("invalid bypass_ips entry %q", profiles.SanitizeText(s))
-		}
-		cfg.BypassIPs = append(cfg.BypassIPs, ip)
-	}
-
-	if err := cfg.Validate(); err != nil {
-		return nil, err
-	}
-
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.dev != nil {
-		return nil, errors.New("helper TUN device is already active")
-	}
-	if err := platform.PreflightTun(cfg); err != nil {
-		return nil, err
-	}
-	dev, err := h.opener(cfg)
 	if err != nil {
-		return nil, err
+		r.logf("error: kill-switch: %s", profiles.RedactError(err))
+		return 1
 	}
-	h.dev = dev
-	h.cfg = cfg
-	return helperTunStatus{
-		Active:   true,
-		Name:     dev.Name(),
-		MTU:      dev.MTU(),
-		IPv4CIDR: cfg.IPv4CIDR,
-	}, nil
-}
-
-func (h *tunHelperState) tunDown() (any, error) {
-	h.mu.Lock()
-	dev := h.dev
-	h.dev = nil
-	h.cfg = platform.TunConfig{}
-	h.mu.Unlock()
-
-	if dev != nil {
-		if err := dev.Close(); err != nil {
-			return nil, err
-		}
+	if args[0] == "disengage" && active {
+		return 1
 	}
-	return helperTunStatus{Active: false}, nil
-}
-
-func (h *tunHelperState) tunStatus() helperTunStatus {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.dev == nil {
-		return helperTunStatus{Active: false}
-	}
-	return helperTunStatus{
-		Active:   true,
-		Name:     h.dev.Name(),
-		MTU:      h.dev.MTU(),
-		IPv4CIDR: h.cfg.IPv4CIDR,
-	}
+	return 0
 }
 
 func (r *appRunner) cmdHelper(ctx context.Context, args []string) int {
 	fs := newFlagSet("helper")
 	ipcPath := fs.String("ipc-path", "", "local IPC socket / named pipe path for TUN helper")
+	allowUID := fs.Int("allow-uid", -1, "optional unprivileged Unix UID permitted to connect to the helper")
+	stateDirFlag := fs.String("state-dir", "", "optional state directory for helper Kill Switch recovery journal")
 	if err := fs.Parse(args); err != nil {
 		r.logf("error: helper flags: %s", profiles.RedactError(err))
 		return 2
@@ -845,21 +1048,61 @@ func (r *appRunner) cmdHelper(ctx context.Context, args []string) int {
 	endpoint := strings.TrimSpace(*ipcPath)
 	if endpoint == "" {
 		var err error
-		endpoint, err = platform.DefaultIPCEndpoint("helper")
+		if *allowUID >= 0 {
+			endpoint, err = platform.DefaultHelperIPCEndpointForUID(*allowUID)
+		} else {
+			endpoint, err = platform.DefaultHelperIPCEndpointForUID(os.Geteuid())
+		}
 		if err != nil {
 			r.logf("error: resolve helper IPC path: %s", profiles.RedactError(err))
 			return 1
 		}
 	}
 
-	state := &tunHelperState{opener: r.tunOpener()}
-	defer func() {
-		_, _ = state.tunDown()
-	}()
+	ksStateDir := strings.TrimSpace(*stateDirFlag)
+	// Never trust a user-supplied --state-dir for a root/elevated Kill Switch
+	// journal; always use the canonical root-owned journal directory.
+	if rootKSDir := defaultRootKillSwitchStateDir(); rootKSDir != "" {
+		ksStateDir = rootKSDir
+	}
 
-	srv, err := platform.NewIPCServer(endpoint, func(_ context.Context, _ platform.IPCPeer, req platform.IPCRequest) (any, error) {
-		return state.handle(req)
-	})
+	var ks desktopshared.KillSwitchController = r.helperKillSwitch
+	if ks == nil {
+		if r.openTun != nil {
+			ks = platform.NewKillSwitchWithoutFirewall(ksStateDir)
+		} else {
+			realKS := platform.NewKillSwitch(ksStateDir)
+			if ksStateDir != "" {
+				if adopted, rerr := realKS.AdoptOrRecover(); rerr != nil {
+					r.logf("warn: adopt/recover Kill Switch state: %s", profiles.RedactError(rerr))
+				} else if adopted {
+					r.logf("info: adopted active Kill Switch protection")
+				}
+			}
+			ks = realKS
+		}
+	} else if ksStateDir != "" {
+		if rerr := recoverKillSwitchFn(ksStateDir); rerr != nil {
+			r.logf("warn: recover Kill Switch state: %s", profiles.RedactError(rerr))
+		}
+	}
+
+	if rerr := recoverPlatformTunBypassRoutes(); rerr != nil {
+		r.logf("warn: recover TUN bypass routes: %s", profiles.RedactError(rerr))
+	}
+	if rerr := recoverPlatformResolvConf(); rerr != nil {
+		r.logf("warn: recover /etc/resolv.conf: %s", profiles.RedactError(rerr))
+	}
+
+	state := desktopshared.NewTunHelper(r.tunOpener(), ks, r.logf)
+	defer state.Shutdown()
+
+	var srvOpts platform.IPCServerOptions
+	if *allowUID >= 0 {
+		uid := *allowUID
+		srvOpts.AllowedUID = &uid
+	}
+	srv, err := platform.NewIPCServerWithOptions(endpoint, state.Handle, srvOpts)
 	if err != nil {
 		r.logf("error: bind helper IPC: %s", profiles.RedactError(err))
 		return 1

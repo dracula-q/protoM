@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"time"
 
 	"protom/internal/balance"
@@ -116,12 +117,20 @@ type SocketHooks struct {
 	DialContext func(ctx context.Context, network, addr string) (net.Conn, error)
 	ListenUDP   func(ctx context.Context, network, addr string) (*net.UDPConn, error)
 	ResolveIP   func(ctx context.Context, host string) (net.IP, error)
+	ResolveIPs  func(ctx context.Context, host string) ([]net.IP, error)
 }
 
 // SystemProxyHook abstracts OS system proxy configuration for ModeSystemProxy.
 type SystemProxyHook interface {
 	Apply(ctx context.Context, httpAddr string, socksAddr string) error
 	Restore(ctx context.Context) error
+}
+
+// KillSwitchHook abstracts OS firewall / packet-filter blocking to prevent
+// traffic leaks when a VPN session drops unexpectedly.
+type KillSwitchHook interface {
+	Engage(bypassIPs []netip.Addr) error
+	Disengage() error
 }
 
 // TunSession represents an active TUN data plane owned by a running session.
@@ -136,6 +145,21 @@ type TunStartRequest struct {
 	Balancer    *balance.Balancer
 	OnPayload   func(tx, rx int64)
 	OnServerErr func(err error)
+	// OnFatal is invoked asynchronously if the TUN device fails unexpectedly
+	// (e.g. EOF or closed descriptor) while the session is active.
+	OnFatal func(err error)
+	// SplitTunnel and SplitMatcher pass validated split-tunnel rules into TUN mode.
+	SplitTunnel  SplitTunnelConfig
+	SplitMatcher *SplitMatcher
+	// DirectDial and DirectUDP dial split-tunnel direct traffic outside the TUN interface.
+	DirectDial func(ctx context.Context, network, addr string) (net.Conn, error)
+	DirectUDP  func(ctx context.Context, network, addr string) (*net.UDPConn, error)
+	// HijackDNS enables port-53 DNS hijacking in the TUN stack (true by default in TUN mode).
+	HijackDNS bool
+	// KillSwitch indicates whether the session has Kill Switch armed (used by
+	// privileged TUN helpers to engage Kill Switch immediately on unexpected
+	// client death before tearing down TUN routes).
+	KillSwitch bool
 }
 
 // TunHook abstracts OS TUN creation and packet stack startup for ModeTUN.
@@ -176,6 +200,18 @@ type StartRequest struct {
 
 	// ConnectTimeout optionally overrides the transport handshake/dial timeout.
 	ConnectTimeout time.Duration
+
+	// SplitTunnel configures optional domain, CIDR, and per-app split tunneling.
+	SplitTunnel SplitTunnelConfig
+
+	// DisableDNSHijack disables default port-53 DNS hijacking in ModeTUN.
+	DisableDNSHijack bool
+
+	// KillSwitch enables automatic kill-switch engagement on unexpected session failure.
+	KillSwitch bool
+
+	// KillSwitchHook implements OS-level traffic blocking when KillSwitch is enabled.
+	KillSwitchHook KillSwitchHook
 }
 
 // Counters reports traffic and pool metrics for the current or last session.
@@ -216,28 +252,31 @@ type ServerSnapshot struct {
 
 // Snapshot is a consistent, secret-free point-in-time view of Engine state.
 type Snapshot struct {
-	SessionID   uint64           `json:"session_id"`
-	State       State            `json:"state"`
-	Mode        Mode             `json:"mode,omitempty"`
-	ProfileID   string           `json:"profile_id,omitempty"`
-	ProfileName string           `json:"profile_name,omitempty"`
-	SOCKS5Addr  string           `json:"socks5_addr,omitempty"`
-	HTTPAddr    string           `json:"http_addr,omitempty"`
-	ServerState ServerHealth     `json:"server_state"`
-	LastError   string           `json:"last_error,omitempty"`
-	StartedAt   time.Time        `json:"started_at,omitempty"`
-	UptimeSec   int64            `json:"uptime_sec"`
-	Counters    Counters         `json:"counters"`
-	Servers     []ServerSnapshot `json:"servers,omitempty"`
+	SessionID        uint64           `json:"session_id"`
+	State            State            `json:"state"`
+	Mode             Mode             `json:"mode,omitempty"`
+	ProfileID        string           `json:"profile_id,omitempty"`
+	ProfileName      string           `json:"profile_name,omitempty"`
+	SOCKS5Addr       string           `json:"socks5_addr,omitempty"`
+	HTTPAddr         string           `json:"http_addr,omitempty"`
+	ServerState      ServerHealth     `json:"server_state"`
+	LastError        string           `json:"last_error,omitempty"`
+	StartedAt        time.Time        `json:"started_at,omitempty"`
+	UptimeSec        int64            `json:"uptime_sec"`
+	KillSwitchActive bool             `json:"kill_switch_active"`
+	Counters         Counters         `json:"counters"`
+	Servers          []ServerSnapshot `json:"servers,omitempty"`
 }
 
 // Event is a versioned state/health notification delivered by Subscribe.
 type Event struct {
-	Version     int          `json:"version"`
-	SessionID   uint64       `json:"session"`
-	State       State        `json:"state"`
-	ServerState ServerHealth `json:"server"`
-	Error       string       `json:"error,omitempty"`
+	Version          int          `json:"version"`
+	SessionID        uint64       `json:"session"`
+	State            State        `json:"state"`
+	ServerState      ServerHealth `json:"server"`
+	Error            string       `json:"error,omitempty"`
+	KillSwitchActive bool         `json:"kill_switch_active"`
+	Notice           string       `json:"notice,omitempty"`
 }
 
 // ValidateOptions configures in-memory profile validation.

@@ -261,6 +261,31 @@ type connectKeySpec struct {
 	ModeAvailable bool
 	ReducedMotion bool
 	SweepStarted  time.Time
+	Labels        connectKeyLabels
+}
+
+// connectKeyLabels holds the localized Connect key labels.
+type connectKeyLabels struct {
+	Import, Cancel, Disconnect, Disconnecting, Connect string
+}
+
+func (l connectKeyLabels) withDefaults() connectKeyLabels {
+	if l.Import == "" {
+		l.Import = "Import profile"
+	}
+	if l.Cancel == "" {
+		l.Cancel = "Cancel"
+	}
+	if l.Disconnect == "" {
+		l.Disconnect = "Disconnect"
+	}
+	if l.Disconnecting == "" {
+		l.Disconnecting = "Disconnecting…"
+	}
+	if l.Connect == "" {
+		l.Connect = "Connect"
+	}
+	return l
 }
 
 func drawConnectKey(
@@ -276,19 +301,20 @@ func drawConnectKey(
 	box := image.Rect(0, 0, w, h)
 
 	interactive := true
+	lbls := spec.Labels.withDefaults()
 	var label string
 	switch {
 	case !spec.HasProfile:
-		label = "Import profile"
+		label = lbls.Import
 	case spec.State == core.StateStarting:
-		label = "Cancel"
+		label = lbls.Cancel
 	case spec.State == core.StateRunning:
-		label = "Disconnect"
+		label = lbls.Disconnect
 	case spec.State == core.StateStopping:
-		label = "Disconnecting…"
+		label = lbls.Disconnecting
 		interactive = false
 	default: // idle or failed
-		label = "Connect"
+		label = lbls.Connect
 		if !spec.ModeAvailable {
 			interactive = false
 		}
@@ -745,6 +771,7 @@ func drawSegmentedModes(
 	gtx layout.Context,
 	shaper *text.Shaper,
 	btns *[3]widget.Clickable,
+	labels [3]string,
 	selected core.Mode,
 	locked bool,
 ) layout.Dimensions {
@@ -772,7 +799,6 @@ func drawSegmentedModes(
 	)
 
 	modes := [3]core.Mode{core.ModeLocal, core.ModeSystemProxy, core.ModeTUN}
-	labels := [3]string{"Local", "Proxy", "TUN"}
 	innerW := w - 2*pad
 	segW := innerW / 3
 
@@ -885,5 +911,426 @@ func drawCheckboxRow(
 		cg.Constraints.Min = image.Pt(maxW, rowH)
 		setPointerCursor(cg)
 		return layout.Dimensions{Size: image.Pt(maxW, rowH)}
+	})
+}
+
+// drawSegmentedTabs renders an N-way 36dp segmented track (Settings section
+// tabs, language and split-tunnel pickers) in the same tactile key-cap
+// language as the mode selector (§4.2). Segments share the width equally when
+// every localized label fits, otherwise widths follow the label lengths so no
+// label is ever truncated.
+func drawSegmentedTabs(
+	gtx layout.Context,
+	shaper *text.Shaper,
+	btns []widget.Clickable,
+	labels []string,
+	selected int,
+	enabled bool,
+) layout.Dimensions {
+	n := min(len(btns), len(labels))
+	w := gtx.Constraints.Max.X
+	h := gtx.Dp(theme.SegmentedHeight)
+	if n == 0 {
+		return layout.Dimensions{Size: image.Pt(w, h)}
+	}
+	r := gtx.Dp(theme.SegmentedRadius)
+	pad := gtx.Dp(theme.SegmentedPad)
+	segH := gtx.Dp(theme.SegmentHeight)
+	segR := gtx.Dp(theme.SegmentRadius)
+	hairline := max(1, gtx.Dp(theme.BorderHairline))
+	alpha := float32(1.0)
+	if !enabled {
+		alpha = theme.OpacityDisabled
+	}
+
+	trackBox := image.Rect(0, 0, w, h)
+	drawBorderedRRect(gtx.Ops, trackBox, r, hairline,
+		theme.WithAlpha(theme.LineDefault, alpha), theme.WithAlpha(theme.SurfaceS1, alpha))
+
+	innerW := w - 2*pad
+	labelPad := gtx.Dp(theme.Space16)
+	lw := make([]int, n)
+	need := 0
+	maxNeed := 0
+	for i := 0; i < n; i++ {
+		lw[i] = measureStyledText(gtx, shaper, theme.StyleLabelSmall, 1, labels[i]).Size.X + labelPad
+		need += lw[i]
+		maxNeed = max(maxNeed, lw[i])
+	}
+	widths := make([]int, n)
+	if maxNeed*n <= innerW {
+		for i := range widths {
+			widths[i] = innerW / n
+		}
+	} else {
+		extra := max(0, innerW-need) / n
+		for i := range widths {
+			widths[i] = lw[i] + extra
+		}
+	}
+	// Give rounding slack to the last segment so the track is filled exactly.
+	sum := 0
+	for i := 0; i < n-1; i++ {
+		sum += widths[i]
+	}
+	widths[n-1] = max(1, innerW-sum)
+
+	sx := pad
+	for i := 0; i < n; i++ {
+		sw := widths[i]
+		segRect := image.Rect(0, 0, sw, segH)
+		isSel := i == selected
+		idx := i
+		off := op.Offset(image.Pt(sx, pad)).Push(gtx.Ops)
+		sgtx := gtx
+		sgtx.Constraints = layout.Exact(segRect.Size())
+		render := func(gtx layout.Context) layout.Dimensions {
+			hovered := enabled && btns[idx].Hovered()
+			pressed := enabled && btns[idx].Pressed()
+			lblCol := theme.WithAlpha(theme.TextTertiary, alpha)
+			if isSel {
+				fill := theme.SurfaceS3
+				if pressed {
+					fill = theme.SurfaceS4
+				}
+				fillRRect(gtx.Ops, segRect, segR, theme.WithAlpha(fill, alpha))
+				cs := clip.UniformRRect(segRect, segR).Push(gtx.Ops)
+				fillRect(gtx.Ops, image.Rect(0, 0, sw, hairline), theme.WithAlpha(theme.LineHighlight, alpha))
+				cs.Pop()
+				lblCol = theme.WithAlpha(theme.TextPrimary, alpha)
+			} else if hovered {
+				lblCol = theme.WithAlpha(theme.TextSecondary, alpha)
+			}
+			m := measureStyledText(gtx, shaper, theme.StyleLabelSmall, 1, labels[idx])
+			loff := op.Offset(image.Pt(max(0, (sw-m.Size.X)/2), max(0, (segH-m.Size.Y)/2))).Push(gtx.Ops)
+			lgtx := gtx
+			lgtx.Constraints = layout.Constraints{Max: image.Pt(sw, segH)}
+			layoutStyledText(lgtx, shaper, theme.StyleLabelSmall, lblCol, text.Start, 1, labels[idx])
+			loff.Pop()
+			if enabled {
+				cg := gtx
+				cg.Constraints.Min = segRect.Size()
+				setPointerCursor(cg)
+			}
+			semantic.Button.Add(gtx.Ops)
+			semantic.SelectedOp(isSel).Add(gtx.Ops)
+			return layout.Dimensions{Size: segRect.Size()}
+		}
+		if enabled {
+			btns[idx].Layout(sgtx, render)
+		} else {
+			render(sgtx)
+		}
+		off.Pop()
+		sx += sw
+	}
+	return layout.Dimensions{Size: trackBox.Size()}
+}
+
+// Key switch geometry: a flat 36x20 key with a 14dp cap (radius sm/xs, never
+// pill-shaped). Off: dark cap on the left. On: cream cap on the right.
+const (
+	keySwitchW unit.Dp = 36
+	keySwitchH unit.Dp = 20
+	keySwitchK unit.Dp = 14
+)
+
+func drawKeySwitch(gtx layout.Context, on, enabled, hovered bool, surfaceBg color.NRGBA) layout.Dimensions {
+	w, h := gtx.Dp(keySwitchW), gtx.Dp(keySwitchH)
+	k := gtx.Dp(keySwitchK)
+	hairline := max(1, gtx.Dp(theme.BorderHairline))
+	alpha := float32(1)
+	if !enabled {
+		alpha = theme.OpacityDisabled
+	}
+	border, fill, capCol := theme.LineStrong, surfaceBg, theme.TextTertiary
+	if on {
+		border, fill, capCol = theme.LineHover, theme.SurfaceS3, theme.AccentBase
+	}
+	if hovered && enabled {
+		border = theme.LineHover
+	}
+	box := image.Rect(0, 0, w, h)
+	drawBorderedRRect(gtx.Ops, box, gtx.Dp(theme.RadiusSM), hairline,
+		theme.WithAlpha(border, alpha), theme.WithAlpha(fill, alpha))
+	inset := (h - k) / 2
+	x := inset
+	if on {
+		x = w - inset - k
+	}
+	fillRRect(gtx.Ops, image.Rect(x, inset, x+k, inset+k), gtx.Dp(theme.RadiusXS), theme.WithAlpha(capCol, alpha))
+	return layout.Dimensions{Size: box.Size()}
+}
+
+// drawSwitchRow renders a full-width preference row: `body` title, optional
+// `caption` helper below it and a key switch on the right. The whole row is
+// one hit target (hover s2, pressed s3), min 56dp, growing with wrapped text.
+func drawSwitchRow(
+	gtx layout.Context,
+	shaper *text.Shaper,
+	btn *widget.Clickable,
+	title, caption string,
+	on, enabled bool,
+	surfaceBg color.NRGBA,
+) layout.Dimensions {
+	w := gtx.Constraints.Max.X
+	gutter := gtx.Dp(theme.GutterDesktop)
+	swW := gtx.Dp(keySwitchW)
+	txtW := max(60, w-2*gutter-swW-gtx.Dp(theme.Space16))
+
+	tg := gtx
+	tg.Constraints = layout.Constraints{Max: image.Pt(txtW, gtx.Dp(200))}
+	rec := op.Record(gtx.Ops)
+	titleCol := theme.TextPrimary
+	if !enabled {
+		titleCol = theme.TextDisabled
+	}
+	tDims := layoutStyledText(tg, shaper, theme.StyleBody, titleCol, text.Start, 2, title)
+	tCall := rec.Stop()
+	var cDims layout.Dimensions
+	var cCall op.CallOp
+	if caption != "" {
+		rec = op.Record(gtx.Ops)
+		cDims = layoutStyledText(tg, shaper, theme.StyleCaption, theme.TextTertiary, text.Start, 3, caption)
+		cCall = rec.Stop()
+	}
+	contentH := tDims.Size.Y
+	if caption != "" {
+		contentH += gtx.Dp(theme.Space2) + cDims.Size.Y
+	}
+	rowH := max(gtx.Dp(56), contentH+2*gtx.Dp(theme.Space12))
+
+	draw := func(gtx layout.Context) layout.Dimensions {
+		bg := surfaceBg
+		if enabled && btn.Pressed() {
+			bg = theme.SurfaceS3
+			fillRect(gtx.Ops, image.Rect(0, 0, w, rowH), bg)
+		} else if enabled && btn.Hovered() {
+			bg = theme.SurfaceS2
+			fillRect(gtx.Ops, image.Rect(0, 0, w, rowH), bg)
+		}
+		y := (rowH - contentH) / 2
+		o := op.Offset(image.Pt(gutter, y)).Push(gtx.Ops)
+		tCall.Add(gtx.Ops)
+		o.Pop()
+		if caption != "" {
+			o = op.Offset(image.Pt(gutter, y+tDims.Size.Y+gtx.Dp(theme.Space2))).Push(gtx.Ops)
+			cCall.Add(gtx.Ops)
+			o.Pop()
+		}
+		so := op.Offset(image.Pt(w-gutter-swW, (rowH-gtx.Dp(keySwitchH))/2)).Push(gtx.Ops)
+		drawKeySwitch(gtx, on, enabled, enabled && btn.Hovered(), bg)
+		so.Pop()
+		if enabled {
+			cg := gtx
+			cg.Constraints.Min = image.Pt(w, rowH)
+			setPointerCursor(cg)
+		}
+		semantic.Switch.Add(gtx.Ops)
+		semantic.SelectedOp(on).Add(gtx.Ops)
+		semantic.LabelOp(title).Add(gtx.Ops)
+		return layout.Dimensions{Size: image.Pt(w, rowH)}
+	}
+	gtx.Constraints = layout.Exact(image.Pt(w, rowH))
+	if !enabled {
+		return draw(gtx)
+	}
+	return btn.Layout(gtx, draw)
+}
+
+// drawProgressBar draws the 2dp determinate progress bar (§4.4): line.default
+// track with a cream fill for frac in [0, 1].
+func drawProgressBar(gtx layout.Context, r image.Rectangle, frac float32) {
+	rad := gtx.Dp(theme.RadiusXS)
+	fillRRect(gtx.Ops, r, rad, theme.LineDefault)
+	if frac <= 0 {
+		return
+	}
+	if frac > 1 {
+		frac = 1
+	}
+	fw := int(float32(r.Dx()) * frac)
+	if fw > 0 {
+		fillRRect(gtx.Ops, image.Rect(r.Min.X, r.Min.Y, r.Min.X+fw, r.Max.Y), rad, theme.AccentBase)
+	}
+}
+
+// drawCloseIconButton renders a 32dp ghost key holding the 12dp close glyph
+// (list item removal).
+func drawCloseIconButton(gtx layout.Context, btn *widget.Clickable, enabled bool) layout.Dimensions {
+	sz := gtx.Dp(theme.OverflowBtnSize)
+	r := gtx.Dp(theme.ButtonGhostRadius)
+	box := image.Rect(0, 0, sz, sz)
+	draw := func(gtx layout.Context) layout.Dimensions {
+		col := theme.TextTertiary
+		if !enabled {
+			col = theme.TextDisabled
+		} else if btn.Pressed() {
+			fillRRect(gtx.Ops, box, r, theme.SurfaceS3)
+			col = theme.TextPrimary
+		} else if btn.Hovered() {
+			fillRRect(gtx.Ops, box, r, theme.SurfaceS2)
+			col = theme.TextPrimary
+		}
+		iconPx := gtx.Dp(theme.IconSize)
+		off := op.Offset(image.Pt((sz-iconPx)/2, (sz-iconPx)/2)).Push(gtx.Ops)
+		drawCloseGlyph(gtx, col)
+		off.Pop()
+		if enabled {
+			cg := gtx
+			cg.Constraints.Min = box.Size()
+			setPointerCursor(cg)
+		}
+		semantic.Button.Add(gtx.Ops)
+		return layout.Dimensions{Size: box.Size()}
+	}
+	gtx.Constraints = layout.Exact(box.Size())
+	if !enabled {
+		return draw(gtx)
+	}
+	return btn.Layout(gtx, draw)
+}
+
+// =============================================================================
+// Live throughput sparkline (TX / RX bytes per second)
+// =============================================================================
+
+// sparkScaleFloorBps keeps near-idle traffic (keepalives, DNS) visually flat
+// instead of auto-scaling a few hundred bytes into full-height spikes.
+const sparkScaleFloorBps = 8_000.0
+
+// sparkline stroke widths in dp: RX is the primary (cream) series.
+const (
+	sparkRxStrokeDp float32 = 1.5
+	sparkTxStrokeDp float32 = 1.0
+)
+
+// sparklineSpec describes one throughput sparkline frame. Samples are
+// chronological (oldest first); Slots is the fixed horizontal capacity
+// (60 one-second samples) so the newest point always sits on the right edge
+// and the line fills in from the right while a session warms up.
+type sparklineSpec struct {
+	Rx    []float64
+	Tx    []float64
+	Slots int
+	// Live draws cream RX / bone TX; retained (stopped) sessions draw both in
+	// the tertiary bone so the band reads as history, not activity.
+	Live bool
+}
+
+// sparklineScale returns the shared vertical scale (bytes/s mapped to the
+// full plot height): the peak of both series with 15% headroom, never below
+// sparkScaleFloorBps.
+func sparklineScale(rx, tx []float64) float64 {
+	peak := 0.0
+	for _, v := range rx {
+		peak = max(peak, v)
+	}
+	for _, v := range tx {
+		peak = max(peak, v)
+	}
+	return max(sparkScaleFloorBps, peak*1.15)
+}
+
+// sparklinePoints maps a series onto the plot box. It is pure (no ops) so it
+// can be unit-tested: x is right-aligned across slots, y grows downward with
+// 0 B/s on bottomY and scale on topY.
+func sparklinePoints(series []float64, slots int, w, topY, bottomY, scale float32) []f32.Point {
+	n := len(series)
+	if n == 0 {
+		return nil
+	}
+	if slots < n {
+		slots = n
+	}
+	pts := make([]f32.Point, n)
+	span := bottomY - topY
+	for i, v := range series {
+		var x float32
+		if slots <= 1 {
+			x = w
+		} else {
+			x = float32(slots-n+i) / float32(slots-1) * w
+		}
+		if !(v > 0) { // negative / NaN
+			v = 0
+		}
+		frac := float32(v) / scale
+		if frac > 1 {
+			frac = 1
+		}
+		pts[i] = f32.Pt(x, bottomY-frac*span)
+	}
+	return pts
+}
+
+// drawThroughputSparkline renders the quiet monochrome sparkline inside
+// gtx.Constraints.Max: a 1dp line.subtle top frame, a 1dp line.default
+// baseline, the TX polyline in muted bone and the RX polyline in cream over a
+// barely-there cream wash. Nothing animates: the band repaints only on the 1s
+// telemetry tick, which keeps it calm and ReducedMotion-safe by construction.
+func drawThroughputSparkline(gtx layout.Context, spec sparklineSpec) layout.Dimensions {
+	w, h := gtx.Constraints.Max.X, gtx.Constraints.Max.Y
+	size := image.Pt(w, h)
+	if w <= 0 || h <= 0 {
+		return layout.Dimensions{Size: size}
+	}
+	hairline := max(1, gtx.Dp(theme.BorderHairline))
+	fillRect(gtx.Ops, image.Rect(0, 0, w, hairline), theme.LineSubtle)
+	fillRect(gtx.Ops, image.Rect(0, h-hairline, w, h), theme.LineDefault)
+	if len(spec.Rx) == 0 && len(spec.Tx) == 0 {
+		return layout.Dimensions{Size: size}
+	}
+
+	area := clip.Rect(image.Rect(0, hairline, w, h-hairline)).Push(gtx.Ops)
+	defer area.Pop()
+
+	pxPerDp := gtx.Metric.PxPerDp
+	if pxPerDp <= 0 {
+		pxPerDp = 1
+	}
+	rxW := sparkRxStrokeDp * pxPerDp
+	txW := sparkTxStrokeDp * pxPerDp
+	scale := float32(sparklineScale(spec.Rx, spec.Tx))
+	topY := float32(hairline) + float32(gtx.Dp(theme.Space4))
+	// 0 B/s rests exactly on the baseline so an idle line *is* the baseline.
+	bottomY := float32(h-hairline) - rxW/2
+	fw := float32(w) - rxW/2
+
+	// Wash alphas are tiny on purpose: Gio blends in linear light, so ~1.6%
+	// cream over obsidian lands near surface.s3 — a hint of area, not a fill.
+	rxStroke, rxWash, txStroke := theme.AccentBase, theme.WithAlpha(theme.AccentBase, 0.016), theme.WithAlpha(theme.TextSecondary, 0.85)
+	if !spec.Live {
+		rxStroke, rxWash, txStroke = theme.TextTertiary, theme.WithAlpha(theme.TextTertiary, 0.02), theme.TextDisabled
+	}
+
+	rxPts := sparklinePoints(spec.Rx, spec.Slots, fw, topY, bottomY, scale)
+	txPts := sparklinePoints(spec.Tx, spec.Slots, fw, topY, bottomY, scale)
+
+	if len(rxPts) > 1 {
+		var p clip.Path
+		p.Begin(gtx.Ops)
+		p.MoveTo(f32.Pt(rxPts[0].X, float32(h-hairline)))
+		for _, pt := range rxPts {
+			p.LineTo(pt)
+		}
+		p.LineTo(f32.Pt(rxPts[len(rxPts)-1].X, float32(h-hairline)))
+		p.Close()
+		paint.FillShape(gtx.Ops, rxWash, clip.Outline{Path: p.End()}.Op())
+	}
+	strokePolyline(gtx.Ops, txPts, txW, txStroke)
+	strokePolyline(gtx.Ops, rxPts, rxW, rxStroke)
+	return layout.Dimensions{Size: size}
+}
+
+func strokePolyline(ops *op.Ops, pts []f32.Point, widthPx float32, col color.NRGBA) {
+	if len(pts) < 2 {
+		return
+	}
+	strokeSegmentPath(ops, widthPx, col, func(p *clip.Path) {
+		p.MoveTo(pts[0])
+		for _, pt := range pts[1:] {
+			p.LineTo(pt)
+		}
 	})
 }

@@ -3,6 +3,7 @@
 package platform
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -16,6 +17,76 @@ import (
 
 	"golang.org/x/sys/windows"
 )
+
+// SupportsIPCFDPassing reports whether local IPC supports passing OS file
+// descriptors out-of-band (Unix SCM_RIGHTS). Windows Named Pipes do not pass
+// Unix file descriptors.
+func SupportsIPCFDPassing() bool { return false }
+
+func closeIPCFD(int) {}
+
+func writeJSONLineWithFDs(net.Conn, any, []int) error { return ErrUnsupported }
+
+func readLineBoundedWithFDs(conn net.Conn, limit int) ([]byte, []int, error) {
+	line, err := readLineBounded(bufio.NewReaderSize(conn, 4096), limit)
+	return line, nil, err
+}
+
+// StartTunDataPipe binds an authenticated Windows Named Pipe at pipeName (with
+// the same current-user/LocalSystem SDDL and client-SID verification as
+// IPCServer) and starts pumping L3 packets between dev and the first connected
+// client in the background. When the client disconnects or crashes (pipe EOF),
+// onClientDisconnect is invoked at most once so the helper can engage Kill Switch
+// and tear down Wintun, routes, and DNS immediately. If onClientDisconnect
+// returns keepDeviceOpen == true, only the data pipe is closed and dev remains
+// open (e.g. as an emergency traffic block).
+func StartTunDataPipe(ctx context.Context, pipeName string, dev TunDevice, onClientDisconnect func() (keepDeviceOpen bool)) (*TunDataPipeServer, error) {
+	if dev == nil {
+		return nil, errors.New("platform: StartTunDataPipe requires non-nil TunDevice")
+	}
+	if strings.TrimSpace(pipeName) == "" {
+		var err error
+		pipeName, err = DefaultIPCEndpoint("tun-data")
+		if err != nil {
+			return nil, err
+		}
+	}
+	ln, err := listenIPCWithOptions(pipeName, IPCServerOptions{})
+	if err != nil {
+		return nil, err
+	}
+	return startTunDataListener(ctx, ln, dev, onClientDisconnect), nil
+}
+
+// ServeTunDataPipe binds an authenticated Windows Named Pipe at pipeName, waits
+// for the client to connect, bridges L3 packets to dev via BridgeTunToStream,
+// and blocks until the client disconnects/crashes or ctx is cancelled.
+func ServeTunDataPipe(ctx context.Context, pipeName string, dev TunDevice, onClientDisconnect func() (keepDeviceOpen bool)) error {
+	srv, err := StartTunDataPipe(ctx, pipeName, dev, onClientDisconnect)
+	if err != nil {
+		return err
+	}
+	<-srv.Done()
+	return srv.Err()
+}
+
+// DialTunDataPipe connects to an authenticated Windows helper TUN data Named
+// Pipe and wraps it as a length-prefixed L3 TunDevice.
+func DialTunDataPipe(ctx context.Context, pipeName, name string, mtu int, onClose func() error) (TunDevice, error) {
+	if strings.TrimSpace(pipeName) == "" {
+		return nil, errors.New("platform: DialTunDataPipe requires a non-empty pipe name")
+	}
+	conn, err := dialIPC(ctx, pipeName)
+	if err != nil {
+		return nil, err
+	}
+	dev, err := NewStreamTunDevice(conn, name, mtu, onClose)
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return dev, nil
+}
 
 const (
 	pipeRejectRemoteClients = 0x00000008
@@ -56,6 +127,22 @@ func DefaultIPCEndpoint(name string) (string, error) {
 	return fmt.Sprintf(`\\.\pipe\protom-desktop-%s-%s`, safe, userPart), nil
 }
 
+// DefaultHelperIPCEndpointForUID returns the default Windows Named Pipe path
+// for the privileged helper. UID selection is Unix-specific.
+func DefaultHelperIPCEndpointForUID(int) (string, error) {
+	return DefaultIPCEndpoint("helper")
+}
+
+// HelperIPCEndpointCandidates returns the ordered list of helper IPC endpoints
+// to probe on Windows.
+func HelperIPCEndpointCandidates(int) []string {
+	ep, err := DefaultIPCEndpoint("helper")
+	if err != nil || ep == "" {
+		return nil
+	}
+	return []string{ep}
+}
+
 type windowsIPCListener struct {
 	path       string
 	sd         *windows.SECURITY_DESCRIPTOR
@@ -68,6 +155,10 @@ type windowsIPCListener struct {
 }
 
 func listenIPC(endpoint string) (ipcListener, error) {
+	return listenIPCWithOptions(endpoint, IPCServerOptions{})
+}
+
+func listenIPCWithOptions(endpoint string, _ IPCServerOptions) (ipcListener, error) {
 	if !strings.HasPrefix(endpoint, `\\.\pipe\`) {
 		return nil, fmt.Errorf("platform: Windows IPC endpoint must start with \\\\.\\pipe\\ (got %q)", endpoint)
 	}

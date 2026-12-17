@@ -1,6 +1,9 @@
 package dev.protom.client.vpn
 
 import android.os.ParcelFileDescriptor
+import dev.protom.client.state.Formatters
+import dev.protom.client.state.SessionState
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Minimal abstraction over ParcelFileDescriptor for strict single-owner FD
@@ -47,6 +50,76 @@ object TunFdOwnership {
             if (!detached) {
                 runCatching { descriptor.close() }
             }
+        }
+    }
+}
+
+sealed class VpnStartOutcome {
+    data class Started(val fd: Int) : VpnStartOutcome()
+    data class Busy(val reason: String) : VpnStartOutcome()
+    data object Cancelled : VpnStartOutcome()
+    data object EstablishNull : VpnStartOutcome()
+    data class Failed(val error: Throwable, val isBusy: Boolean) : VpnStartOutcome()
+}
+
+private class VpnStartCancelledException : RuntimeException("VPN stop requested")
+
+/**
+ * Serializes VPN start attempts BEFORE VpnService.Builder.establish() so
+ * concurrent or overlapping start commands cannot race to create a second TUN
+ * interface or clobber an active session's state.
+ */
+class VpnStartCoordinator {
+    private val startInProgress = AtomicBoolean(false)
+
+    val isStarting: Boolean
+        get() = startInProgress.get()
+
+    fun tryStart(
+        isStopping: () -> Boolean,
+        currentState: () -> SessionState,
+        onBeforeEstablish: () -> Unit = {},
+        establish: () -> TunDescriptor?,
+        startWithDetachedFd: (fd: Int) -> Unit,
+    ): VpnStartOutcome {
+        if (!startInProgress.compareAndSet(false, true)) {
+            return VpnStartOutcome.Busy("busy: VPN start already in progress")
+        }
+        try {
+            if (isStopping()) {
+                return VpnStartOutcome.Busy("busy: VPN session is stopping")
+            }
+            val state = currentState()
+            if (state == SessionState.STARTING || state == SessionState.RUNNING || state == SessionState.STOPPING) {
+                return VpnStartOutcome.Busy("busy: VPN session is already active")
+            }
+
+            onBeforeEstablish()
+
+            if (isStopping()) {
+                return VpnStartOutcome.Cancelled
+            }
+
+            val handoff = TunFdOwnership.handoffAndStart(
+                establish = establish,
+                beforeDetach = {
+                    if (isStopping()) {
+                        throw VpnStartCancelledException()
+                    }
+                },
+                startWithDetachedFd = startWithDetachedFd,
+            )
+            return when (handoff) {
+                TunHandoffResult.EstablishNull -> VpnStartOutcome.EstablishNull
+                is TunHandoffResult.Started -> VpnStartOutcome.Started(handoff.fd)
+            }
+        } catch (_: VpnStartCancelledException) {
+            return VpnStartOutcome.Cancelled
+        } catch (err: Throwable) {
+            val (_, code) = Formatters.classifyError(err.message)
+            return VpnStartOutcome.Failed(error = err, isBusy = code == "BUSY")
+        } finally {
+            startInProgress.set(false)
         }
     }
 }

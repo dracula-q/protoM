@@ -149,3 +149,42 @@ func validateHostPort(addr string) error {
 	}
 	return nil
 }
+
+// LinkAddress combines a public address (host or host:port) with the server's
+// listening port or range. A bare host takes the ports from listen; host:port
+// is used as given (for servers behind port forwarding).
+func LinkAddress(public, listen string) (server string, lo, hi int, err error) {
+	public = strings.TrimSpace(public)
+	if public == "" {
+		return "", 0, 0, errors.New("empty public address")
+	}
+	_, lo, hi, err = netx.SplitPortRange(listen)
+	if err != nil {
+		return "", 0, 0, err
+	}
+	if host, port, err := net.SplitHostPort(public); err == nil {
+		if host == "" {
+			return "", 0, 0, errors.New("empty host")
+		}
+		if hi > lo {
+			return "", 0, 0, fmt.Errorf("listen is a port range: give only the host, not %s", public)
+		}
+		p, perr := strconv.Atoi(port)
+		if perr != nil || p < 1 || p > 65535 {
+			return "", 0, 0, fmt.Errorf("bad port %q", port)
+		}
+		return net.JoinHostPort(host, port), 0, 0, nil
+	}
+	if lo == 0 {
+		return "", 0, 0, errors.New("listen has no fixed port: give host:port")
+	}
+	host := strings.Trim(public, "[]")
+	if host == "" || strings.ContainsAny(host, " \t\r\n/") {
+		return "", 0, 0, fmt.Errorf("invalid public host %q", public)
+	}
+	server = net.JoinHostPort(host, strconv.Itoa(lo))
+	if hi == lo {
+		return server, 0, 0, nil
+	}
+	return server, lo, hi, nil
+}

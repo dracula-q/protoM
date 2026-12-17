@@ -25,6 +25,101 @@ enum class ServerHealth(val wireValue: String) {
     }
 }
 
+enum class SplitTunnelMode(val wireValue: String) {
+    DISABLED("disabled"),
+    EXCLUDE("exclude"),
+    INCLUDE("include");
+
+    companion object {
+        fun fromWire(value: String?): SplitTunnelMode = when (value?.trim()?.lowercase()) {
+            "exclude", "bypass" -> EXCLUDE
+            "include", "only" -> INCLUDE
+            else -> DISABLED
+        }
+    }
+}
+
+data class SplitTunnelUi(
+    val mode: SplitTunnelMode = SplitTunnelMode.DISABLED,
+    val domains: List<String> = emptyList(),
+    val cidrs: List<String> = emptyList(),
+    val apps: List<String> = emptyList(),
+)
+
+data class InstalledAppInfo(
+    val packageName: String,
+    val label: String,
+)
+
+data class SubscriptionUi(
+    val id: String,
+    val name: String,
+    val url: String,
+    val autoUpdate: Boolean = true,
+    val intervalHours: Int = 24,
+    val lastUpdated: String = "",
+    val lastError: String = "",
+    val uploadBytes: Long = 0L,
+    val downloadBytes: Long = 0L,
+    val totalBytes: Long = 0L,
+    val expireUnix: Long = 0L,
+) {
+    val usedBytes: Long
+        get() = (uploadBytes + downloadBytes).coerceAtLeast(0L)
+
+    val usageFraction: Float?
+        get() = if (totalBytes > 0L) (usedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else null
+}
+
+data class SettingsUi(
+    val selectedProfileId: String = "",
+    val startOnBoot: Boolean = false,
+    val autoConnect: Boolean = false,
+    val killSwitch: Boolean = false,
+    val language: String = "auto",
+    val splitTunnel: SplitTunnelUi = SplitTunnelUi(),
+    val autoUpdateCheck: Boolean = true,
+    val updateRepo: String = "protom-vpn/protom",
+    val updateEndpoint: String = "",
+    val skippedVersion: String = "",
+)
+
+data class ReleaseInfoUi(
+    val updateAvailable: Boolean = false,
+    val currentVersion: String = "",
+    val version: String = "",
+    val releaseNotes: String = "",
+    val publishedAt: String = "",
+    val assetName: String = "",
+    val assetUrl: String = "",
+    val assetSize: Long = 0L,
+    val checksumsUrl: String = "",
+    val htmlUrl: String = "",
+    val rawJson: String = "",
+)
+
+data class UpdateUiState(
+    val currentVersion: String = "1.0.0",
+    val checking: Boolean = false,
+    val downloading: Boolean = false,
+    val downloadProgress: Float = 0f,
+    val downloadedApkPath: String? = null,
+    val release: ReleaseInfoUi? = null,
+    val error: String = "",
+    val checkedOnce: Boolean = false,
+) {
+    val hasAvailableUpdate: Boolean
+        get() = release != null && release.updateAvailable
+}
+
+data class SubscriptionsUiState(
+    val items: List<SubscriptionUi> = emptyList(),
+    val adding: Boolean = false,
+    val updatingIds: Set<String> = emptySet(),
+    val updatingAll: Boolean = false,
+    val error: String = "",
+)
+
 data class ProfileMetaUi(
     val id: String,
     val name: String,
@@ -33,6 +128,7 @@ data class ProfileMetaUi(
     val balanceMode: String,
     val hasAuth: Boolean,
     val allowExternalListen: Boolean,
+    val subscriptionId: String = "",
 )
 
 data class ServerSnapshotUi(
@@ -79,6 +175,7 @@ data class SnapshotUi(
     val ipv6Policy: String = "block",
     val storageMode: String = "keystore",
     val inMemoryOnly: Boolean = false,
+    val killSwitchActive: Boolean = false,
     val counters: CountersUi = CountersUi(),
     val servers: List<ServerSnapshotUi> = emptyList(),
 )
@@ -89,6 +186,8 @@ data class LifecycleEventUi(
     val state: SessionState,
     val server: ServerHealth,
     val error: String,
+    val killSwitchActive: Boolean = false,
+    val notice: String = "",
 )
 
 data class ValidationResultUi(
@@ -126,7 +225,50 @@ enum class ActiveSheet {
     NONE,
     PROFILES,
     DIAGNOSTICS,
+    SETTINGS,
 }
+
+enum class SettingsTab {
+    GENERAL,
+    NETWORK,
+    SUBSCRIPTIONS,
+    UPDATES,
+}
+
+enum class DiagnosticsTab {
+    DIAGNOSTICS,
+    LOGS,
+}
+
+data class TrafficSampleUi(
+    val timestampMs: Long,
+    val txBps: Double,
+    val rxBps: Double,
+)
+
+data class LogEntryUi(
+    val seq: Long,
+    val time: String,
+    val level: String,
+    val component: String,
+    val message: String,
+)
+
+/**
+ * Strongly typed callback bundle passed from MainActivity to DiagnosticsSheet.
+ */
+data class DiagnosticsActions(
+    val onSelectServer: (Int) -> Unit,
+    val onProbeServer: (Int) -> Unit,
+    val onRunOrCancelDiagnose: () -> Unit,
+    val onCopyReport: (String) -> Unit,
+    val onSelectDiagnosticsTab: (DiagnosticsTab) -> Unit,
+    val onSetLogLevelFilter: (String) -> Unit,
+    val onSetLogQuery: (String) -> Unit,
+    val onClearLogs: () -> Unit,
+    val onCopyLogs: () -> Unit,
+    val onExportDiagnosticBundle: () -> Unit,
+)
 
 enum class BannerTone {
     WARNING,
@@ -143,8 +285,35 @@ data class BannerUi(
 enum class BannerAction {
     NONE,
     RETRY_STORAGE,
+    DISENGAGE_KILL_SWITCH,
+    OPEN_UPDATES,
     DISMISS,
 }
+
+/**
+ * Strongly typed callback bundle passed from MainActivity to SettingsSheet.
+ */
+data class SettingsActions(
+    val onSelectTab: (SettingsTab) -> Unit,
+    val onSetLanguage: (String) -> Unit,
+    val onSetStartOnBoot: (Boolean) -> Unit,
+    val onSetAutoConnect: (Boolean) -> Unit,
+    val onSetKillSwitch: (Boolean) -> Unit,
+    val onDisengageKillSwitch: () -> Unit,
+    val onOpenSystemVpnSettings: () -> Unit,
+    val onSaveSplitTunnel: (SplitTunnelUi) -> Unit,
+    val onRefreshInstalledApps: () -> Unit,
+    val onAddSubscription: (name: String, url: String, autoUpdate: Boolean, intervalHours: Int) -> Unit,
+    val onUpdateSubscription: (id: String) -> Unit,
+    val onUpdateAllSubscriptions: () -> Unit,
+    val onToggleSubscriptionAutoUpdate: (id: String, enabled: Boolean) -> Unit,
+    val onRemoveSubscription: (id: String, deleteProfiles: Boolean) -> Unit,
+    val onSetAutoUpdateCheck: (Boolean) -> Unit,
+    val onCheckForUpdate: () -> Unit,
+    val onDownloadUpdate: () -> Unit,
+    val onInstallDownloadedApk: () -> Unit,
+    val onSkipUpdateVersion: (String) -> Unit,
+)
 
 /**
  * Write-only UI state for the profile import panel.
@@ -192,8 +361,20 @@ data class ClientUiState(
     val banner: BannerUi? = null,
     val toastMessage: String? = null,
     val activeSheet: ActiveSheet = ActiveSheet.NONE,
+    val activeSettingsTab: SettingsTab = SettingsTab.GENERAL,
     val importState: ImportUiState = ImportUiState(),
     val diagnosticsState: DiagnosticsUiState = DiagnosticsUiState(),
+    val trafficHistory: List<TrafficSampleUi> = emptyList(),
+    val logs: List<LogEntryUi> = emptyList(),
+    val logLevelFilter: String = "",
+    val logQuery: String = "",
+    val activeDiagnosticsTab: DiagnosticsTab = DiagnosticsTab.DIAGNOSTICS,
+    val settings: SettingsUi = SettingsUi(),
+    val killSwitchActive: Boolean = false,
+    val installedApps: List<InstalledAppInfo> = emptyList(),
+    val loadingInstalledApps: Boolean = false,
+    val subscriptionsState: SubscriptionsUiState = SubscriptionsUiState(),
+    val updateState: UpdateUiState = UpdateUiState(),
     val versionLabel: String = "v1.0.0",
     val abiLabel: String = "arm64-v8a",
 ) {
@@ -204,4 +385,9 @@ data class ClientUiState(
         get() = snapshot.state == SessionState.STARTING ||
             snapshot.state == SessionState.RUNNING ||
             snapshot.state == SessionState.STOPPING
+
+    val showUpdatePill: Boolean
+        get() = updateState.hasAvailableUpdate &&
+            updateState.release?.version?.isNotEmpty() == true &&
+            updateState.release.version != settings.skippedVersion
 }

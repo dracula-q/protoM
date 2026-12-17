@@ -7,6 +7,8 @@ import (
 	"image"
 	"image/color"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -20,6 +22,7 @@ import (
 
 	"protom/core"
 	"protom/internal/gui/theme"
+	"protom/internal/logbuf"
 	"protom/internal/profiles"
 )
 
@@ -102,6 +105,8 @@ func (u *UI) layoutSheetOverlay(gtx layout.Context, snap core.Snapshot) (animati
 		if u.layoutDiagnosticsSheet(sg, snap) {
 			animating = true
 		}
+	case SheetSettings:
+		u.layoutSettingsSheet(sg, snap)
 	}
 
 	sOff.Pop()
@@ -131,13 +136,14 @@ func (u *UI) layoutSheetHeader(gtx layout.Context, title, countBadge string) lay
 		cOff.Pop()
 	}
 
-	closeM := measureStyledText(gtx, u.shaper, theme.StyleLabelSmall, 1, "Close")
+	closeLbl := u.t("common.close")
+	closeM := measureStyledText(gtx, u.shaper, theme.StyleLabelSmall, 1, closeLbl)
 	closeW := closeM.Size.X + 2*gtx.Dp(theme.ButtonGhostPadH)
 	ghostH := gtx.Dp(theme.ButtonGhostHeight)
 	clOff := op.Offset(image.Pt(w-gutter-closeW, (h-ghostH)/2)).Push(gtx.Ops)
 	clg := gtx
 	clg.Constraints = layout.Exact(image.Pt(closeW, ghostH))
-	drawGhostButton(clg, u.shaper, &u.sheetCloseBtn, "Close", true, false)
+	drawGhostButton(clg, u.shaper, &u.sheetCloseBtn, closeLbl, true, false)
 	clOff.Pop()
 
 	fillRect(gtx.Ops, image.Rect(0, h-hairline, w, h), theme.LineSubtle)
@@ -151,7 +157,7 @@ func (u *UI) layoutSheetHeader(gtx layout.Context, title, countBadge string) lay
 func (u *UI) layoutProfilesSheet(gtx layout.Context, snap core.Snapshot) {
 	w := gtx.Constraints.Max.X
 	totalH := gtx.Constraints.Max.Y
-	hdrDims := u.layoutSheetHeader(gtx, "Profiles", fmt.Sprintf("%d", len(u.profiles)))
+	hdrDims := u.layoutSheetHeader(gtx, u.t("nav.profiles"), fmt.Sprintf("%d", len(u.profiles)))
 
 	// Handle docked import panel interactions & measure its height first so the
 	// profile list above scrolls cleanly in the remaining space (§5.5).
@@ -187,7 +193,7 @@ func (u *UI) layoutProfilesList(gtx layout.Context, snap core.Snapshot) {
 		off := op.Offset(image.Pt(gutter, gtx.Dp(theme.Space24))).Push(gtx.Ops)
 		eg := gtx
 		eg.Constraints = layout.Constraints{Max: image.Pt(w-2*gutter, h)}
-		layoutStyledText(eg, u.shaper, theme.StyleCaption, theme.TextSecondary, text.Start, 1, "No profiles yet")
+		layoutStyledText(eg, u.shaper, theme.StyleCaption, theme.TextSecondary, text.Start, 1, u.t("profiles.empty"))
 		off.Pop()
 		return
 	}
@@ -252,10 +258,10 @@ func (u *UI) layoutOneProfileRow(
 		if !sessionOnThis && u.confirmDelBtn.Clicked(gtx) {
 			u.confirmDeleteID = ""
 			if err := u.backend.DeleteProfile(p.ID); err != nil {
-				u.showToast(gtx.Now, "Delete failed")
+				u.showToast(gtx.Now, u.t("toast.deleteFailed"))
 			} else {
 				u.RefreshProfiles()
-				u.showToast(gtx.Now, fmt.Sprintf("Deleted %q", p.Name))
+				u.showToast(gtx.Now, u.tf("toast.deleted", u.loc.Quote(p.Name)))
 			}
 			return layout.Dimensions{Size: image.Pt(w, rowH)}
 		}
@@ -264,32 +270,33 @@ func (u *UI) layoutOneProfileRow(
 		btnY := (rowH - ghostH) / 2
 		curRight := w - gutter
 
+		delLbl, cancelLbl := u.t("common.delete"), u.t("common.cancel")
 		if !sessionOnThis {
-			dm := measureStyledText(gtx, u.shaper, theme.StyleLabelSmall, 1, "Delete")
+			dm := measureStyledText(gtx, u.shaper, theme.StyleLabelSmall, 1, delLbl)
 			dw := dm.Size.X + 2*gtx.Dp(theme.ButtonGhostPadH)
 			curRight -= dw
 			dOff := op.Offset(image.Pt(curRight, btnY)).Push(gtx.Ops)
 			dg := gtx
 			dg.Constraints = layout.Exact(image.Pt(dw, ghostH))
-			drawDestructiveButton(dg, u.shaper, &u.confirmDelBtn, "Delete", true, theme.SurfaceS1)
+			drawDestructiveButton(dg, u.shaper, &u.confirmDelBtn, delLbl, true, theme.SurfaceS1)
 			dOff.Pop()
 			curRight -= gtx.Dp(theme.Space8)
 		}
 
-		cm := measureStyledText(gtx, u.shaper, theme.StyleLabelSmall, 1, "Cancel")
+		cm := measureStyledText(gtx, u.shaper, theme.StyleLabelSmall, 1, cancelLbl)
 		cw := cm.Size.X + 2*gtx.Dp(theme.ButtonGhostPadH)
 		curRight -= cw
 		cOff := op.Offset(image.Pt(curRight, btnY)).Push(gtx.Ops)
 		cg := gtx
 		cg.Constraints = layout.Exact(image.Pt(cw, ghostH))
-		drawGhostButton(cg, u.shaper, &u.confirmCancelBtn, "Cancel", true, false)
+		drawGhostButton(cg, u.shaper, &u.confirmCancelBtn, cancelLbl, true, false)
 		cOff.Pop()
 
-		prompt := fmt.Sprintf("Delete %q?", p.Name)
+		prompt := u.tf("profiles.deleteAsk", u.loc.Quote(p.Name))
 		promptStyle := theme.StyleBody
 		promptCol := theme.TextPrimary
 		if sessionOnThis {
-			prompt = "Disconnect to delete"
+			prompt = u.t("profiles.disconnectToDelete")
 			promptStyle = theme.StyleCaption
 			promptCol = theme.TextSecondary
 		}
@@ -326,19 +333,20 @@ func (u *UI) layoutOneProfileRow(
 			u.renamingID = ""
 			if newName != "" && newName != p.Name {
 				if _, err := u.backend.RenameProfile(p.ID, newName); err != nil {
-					u.showToast(gtx.Now, "Rename failed")
+					u.showToast(gtx.Now, u.t("toast.renameFailed"))
 				} else {
 					u.RefreshProfiles()
-					u.showToast(gtx.Now, "Profile renamed")
+					u.showToast(gtx.Now, u.t("toast.renamed"))
 				}
 			}
 			return layout.Dimensions{Size: image.Pt(w, rowH)}
 		}
 
 		ghostH := gtx.Dp(theme.ButtonGhostHeight)
-		cm := measureStyledText(gtx, u.shaper, theme.StyleLabelSmall, 1, "Cancel")
+		cancelLbl, saveLbl := u.t("common.cancel"), u.t("common.save")
+		cm := measureStyledText(gtx, u.shaper, theme.StyleLabelSmall, 1, cancelLbl)
 		cw := cm.Size.X + 2*gtx.Dp(theme.ButtonGhostPadH)
-		sm := measureStyledText(gtx, u.shaper, theme.StyleLabelSmall, 1, "Save")
+		sm := measureStyledText(gtx, u.shaper, theme.StyleLabelSmall, 1, saveLbl)
 		sw := sm.Size.X + 2*gtx.Dp(theme.ButtonGhostPadH)
 
 		cX := w - gutter - cw
@@ -353,7 +361,7 @@ func (u *UI) layoutOneProfileRow(
 		eOff := op.Offset(image.Pt(gutter+ePad, inY+gtx.Dp(10))).Push(gtx.Ops)
 		eg := gtx
 		eg.Constraints = layout.Exact(image.Pt(max(40, inW-2*ePad), inH-gtx.Dp(16)))
-		ed := material.Editor(u.mtheme, &u.renameEditor, "Profile name")
+		ed := material.Editor(u.mtheme, &u.renameEditor, u.t("profiles.namePlaceholder"))
 		ed.Font = theme.SansRegular
 		ed.TextSize = 14
 		ed.Color = theme.TextPrimary
@@ -364,13 +372,13 @@ func (u *UI) layoutOneProfileRow(
 		sOff := op.Offset(image.Pt(sX, (rowH-ghostH)/2)).Push(gtx.Ops)
 		sg := gtx
 		sg.Constraints = layout.Exact(image.Pt(sw, ghostH))
-		drawGhostButton(sg, u.shaper, &u.renameSaveBtn, "Save", true, false)
+		drawGhostButton(sg, u.shaper, &u.renameSaveBtn, saveLbl, true, false)
 		sOff.Pop()
 
 		cOff := op.Offset(image.Pt(cX, (rowH-ghostH)/2)).Push(gtx.Ops)
 		cg := gtx
 		cg.Constraints = layout.Exact(image.Pt(cw, ghostH))
-		drawGhostButton(cg, u.shaper, &u.renameCancelBtn, "Cancel", true, false)
+		drawGhostButton(cg, u.shaper, &u.renameCancelBtn, cancelLbl, true, false)
 		cOff.Pop()
 
 		if drawSeparator {
@@ -386,16 +394,17 @@ func (u *UI) layoutOneProfileRow(
 	}
 
 	overflowOpen := u.overflowOpenID == p.ID
+	renameLbl, setActiveLbl, deleteLbl := u.t("profiles.rename"), u.t("profiles.setActive"), u.t("common.delete")
 	overSz := gtx.Dp(theme.OverflowBtnSize)
 	rightReserved := overSz
 	if overflowOpen {
 		// Measure inline action strip: Rename | Set active | Delete
-		rm := measureStyledText(gtx, u.shaper, theme.StyleLabelSmall, 1, "Rename")
-		dm := measureStyledText(gtx, u.shaper, theme.StyleLabelSmall, 1, "Delete")
+		rm := measureStyledText(gtx, u.shaper, theme.StyleLabelSmall, 1, renameLbl)
+		dm := measureStyledText(gtx, u.shaper, theme.StyleLabelSmall, 1, deleteLbl)
 		pad := 2 * gtx.Dp(theme.ButtonGhostPadH)
 		rightReserved = (rm.Size.X + pad) + (dm.Size.X + pad) + overSz + 3*gtx.Dp(theme.Space4)
 		if !isActive {
-			am := measureStyledText(gtx, u.shaper, theme.StyleLabelSmall, 1, "Set active")
+			am := measureStyledText(gtx, u.shaper, theme.StyleLabelSmall, 1, setActiveLbl)
 			rightReserved += (am.Size.X + pad) + gtx.Dp(theme.Space4)
 		}
 	}
@@ -431,15 +440,14 @@ func (u *UI) layoutOneProfileRow(
 		layoutStyledText(tg, u.shaper, theme.StyleBody, theme.TextPrimary, text.Start, 1, p.Name)
 		tOff.Pop()
 
-		srvWord := "servers"
-		if p.ServerCount == 1 {
-			srvWord = "server"
-		}
 		bm := p.BalanceMode
 		if bm == "" {
 			bm = "site"
 		}
-		metaStr := fmt.Sprintf("%d %s · %s", p.ServerCount, srvWord, bm)
+		metaStr := u.loc.N("servers", p.ServerCount) + " · " + bm
+		if p.SubscriptionID != "" {
+			metaStr += " · " + u.t("profiles.subscription")
+		}
 		mOff := op.Offset(image.Pt(txtX, gtx.Dp(31))).Push(gtx.Ops)
 		mg := gtx
 		mg.Constraints = layout.Constraints{Max: image.Pt(txtMaxW, gtx.Dp(18))}
@@ -463,33 +471,33 @@ func (u *UI) layoutOneProfileRow(
 
 	if overflowOpen {
 		pad2 := 2 * gtx.Dp(theme.ButtonGhostPadH)
-		dm := measureStyledText(gtx, u.shaper, theme.StyleLabelSmall, 1, "Delete")
+		dm := measureStyledText(gtx, u.shaper, theme.StyleLabelSmall, 1, deleteLbl)
 		dw := dm.Size.X + pad2
 		curRight -= gtx.Dp(theme.Space4) + dw
 		dOff := op.Offset(image.Pt(curRight, btnY)).Push(gtx.Ops)
 		dg := gtx
 		dg.Constraints = layout.Exact(image.Pt(dw, overSz))
-		drawDestructiveButton(dg, u.shaper, &rw.deleteActBtn, "Delete", true, theme.SurfaceS1)
+		drawDestructiveButton(dg, u.shaper, &rw.deleteActBtn, deleteLbl, true, theme.SurfaceS1)
 		dOff.Pop()
 
 		if !isActive {
-			am := measureStyledText(gtx, u.shaper, theme.StyleLabelSmall, 1, "Set active")
+			am := measureStyledText(gtx, u.shaper, theme.StyleLabelSmall, 1, setActiveLbl)
 			aw := am.Size.X + pad2
 			curRight -= gtx.Dp(theme.Space4) + aw
 			aOff := op.Offset(image.Pt(curRight, btnY)).Push(gtx.Ops)
 			ag := gtx
 			ag.Constraints = layout.Exact(image.Pt(aw, overSz))
-			drawGhostButton(ag, u.shaper, &rw.activeActBtn, "Set active", true, false)
+			drawGhostButton(ag, u.shaper, &rw.activeActBtn, setActiveLbl, true, false)
 			aOff.Pop()
 		}
 
-		rm := measureStyledText(gtx, u.shaper, theme.StyleLabelSmall, 1, "Rename")
+		rm := measureStyledText(gtx, u.shaper, theme.StyleLabelSmall, 1, renameLbl)
 		rwW := rm.Size.X + pad2
 		curRight -= gtx.Dp(theme.Space4) + rwW
 		rOff := op.Offset(image.Pt(curRight, btnY)).Push(gtx.Ops)
 		rg := gtx
 		rg.Constraints = layout.Exact(image.Pt(rwW, overSz))
-		drawGhostButton(rg, u.shaper, &rw.renameActBtn, "Rename", true, false)
+		drawGhostButton(rg, u.shaper, &rw.renameActBtn, renameLbl, true, false)
 		rOff.Pop()
 	}
 
@@ -620,9 +628,9 @@ func (u *UI) commitImport(gtx layout.Context, snap core.Snapshot, forceMemory bo
 			Type: "application/text",
 			Data: io.NopCloser(strings.NewReader("")),
 		})
-		u.showToast(gtx.Now, fmt.Sprintf("Imported %q · clipboard cleared", prof.Name))
+		u.showToast(gtx.Now, u.tf("toast.importedClip", u.loc.Quote(prof.Name)))
 	} else {
-		u.showToast(gtx.Now, fmt.Sprintf("Imported %q", prof.Name))
+		u.showToast(gtx.Now, u.tf("toast.imported", u.loc.Quote(prof.Name)))
 	}
 }
 
@@ -640,16 +648,17 @@ func (u *UI) layoutImportPanel(gtx layout.Context) layout.Dimensions {
 	ovOff := op.Offset(image.Pt(pad, y)).Push(gtx.Ops)
 	ovg := gtx
 	ovg.Constraints = layout.Constraints{Max: image.Pt(innerW, gtx.Dp(18))}
-	ovDims := layoutStyledText(ovg, u.shaper, theme.StyleOverline, theme.TextTertiary, text.Start, 1, "IMPORT")
+	ovDims := layoutStyledText(ovg, u.shaper, theme.StyleOverline, theme.TextTertiary, text.Start, 1, u.t("import.overline"))
 	ovOff.Pop()
 	y += ovDims.Size.Y + gtx.Dp(theme.Space8)
 
 	// Optional file path row when `[Open file…]` is toggled.
 	if u.filePathOpen {
 		inH := gtx.Dp(theme.InputHeight)
-		cm := measureStyledText(gtx, u.shaper, theme.StyleLabelSmall, 1, "Cancel")
+		cancelLbl, loadLbl := u.t("common.cancel"), u.t("import.load")
+		cm := measureStyledText(gtx, u.shaper, theme.StyleLabelSmall, 1, cancelLbl)
 		cw := cm.Size.X + 2*gtx.Dp(theme.ButtonGhostPadH)
-		lm := measureStyledText(gtx, u.shaper, theme.StyleLabelSmall, 1, "Load")
+		lm := measureStyledText(gtx, u.shaper, theme.StyleLabelSmall, 1, loadLbl)
 		lw := lm.Size.X + 2*gtx.Dp(theme.ButtonGhostPadH)
 
 		inW := max(80, innerW-lw-cw-2*gtx.Dp(theme.Space4))
@@ -660,7 +669,7 @@ func (u *UI) layoutImportPanel(gtx layout.Context) layout.Dimensions {
 		eOff := op.Offset(image.Pt(pad+ePad, y+gtx.Dp(10))).Push(gtx.Ops)
 		eg := gtx
 		eg.Constraints = layout.Exact(image.Pt(max(40, inW-2*ePad), inH-gtx.Dp(16)))
-		ed := material.Editor(u.mtheme, &u.filePathEditor, "/path/to/profile.json")
+		ed := material.Editor(u.mtheme, &u.filePathEditor, u.t("import.pathPlaceholder"))
 		ed.Font = theme.MonoRegular
 		ed.TextSize = 12
 		ed.Color = theme.TextPrimary
@@ -672,13 +681,13 @@ func (u *UI) layoutImportPanel(gtx layout.Context) layout.Dimensions {
 		lOff := op.Offset(image.Pt(pad+inW+gtx.Dp(theme.Space4), y+(inH-ghostH)/2)).Push(gtx.Ops)
 		lg := gtx
 		lg.Constraints = layout.Exact(image.Pt(lw, ghostH))
-		drawGhostButton(lg, u.shaper, &u.filePathLoadBtn, "Load", true, false)
+		drawGhostButton(lg, u.shaper, &u.filePathLoadBtn, loadLbl, true, false)
 		lOff.Pop()
 
 		cOff := op.Offset(image.Pt(pad+innerW-cw, y+(inH-ghostH)/2)).Push(gtx.Ops)
 		cg := gtx
 		cg.Constraints = layout.Exact(image.Pt(cw, ghostH))
-		drawGhostButton(cg, u.shaper, &u.filePathCancelBtn, "Cancel", true, false)
+		drawGhostButton(cg, u.shaper, &u.filePathCancelBtn, cancelLbl, true, false)
 		cOff.Pop()
 
 		y += inH + gtx.Dp(theme.Space8)
@@ -703,7 +712,7 @@ func (u *UI) layoutImportPanel(gtx layout.Context) layout.Dimensions {
 	u.pasteFieldBtn.Layout(pfg, func(gtx layout.Context) layout.Dimensions {
 		drawBorderedRRect(gtx.Ops, image.Rect(0, 0, innerW, pfH), gtx.Dp(theme.RadiusMD), hairline, borderCol, theme.BgBase)
 		if !hasRaw {
-			ph := "Paste a protom:// link, several links (one per line), or client JSON"
+			ph := u.t("import.placeholder")
 			tOff := op.Offset(image.Pt(pfPad, pfPad)).Push(gtx.Ops)
 			tg := gtx
 			tg.Constraints = layout.Constraints{Max: image.Pt(innerW-2*pfPad, pfH-2*pfPad)}
@@ -731,13 +740,14 @@ func (u *UI) layoutImportPanel(gtx layout.Context) layout.Dimensions {
 		return layout.Dimensions{Size: image.Pt(innerW, pfH)}
 	})
 	if hasRaw {
-		cm := measureStyledText(gtx, u.shaper, theme.StyleLabelSmall, 1, "Clear")
+		clearLbl := u.t("import.clear")
+		cm := measureStyledText(gtx, u.shaper, theme.StyleLabelSmall, 1, clearLbl)
 		cw := cm.Size.X + 2*gtx.Dp(theme.ButtonGhostPadH)
 		ch := gtx.Dp(theme.ButtonGhostHeight)
 		clOff := op.Offset(image.Pt(innerW-gtx.Dp(6)-cw, pfH-gtx.Dp(6)-ch)).Push(gtx.Ops)
 		clg := gtx
 		clg.Constraints = layout.Exact(image.Pt(cw, ch))
-		drawGhostButton(clg, u.shaper, &u.pasteClearBtn, "Clear", true, false)
+		drawGhostButton(clg, u.shaper, &u.pasteClearBtn, clearLbl, true, false)
 		clOff.Pop()
 	}
 	pfOff.Pop()
@@ -759,7 +769,7 @@ func (u *UI) layoutImportPanel(gtx layout.Context) layout.Dimensions {
 		cbOff := op.Offset(image.Pt(pad, y)).Push(gtx.Ops)
 		cbg := gtx
 		cbg.Constraints = layout.Constraints{Max: image.Pt(innerW, gtx.Dp(64))}
-		ackLabel := fmt.Sprintf("Allow listening on %s (reachable from your network)", u.importExternalAddr)
+		ackLabel := u.tf("import.allowExternal", u.importExternalAddr)
 		cbDims := drawCheckboxRow(cbg, u.shaper, &u.externalAckBtn, u.importAckExternal, ackLabel, theme.SurfaceS1)
 		cbOff.Pop()
 		y += cbDims.Size.Y
@@ -769,7 +779,7 @@ func (u *UI) layoutImportPanel(gtx layout.Context) layout.Dimensions {
 			wg := gtx
 			wg.Constraints = layout.Constraints{Max: image.Pt(innerW-gtx.Dp(24), gtx.Dp(36))}
 			wDims := layoutStyledText(wg, u.shaper, theme.StyleCaption, theme.StatusWarning, text.Start, 2,
-				"No proxy auth: anyone on this network can use it.")
+				u.t("import.noAuthWarn"))
 			wOff.Pop()
 			y += wDims.Size.Y + gtx.Dp(theme.Space8)
 		} else {
@@ -783,7 +793,7 @@ func (u *UI) layoutImportPanel(gtx layout.Context) layout.Dimensions {
 		mg := gtx
 		mg.Constraints = layout.Constraints{Max: image.Pt(innerW, gtx.Dp(40))}
 		mDims := layoutStyledText(mg, u.shaper, theme.StyleCaption, theme.StatusWarning, text.Start, 2,
-			"Secure storage unavailable. Keep profile in memory only (lost on exit)?")
+			u.t("import.memPrompt"))
 		mOff.Pop()
 		y += mDims.Size.Y + gtx.Dp(theme.Space8)
 
@@ -791,13 +801,13 @@ func (u *UI) layoutImportPanel(gtx layout.Context) layout.Dimensions {
 		kOff := op.Offset(image.Pt(pad, y)).Push(gtx.Ops)
 		kg := gtx
 		kg.Constraints = layout.Constraints{Max: image.Pt(innerW, btnH)}
-		kDims := drawOutlineButtonOnSurface(kg, u.shaper, &u.memOnlyConfirmBtn, "Keep in memory only", true, theme.SurfaceS1)
+		kDims := drawOutlineButtonOnSurface(kg, u.shaper, &u.memOnlyConfirmBtn, u.t("import.keepMemory"), true, theme.SurfaceS1)
 		kOff.Pop()
 
 		cOff := op.Offset(image.Pt(pad+kDims.Size.X+gtx.Dp(theme.Space8), y+(btnH-gtx.Dp(theme.ButtonGhostHeight))/2)).Push(gtx.Ops)
 		cg := gtx
 		cg.Constraints = layout.Constraints{Max: image.Pt(innerW, gtx.Dp(theme.ButtonGhostHeight))}
-		drawGhostButton(cg, u.shaper, &u.memOnlyCancelBtn, "Cancel", true, false)
+		drawGhostButton(cg, u.shaper, &u.memOnlyCancelBtn, u.t("common.cancel"), true, false)
 		cOff.Pop()
 		y += btnH + gtx.Dp(theme.Space12)
 	}
@@ -807,21 +817,22 @@ func (u *UI) layoutImportPanel(gtx layout.Context) layout.Dimensions {
 	bOff := op.Offset(image.Pt(pad, y)).Push(gtx.Ops)
 	bg := gtx
 	bg.Constraints = layout.Constraints{Max: image.Pt(innerW, btnRowH)}
-	pasteDims := drawOutlineButtonOnSurface(bg, u.shaper, &u.pasteClipBtn, "Paste", true, theme.SurfaceS1)
+	pasteDims := drawOutlineButtonOnSurface(bg, u.shaper, &u.pasteClipBtn, u.t("import.paste"), true, theme.SurfaceS1)
 
 	ghostH := gtx.Dp(theme.ButtonGhostHeight)
 	ofOff := op.Offset(image.Pt(pasteDims.Size.X+gtx.Dp(theme.Space8), (btnRowH-ghostH)/2)).Push(gtx.Ops)
 	ofg := gtx
 	ofg.Constraints = layout.Constraints{Max: image.Pt(innerW, ghostH)}
-	drawGhostButton(ofg, u.shaper, &u.openFileBtn, "Open file…", true, u.filePathOpen)
+	drawGhostButton(ofg, u.shaper, &u.openFileBtn, u.t("import.openFile"), true, u.filePathOpen)
 	ofOff.Pop()
 
-	imM := measureStyledText(gtx, u.shaper, theme.StyleLabel, 1, "Import")
+	importLbl := u.t("import.import")
+	imM := measureStyledText(gtx, u.shaper, theme.StyleLabel, 1, importLbl)
 	imW := imM.Size.X + 2*gtx.Dp(theme.ButtonSmallPadH)
 	imOff := op.Offset(image.Pt(innerW-imW, 0)).Push(gtx.Ops)
 	img := gtx
 	img.Constraints = layout.Exact(image.Pt(imW, btnRowH))
-	drawSmallPrimaryButton(img, u.shaper, &u.importSubmitBtn, "Import", u.canSubmitImport())
+	drawSmallPrimaryButton(img, u.shaper, &u.importSubmitBtn, importLbl, u.canSubmitImport())
 	imOff.Pop()
 	bOff.Pop()
 
@@ -842,25 +853,21 @@ func (u *UI) layoutImportValidationLine(gtx layout.Context) {
 		dotKind = DotOK
 		msgCol = theme.TextSecondary
 		s := u.importValidation.Summary
-		srvWord := "servers"
-		if s.ServerCount == 1 {
-			srvWord = "server"
-		}
 		bm := s.BalanceMode
 		if bm == "" {
 			bm = "site"
 		}
 		ep := s.SOCKS5
 		if ep == "" {
-			ep = "TUN only"
+			ep = u.t("import.tunOnly")
 		} else if strings.HasPrefix(ep, "127.0.0.1:") {
 			ep = "SOCKS5 " + strings.TrimPrefix(ep, "127.0.0.1")
 		} else {
 			ep = "SOCKS5 " + ep
 		}
-		msg = fmt.Sprintf("Valid · %d %s · %s · %s", s.ServerCount, srvWord, bm, ep)
+		msg = u.tf("import.valid", u.loc.N("servers", s.ServerCount), bm, ep)
 	} else {
-		prob := humanizeValidationCode(u.importValidation.Code, u.importValidation.Message)
+		prob := u.loc.humanizeValidationCode(u.importValidation.Code, u.importValidation.Message)
 		if u.importValidation.Field != "" {
 			msg = fmt.Sprintf("%s · %s", prob, profiles.SanitizeText(u.importValidation.Field))
 		} else {
@@ -882,34 +889,39 @@ func (u *UI) layoutImportValidationLine(gtx layout.Context) {
 }
 
 func humanizeValidationCode(code, fallbackMsg string) string {
+	return NewLocalizer(LangEN).humanizeValidationCode(code, fallbackMsg)
+}
+
+func (l Localizer) humanizeValidationCode(code, fallbackMsg string) string {
 	switch code {
 	case string(profiles.CodeUnknownField):
-		return "Unknown field"
+		return l.T("val.unknownField")
 	case string(profiles.CodeDuplicateKey):
-		return "Duplicate key"
+		return l.T("val.duplicateKey")
 	case string(profiles.CodeInvalidLink):
-		return "Invalid link"
+		return l.T("val.invalidLink")
 	case string(profiles.CodeInvalidJSON):
-		return "Invalid JSON"
+		return l.T("val.invalidJSON")
 	case string(profiles.CodeListenConflict):
-		return "Listen port conflict"
+		return l.T("val.listenConflict")
 	case string(profiles.CodeInvalidAuth):
-		return "Invalid proxy auth"
+		return l.T("val.invalidAuth")
 	case string(profiles.CodeInvalidBalance):
-		return "Invalid balance rule"
+		return l.T("val.invalidBalance")
 	case string(profiles.CodeInvalidRotation):
-		return "Invalid rotation setting"
+		return l.T("val.invalidRotation")
 	case string(profiles.CodeEmpty):
-		return "Empty input"
+		return l.T("val.empty")
+	case "file_error":
+		return l.T("val.fileError")
+	case "import_failed":
+		return l.T("val.importFailed")
 	default:
 		clean := profiles.SanitizeText(fallbackMsg)
 		if clean == "" {
-			return "Invalid configuration"
+			return l.T("val.invalid")
 		}
-		if len(clean) > 42 {
-			clean = clean[:42] + "…"
-		}
-		return clean
+		return truncateRunes(clean, 42)
 	}
 }
 
@@ -971,25 +983,25 @@ func (u *UI) buildDiagServerRows(snap core.Snapshot) (profileID string, rows []d
 			row.latCol = theme.TextTertiary
 		case (snapSrv != nil && snapSrv.Cooling) || (hasObs && obs.cooling):
 			row.dot = DotWarning
-			row.latText = "cooling"
+			row.latText = u.t("srv.cooling")
 			row.latCol = theme.StatusWarning
 		case hasObs && obs.known:
 			if obs.reachable {
 				row.dot = DotOK
-				row.latText = theme.FormatLatency(obs.latencyMs, true, false)
+				row.latText = u.loc.Latency(obs.latencyMs, true, false)
 				row.latCol = theme.TextPrimary
 			} else {
 				row.dot = DotDanger
-				row.latText = theme.FormatLatency(0, false, obs.timedOut)
+				row.latText = u.loc.Latency(0, false, obs.timedOut)
 				row.latCol = theme.StatusDanger
 			}
 		case snapSrv != nil && snapSrv.State == core.ServerOK:
 			row.dot = DotOK
-			row.latText = theme.FormatLatency(snapSrv.LatencyMs, snapSrv.LatencyMs > 0, false)
+			row.latText = u.loc.Latency(snapSrv.LatencyMs, snapSrv.LatencyMs > 0, false)
 			row.latCol = theme.TextPrimary
 		case snapSrv != nil && snapSrv.State == core.ServerFailed:
 			row.dot = DotDanger
-			row.latText = "failed"
+			row.latText = u.t("srv.failed")
 			row.latCol = theme.StatusDanger
 		}
 		rows[i] = row
@@ -1038,6 +1050,7 @@ func (u *UI) triggerOrCancelDiagnose(profileID string, serverIndex int) {
 		u.asyncMu.Unlock()
 		return
 	}
+	loc := u.loc
 	dctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	u.diagRunning = true
 	u.diagCancel = cancel
@@ -1060,7 +1073,7 @@ func (u *UI) triggerOrCancelDiagnose(profileID string, serverIndex int) {
 		}
 		res, err := u.backend.DiagnoseServer(dctx, profileID, serverIndex, onStep)
 		cancelled := errors.Is(err, context.Canceled)
-		lines, raw := formatDiagnoseLines(res, cancelled)
+		lines, raw := loc.formatDiagnoseLines(res, cancelled)
 
 		u.asyncMu.Lock()
 		u.diagRunning = false
@@ -1081,48 +1094,61 @@ func (u *UI) triggerOrCancelDiagnose(profileID string, serverIndex int) {
 // formatDiagnoseLines builds the clean aligned monospace report specified in §5.6
 // with zero addresses, hostnames, keys, or raw links.
 func formatDiagnoseLines(res core.DiagnoseResult, cancelled bool) ([]diagLine, string) {
+	return NewLocalizer(LangEN).formatDiagnoseLines(res, cancelled)
+}
+
+func (l Localizer) formatDiagnoseLines(res core.DiagnoseResult, cancelled bool) ([]diagLine, string) {
 	srvName := profiles.SanitizeText(res.ServerName)
 	if srvName == "" {
 		srvName = fmt.Sprintf("server-%d", res.ServerIndex+1)
 	}
 	var lines []diagLine
+	// Column width follows the longest localized key so values stay aligned
+	// in the mono report (fmt pads by runes, so Cyrillic aligns too).
+	keyW := 10
+	for _, k := range []string{"rep.server", "rep.handshake", "rep.transfer", "rep.udp", "rep.result"} {
+		keyW = max(keyW, len([]rune(l.T(k))))
+	}
 	add := func(col color.NRGBA, k, v string) {
 		lines = append(lines, diagLine{
-			text:  fmt.Sprintf("%-10s %s", k, v),
+			text:  fmt.Sprintf("%-*s %s", keyW, l.T(k), v),
 			color: col,
 		})
 	}
+	ok := l.T("rep.ok")
+	okPad := func(w int) string { return fmt.Sprintf("%-*s", w, ok) }
+	mbUnit := l.Unit("MB")
 
-	add(theme.TextPrimary, "server", fmt.Sprintf("%s (#%d)", srvName, res.ServerIndex+1))
+	add(theme.TextPrimary, "rep.server", fmt.Sprintf("%s (#%d)", srvName, res.ServerIndex+1))
 
 	if cancelled {
-		add(theme.TextSecondary, "result", "CANCELLED")
+		add(theme.TextSecondary, "rep.result", l.T("rep.cancelled"))
 	} else if !res.Connected {
-		add(theme.StatusDanger, "handshake", "fail")
-		add(theme.StatusDanger, "result", "FAIL")
+		add(theme.StatusDanger, "rep.handshake", l.T("rep.fail"))
+		add(theme.StatusDanger, "rep.result", l.T("rep.failed"))
 	} else {
-		add(theme.TextPrimary, "handshake", fmt.Sprintf("ok             %s", theme.FormatLatency(res.HandshakeMs, true, false)))
+		add(theme.TextPrimary, "rep.handshake", okPad(15)+l.Latency(res.HandshakeMs, true, false))
 		if res.Cut {
-			add(theme.StatusDanger, "transfer", "cut detected")
+			add(theme.StatusDanger, "rep.transfer", l.T("rep.cut"))
 		} else if res.Throughput > 0 {
 			mbps := res.Throughput * (1048576.0 / 1000000.0)
-			add(theme.TextPrimary, "transfer", fmt.Sprintf("ok   1.0 MB    %.1f MB/s", mbps))
+			add(theme.TextPrimary, "rep.transfer", fmt.Sprintf("%s1.0 %-6s%.1f %s/%s", okPad(5), mbUnit, mbps, mbUnit, l.T("unit.s")))
 		} else {
-			add(theme.TextPrimary, "transfer", "ok")
+			add(theme.TextPrimary, "rep.transfer", ok)
 		}
 		if res.UDPSent > 0 {
 			if res.UDPAnswered > 0 {
 				ratio := fmt.Sprintf("%d/%d", res.UDPAnswered, res.UDPSent)
-				add(theme.TextPrimary, "udp", fmt.Sprintf("ok   %-9s %s",
-					ratio, theme.FormatLatency(res.UDPRTT.Milliseconds(), res.UDPRTT > 0, false)))
+				add(theme.TextPrimary, "rep.udp", fmt.Sprintf("%s%-9s %s",
+					okPad(5), ratio, l.Latency(res.UDPRTT.Milliseconds(), res.UDPRTT > 0, false)))
 			} else {
-				add(theme.TextSecondary, "udp", fmt.Sprintf("0/%d answered", res.UDPSent))
+				add(theme.TextSecondary, "rep.udp", l.F("rep.answered", 0, res.UDPSent))
 			}
 		}
 		if res.Cut {
-			add(theme.StatusDanger, "result", "FAIL")
+			add(theme.StatusDanger, "rep.result", l.T("rep.failed"))
 		} else {
-			add(theme.TextPrimary, "result", "PASS")
+			add(theme.TextPrimary, "rep.result", l.T("rep.pass"))
 		}
 	}
 
@@ -1139,7 +1165,29 @@ func formatDiagnoseLines(res core.DiagnoseResult, cancelled bool) ([]diagLine, s
 func (u *UI) layoutDiagnosticsSheet(gtx layout.Context, snap core.Snapshot) (animating bool) {
 	w := gtx.Constraints.Max.X
 	totalH := gtx.Constraints.Max.Y
-	hdrDims := u.layoutSheetHeader(gtx, "Diagnostics", "")
+	hdrDims := u.layoutSheetHeader(gtx, u.t("nav.diagnostics"), "")
+
+	// Diagnostics | Logs: 36dp segmented track under the header.
+	for i := range u.diagTabBtns {
+		if u.diagTabBtns[i].Clicked(gtx) {
+			u.diagTab = i
+		}
+	}
+	if u.diagExportBtn.Clicked(gtx) || u.logExportBtn.Clicked(gtx) {
+		u.exportBundleAsync()
+	}
+	{
+		gutter := gtx.Dp(theme.GutterDesktop)
+		tY := hdrDims.Size.Y + gtx.Dp(theme.Space16)
+		at(gtx, gutter, tY, layout.Exact(image.Pt(w-2*gutter, gtx.Dp(theme.SegmentedHeight))), func(gtx layout.Context) layout.Dimensions {
+			return drawSegmentedTabs(gtx, u.shaper, u.diagTabBtns[:], []string{u.t("diag.tab.diag"), u.t("diag.tab.logs")}, u.diagTab, true)
+		})
+	}
+	tabsBottom := hdrDims.Size.Y + gtx.Dp(theme.Space16) + gtx.Dp(theme.SegmentedHeight) + gtx.Dp(theme.Space8)
+	if u.diagTab == diagTabLogs {
+		u.layoutLogsTab(gtx, tabsBottom)
+		return false
+	}
 
 	profileID, srvRows := u.buildDiagServerRows(snap)
 
@@ -1161,10 +1209,10 @@ func (u *UI) layoutDiagnosticsSheet(gtx layout.Context, snap core.Snapshot) (ani
 			Type: "application/text",
 			Data: io.NopCloser(strings.NewReader(rawCopy)),
 		})
-		u.showToast(gtx.Now, "Report copied")
+		u.showToast(gtx.Now, u.t("toast.reportCopied"))
 	}
 
-	bodyTop := hdrDims.Size.Y
+	bodyTop := tabsBottom
 	bodyH := max(0, totalH-bodyTop)
 	bOff := op.Offset(image.Pt(0, bodyTop)).Push(gtx.Ops)
 	bg := gtx
@@ -1174,13 +1222,13 @@ func (u *UI) layoutDiagnosticsSheet(gtx layout.Context, snap core.Snapshot) (ani
 		gutter := gtx.Dp(theme.GutterDesktop)
 		innerW := w - 2*gutter
 		hairline := max(1, gtx.Dp(theme.DividerHeight))
-		y := gtx.Dp(theme.Space24)
+		y := gtx.Dp(theme.Space16)
 
 		// 1. SERVERS section
 		sOv := op.Offset(image.Pt(gutter, y)).Push(gtx.Ops)
 		sg := gtx
 		sg.Constraints = layout.Constraints{Max: image.Pt(innerW, gtx.Dp(18))}
-		ovDims := layoutStyledText(sg, u.shaper, theme.StyleOverline, theme.TextTertiary, text.Start, 1, "SERVERS")
+		ovDims := layoutStyledText(sg, u.shaper, theme.StyleOverline, theme.TextTertiary, text.Start, 1, u.t("diag.servers"))
 		sOv.Pop()
 		y += ovDims.Size.Y + gtx.Dp(theme.Space8)
 
@@ -1188,7 +1236,7 @@ func (u *UI) layoutDiagnosticsSheet(gtx layout.Context, snap core.Snapshot) (ani
 			eOff := op.Offset(image.Pt(gutter, y)).Push(gtx.Ops)
 			eg := gtx
 			eg.Constraints = layout.Constraints{Max: image.Pt(innerW, gtx.Dp(24))}
-			ed := layoutStyledText(eg, u.shaper, theme.StyleCaption, theme.TextSecondary, text.Start, 1, "Import a profile to probe servers.")
+			ed := layoutStyledText(eg, u.shaper, theme.StyleCaption, theme.TextSecondary, text.Start, 1, u.t("diag.noProfile"))
 			eOff.Pop()
 			y += ed.Size.Y
 		} else {
@@ -1217,7 +1265,7 @@ func (u *UI) layoutDiagnosticsSheet(gtx layout.Context, snap core.Snapshot) (ani
 		fOv := op.Offset(image.Pt(gutter, y)).Push(gtx.Ops)
 		fg := gtx
 		fg.Constraints = layout.Constraints{Max: image.Pt(innerW, gtx.Dp(18))}
-		fDims := layoutStyledText(fg, u.shaper, theme.StyleOverline, theme.TextTertiary, text.Start, 1, "FULL DIAGNOSE")
+		fDims := layoutStyledText(fg, u.shaper, theme.StyleOverline, theme.TextTertiary, text.Start, 1, u.t("diag.full"))
 		fOv.Pop()
 		y += fDims.Size.Y + gtx.Dp(theme.Space8)
 
@@ -1225,13 +1273,13 @@ func (u *UI) layoutDiagnosticsSheet(gtx layout.Context, snap core.Snapshot) (ani
 		cg := gtx
 		cg.Constraints = layout.Constraints{Max: image.Pt(innerW, gtx.Dp(36))}
 		cDims := layoutStyledText(cg, u.shaper, theme.StyleCaption, theme.TextSecondary, text.Start, 2,
-			"Sends test data through the selected server. Takes up to 30 s.")
+			u.t("diag.caption"))
 		capOff.Pop()
 		y += cDims.Size.Y + gtx.Dp(theme.Space12)
 
-		btnLbl := "Run diagnose"
+		btnLbl := u.t("diag.run")
 		if running {
-			btnLbl = "Cancel"
+			btnLbl = u.t("common.cancel")
 		}
 		btnH := gtx.Dp(theme.ButtonOutlineHeight)
 		actOff := op.Offset(image.Pt(gutter, y)).Push(gtx.Ops)
@@ -1240,7 +1288,7 @@ func (u *UI) layoutDiagnosticsSheet(gtx layout.Context, snap core.Snapshot) (ani
 		drawOutlineButtonOnSurface(ag, u.shaper, &u.diagRunCancelBtn, btnLbl, len(srvRows) > 0 || running, theme.SurfaceS1)
 
 		if total > 0 && (running || len(reportLines) > 0) {
-			stepStr := fmt.Sprintf("%d/%d %s", step, total, stepName)
+			stepStr := fmt.Sprintf("%d/%d %s", step, total, u.loc.StepLabel(stepName))
 			sm := measureStyledText(gtx, u.shaper, theme.StyleMonoSmall, 1, stepStr)
 			stOff := op.Offset(image.Pt(innerW-sm.Size.X, (btnH-sm.Size.Y)/2)).Push(gtx.Ops)
 			stg := gtx
@@ -1270,9 +1318,9 @@ func (u *UI) layoutDiagnosticsSheet(gtx layout.Context, snap core.Snapshot) (ani
 		lineH := gtx.Sp(theme.StyleMonoReport.LineHeight)
 		displayLines := reportLines
 		if len(displayLines) == 0 {
-			placeholder := "Press Run diagnose for an on-demand transfer report."
+			placeholder := u.t("diag.placeholder")
 			if running {
-				placeholder = "Running diagnostic sequence…"
+				placeholder = u.t("diag.running")
 			}
 			displayLines = []diagLine{{text: placeholder, color: theme.TextTertiary}}
 		}
@@ -1294,10 +1342,11 @@ func (u *UI) layoutDiagnosticsSheet(gtx layout.Context, snap core.Snapshot) (ani
 
 		// Sanitized guarantee caption + Copy ghost button (§5.6)
 		ghostH := gtx.Dp(theme.ButtonGhostHeight)
-		cm := measureStyledText(gtx, u.shaper, theme.StyleLabelSmall, 1, "Copy")
+		copyLbl := u.t("common.copy")
+		cm := measureStyledText(gtx, u.shaper, theme.StyleLabelSmall, 1, copyLbl)
 		cw := cm.Size.X + 2*gtx.Dp(theme.ButtonGhostPadH)
 
-		fCap := "No addresses, keys or links included."
+		fCap := u.t("diag.sanitized")
 		fcm := measureStyledText(gtx, u.shaper, theme.StyleCaption, 1, fCap)
 		fcOff := op.Offset(image.Pt(gutter, y+(ghostH-fcm.Size.Y)/2)).Push(gtx.Ops)
 		fcg := gtx
@@ -1308,15 +1357,282 @@ func (u *UI) layoutDiagnosticsSheet(gtx layout.Context, snap core.Snapshot) (ani
 		cpOff := op.Offset(image.Pt(w-gutter-cw, y)).Push(gtx.Ops)
 		cpg := gtx
 		cpg.Constraints = layout.Exact(image.Pt(cw, ghostH))
-		drawGhostButton(cpg, u.shaper, &u.diagCopyBtn, "Copy", rawCopy != "", false)
+		drawGhostButton(cpg, u.shaper, &u.diagCopyBtn, copyLbl, rawCopy != "", false)
 		cpOff.Pop()
+		y += ghostH
 
-		y += ghostH + gtx.Dp(theme.Space24)
+		// 3. DIAGNOSTIC BUNDLE: report + session state + redacted logs, 1 click.
+		y += gtx.Dp(theme.Space24)
+		bDims := u.textAt(gtx, gutter, y, innerW, theme.StyleOverline, theme.TextTertiary, 1, u.t("diag.bundle"))
+		y += bDims.Size.Y + gtx.Dp(theme.Space8)
+		bcDims := u.textAt(gtx, gutter, y, innerW, theme.StyleCaption, theme.TextSecondary, 2, u.t("diag.bundleCaption"))
+		y += bcDims.Size.Y + gtx.Dp(theme.Space12)
+		at(gtx, gutter, y, layout.Constraints{Max: image.Pt(innerW, btnH)}, func(gtx layout.Context) layout.Dimensions {
+			return drawOutlineButtonOnSurface(gtx, u.shaper, &u.diagExportBtn, u.exportLabel(), !u.isExporting(), theme.SurfaceS1)
+		})
+		y += btnH + gtx.Dp(theme.Space24)
 		return layout.Dimensions{Size: image.Pt(w, y)}
 	})
 
 	bOff.Pop()
 	return false
+}
+
+// =============================================================================
+// Logs tab: level strip + filter, redacted monospace log list, bundle export
+// =============================================================================
+
+const (
+	diagTabDiagnostics = iota
+	diagTabLogs
+	diagTabCount
+)
+
+// logLevelFilters maps the level strip (All / Info / Warn / Error) to the
+// Backend.Logs level argument.
+var logLevelFilters = [...]string{"", string(logbuf.LevelInfo), string(logbuf.LevelWarn), string(logbuf.LevelError)}
+
+func clipboardWrite(s string) clipboard.WriteCmd {
+	return clipboard.WriteCmd{Type: "application/text", Data: io.NopCloser(strings.NewReader(s))}
+}
+
+func (u *UI) isExporting() bool {
+	u.asyncMu.Lock()
+	defer u.asyncMu.Unlock()
+	return u.exportBusy
+}
+
+func (u *UI) exportLabel() string {
+	if u.isExporting() {
+		return u.t("log.exporting")
+	}
+	return u.t("log.export")
+}
+
+// exportBundleAsync asks the backend for a redacted diagnostic bundle (the
+// current diagnose report + session snapshot + redacted logs). A persistent
+// install saves a 0600 file and toasts its path; memory-only mode never
+// touches disk, so the redacted bundle goes to the clipboard instead.
+func (u *UI) exportBundleAsync() {
+	u.asyncMu.Lock()
+	if u.exportBusy {
+		u.asyncMu.Unlock()
+		return
+	}
+	u.exportBusy = true
+	diagText := u.diagRawCopy
+	u.asyncMu.Unlock()
+	loc := u.loc
+	go func() {
+		path, content, err := u.backend.ExportDiagnosticBundle(diagText)
+		u.asyncMu.Lock()
+		u.exportBusy = false
+		if err == nil && path == "" && content != "" {
+			u.pendingClipboard = content
+		}
+		u.asyncMu.Unlock()
+		switch {
+		case err != nil:
+			u.queueToastAsync(loc.T("toast.bundleFailed"))
+		case path != "":
+			u.queueToastAsync(loc.F("toast.bundleSaved", shortenPath(path, 44)))
+		case content != "":
+			u.queueToastAsync(loc.T("toast.bundleCopied"))
+		default:
+			u.queueToastAsync(loc.T("toast.bundleFailed"))
+		}
+	}()
+}
+
+// shortenPath keeps a saved-file path readable in a one-line toast: the home
+// directory becomes "~" and long paths keep only their last two elements.
+func shortenPath(p string, maxRunes int) string {
+	if home, err := os.UserHomeDir(); err == nil && home != "" && strings.HasPrefix(p, home) {
+		p = "~" + strings.TrimPrefix(p, home)
+	}
+	if len([]rune(p)) <= maxRunes {
+		return p
+	}
+	dir, file := filepath.Split(p)
+	parent := filepath.Base(filepath.Clean(dir))
+	return "…" + string(filepath.Separator) + filepath.Join(parent, file)
+}
+
+// formatLogsForCopy renders entries as redacted text in local time, the same
+// columns the viewer shows.
+func formatLogsForCopy(entries []logbuf.Entry) string {
+	var b strings.Builder
+	for i, e := range entries {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		fmt.Fprintf(&b, "%s %-5s %s: %s", logTimestamp(e.Time), logLevelTag(e.Level),
+			logbuf.Sanitize(e.Component), logbuf.Sanitize(e.Message))
+	}
+	return b.String()
+}
+
+func logTimestamp(t time.Time) string {
+	if t.IsZero() {
+		return "--:--:--"
+	}
+	return t.Local().Format("15:04:05")
+}
+
+// logLevelTag returns the fixed technical level code (kept in English in both
+// languages, like the report columns and the exported bundle).
+func logLevelTag(l logbuf.Level) string {
+	return strings.ToUpper(string(logbuf.NormalizeLevel(l)))
+}
+
+// logLevelColor: bone for info, ochre for warn, brick for error (short text
+// only, per the status color rules).
+func logLevelColor(l logbuf.Level) color.NRGBA {
+	switch logbuf.NormalizeLevel(l) {
+	case logbuf.LevelWarn:
+		return theme.StatusWarning
+	case logbuf.LevelError:
+		return theme.StatusDanger
+	default:
+		return theme.TextSecondary
+	}
+}
+
+func (u *UI) logFilter() (level, query string) {
+	idx := u.logLevel
+	if idx < 0 || idx >= len(logLevelFilters) {
+		idx = 0
+	}
+	return logLevelFilters[idx], strings.TrimSpace(u.logQueryEd.Text())
+}
+
+func (u *UI) layoutLogsTab(gtx layout.Context, top int) {
+	w := gtx.Constraints.Max.X
+	totalH := gtx.Constraints.Max.Y
+	gutter := gtx.Dp(theme.GutterDesktop)
+	innerW := w - 2*gutter
+	hairline := max(1, gtx.Dp(theme.BorderHairline))
+
+	// Actions first (Gio reports last frame's clicks).
+	for i := range u.logLevelBtns {
+		if u.logLevelBtns[i].Clicked(gtx) {
+			u.logLevel = i
+		}
+	}
+	_ = editorSubmitted(gtx, &u.logQueryEd)
+	level, query := u.logFilter()
+	filtered := level != "" || query != ""
+	entries := u.backend.Logs(level, query)
+	if u.logCopyBtn.Clicked(gtx) && len(entries) > 0 {
+		gtx.Execute(clipboardWrite(formatLogsForCopy(entries)))
+		u.showToast(gtx.Now, u.t("toast.logsCopied"))
+	}
+	if u.logClearBtn.Clicked(gtx) {
+		u.backend.ClearLogs()
+		entries = nil
+		u.showToast(gtx.Now, u.t("toast.logsCleared"))
+	}
+
+	// Row 1: compact level strip (natural width) + mono entry count.
+	y := top
+	segH := gtx.Dp(theme.SegmentedHeight)
+	labels := []string{u.t("log.all"), u.t("log.info"), u.t("log.warn"), u.t("log.error")}
+	count := u.loc.N("entries", len(entries))
+	cm := measureStyledText(gtx, u.shaper, theme.StyleMonoSmall, 1, count)
+	stripW := 2 * gtx.Dp(theme.SegmentedPad)
+	for _, l := range labels {
+		stripW += measureStyledText(gtx, u.shaper, theme.StyleLabelSmall, 1, l).Size.X + gtx.Dp(theme.Space16)
+	}
+	stripW = min(max(stripW, innerW*55/100), innerW-cm.Size.X-gtx.Dp(theme.Space12))
+	at(gtx, gutter, y, layout.Exact(image.Pt(stripW, segH)), func(gtx layout.Context) layout.Dimensions {
+		return drawSegmentedTabs(gtx, u.shaper, u.logLevelBtns[:], labels, u.logLevel, true)
+	})
+	u.textAt(gtx, gutter+innerW-cm.Size.X, y+(segH-cm.Size.Y)/2, cm.Size.X+2, theme.StyleMonoSmall, theme.TextTertiary, 1, count)
+	y += segH + gtx.Dp(theme.Space8)
+
+	// Row 2: filter input.
+	y += u.layoutInput(gtx, gutter, y, innerW, &u.logQueryEd, u.t("log.filter"), true, false)
+	y += gtx.Dp(theme.Space12)
+
+	// Footer pinned to the sheet bottom: Export bundle (outline) left,
+	// Copy / Clear ghosts right.
+	btnH := gtx.Dp(theme.ButtonOutlineHeight)
+	ghostH := gtx.Dp(theme.ButtonGhostHeight)
+	footerY := totalH - gtx.Dp(theme.Space16) - btnH
+	at(gtx, gutter, footerY, layout.Constraints{Max: image.Pt(innerW, btnH)}, func(gtx layout.Context) layout.Dimensions {
+		return drawOutlineButtonOnSurface(gtx, u.shaper, &u.logExportBtn, u.exportLabel(), !u.isExporting(), theme.SurfaceS1)
+	})
+	clearLbl, copyLbl := u.t("common.clear"), u.t("common.copy")
+	clearW, copyW := u.ghostW(gtx, clearLbl), u.ghostW(gtx, copyLbl)
+	gy := footerY + (btnH-ghostH)/2
+	at(gtx, w-gutter-clearW, gy, layout.Exact(image.Pt(clearW, ghostH)), func(gtx layout.Context) layout.Dimensions {
+		return drawGhostButton(gtx, u.shaper, &u.logClearBtn, clearLbl, len(entries) > 0 || filtered, false)
+	})
+	at(gtx, w-gutter-clearW-gtx.Dp(theme.Space4)-copyW, gy, layout.Exact(image.Pt(copyW, ghostH)), func(gtx layout.Context) layout.Dimensions {
+		return drawGhostButton(gtx, u.shaper, &u.logCopyBtn, copyLbl, len(entries) > 0, false)
+	})
+
+	// Log well between the filter row and the footer.
+	wellBottom := footerY - gtx.Dp(theme.Space12)
+	wellH := wellBottom - y
+	if wellH < gtx.Dp(48) {
+		return
+	}
+	wellBox := image.Rect(gutter, y, gutter+innerW, wellBottom)
+	drawBorderedRRect(gtx.Ops, wellBox, gtx.Dp(theme.RadiusMD), hairline, theme.LineDefault, theme.BgBase)
+	padH := gtx.Dp(theme.Space12)
+	padV := gtx.Dp(theme.Space4)
+	if len(entries) == 0 {
+		msg := u.t("log.empty")
+		if filtered {
+			msg = u.t("log.noMatch")
+		}
+		mm := measureStyledText(gtx, u.shaper, theme.StyleCaption, 1, msg)
+		u.textAt(gtx, gutter+(innerW-mm.Size.X)/2, y+(wellH-mm.Size.Y)/2, innerW-2*padH, theme.StyleCaption, theme.TextTertiary, 1, msg)
+		return
+	}
+	listW := innerW - 2*padH
+	listH := wellH - 2*padV
+	// Tail the newest entries only when they overflow the well; a short list
+	// stays top-aligned instead of sinking to the bottom of an empty well.
+	if overflow := u.logList.Position.Length > listH; overflow && !u.logList.ScrollToEnd {
+		u.logList.ScrollToEnd = true
+		u.logList.Position.BeforeEnd = false
+	} else if !overflow {
+		u.logList.ScrollToEnd = false
+	}
+	clipBox := clip.Rect(image.Rect(gutter+hairline, y+hairline, gutter+innerW-hairline, wellBottom-hairline)).Push(gtx.Ops)
+	at(gtx, gutter+padH, y+padV, layout.Exact(image.Pt(listW, listH)), func(gtx layout.Context) layout.Dimensions {
+		return u.logList.Layout(gtx, len(entries), func(gtx layout.Context, i int) layout.Dimensions {
+			return u.layoutLogRow(gtx, listW, entries[i], i == len(entries)-1)
+		})
+	})
+	clipBox.Pop()
+}
+
+// layoutLogRow draws one entry as two quiet lines: `15:04:05  WARN  engine`
+// (mono small: tertiary time, semantic level tag, secondary component) over
+// the redacted message (mono report, up to 4 lines), with a 1dp separator.
+func (u *UI) layoutLogRow(gtx layout.Context, w int, e logbuf.Entry, last bool) layout.Dimensions {
+	padV := gtx.Dp(6)
+	gap := gtx.Dp(theme.Space8)
+	y := padV
+	x := 0
+	td := u.textAt(gtx, x, y, w, theme.StyleMonoSmall, theme.TextTertiary, 1, logTimestamp(e.Time))
+	x += td.Size.X + gap
+	ld := u.textAt(gtx, x, y, max(1, w-x), theme.StyleMonoSmall, logLevelColor(e.Level), 1, fmt.Sprintf("%-5s", logLevelTag(e.Level)))
+	x += ld.Size.X + gap
+	if comp := logbuf.Sanitize(e.Component); comp != "" && x < w {
+		u.textAt(gtx, x, y, w-x, theme.StyleMonoSmall, theme.TextSecondary, 1, comp)
+	}
+	y += max(td.Size.Y, gtx.Sp(theme.StyleMonoSmall.LineHeight)) + gtx.Dp(theme.Space2)
+	md := u.textAt(gtx, 0, y, w, theme.StyleMonoReport, theme.TextPrimary, 4, logbuf.Sanitize(e.Message))
+	y += md.Size.Y + padV
+	if !last {
+		hairline := max(1, gtx.Dp(theme.DividerHeight))
+		fillRect(gtx.Ops, image.Rect(0, y-hairline, w, y), theme.LineSubtle)
+	}
+	return layout.Dimensions{Size: image.Pt(w, y)}
 }
 
 func (u *UI) layoutOneDiagServerRow(
@@ -1332,7 +1648,8 @@ func (u *UI) layoutOneDiagServerRow(
 	hairline := max(1, gtx.Dp(theme.DividerHeight))
 	ghostH := gtx.Dp(theme.ButtonGhostHeight)
 
-	pm := measureStyledText(gtx, u.shaper, theme.StyleLabelSmall, 1, "Probe")
+	probeLbl := u.t("diag.probe")
+	pm := measureStyledText(gtx, u.shaper, theme.StyleLabelSmall, 1, probeLbl)
 	probeW := pm.Size.X + 2*gtx.Dp(theme.ButtonGhostPadH)
 	hitW := max(80, w-gutter-probeW-gtx.Dp(theme.Space8))
 
@@ -1399,7 +1716,7 @@ func (u *UI) layoutOneDiagServerRow(
 	pOff := op.Offset(image.Pt(w-gutter-probeW, (h-ghostH)/2)).Push(gtx.Ops)
 	pg := gtx
 	pg.Constraints = layout.Exact(image.Pt(probeW, ghostH))
-	drawGhostButton(pg, u.shaper, &dw.probeBtn, "Probe", !r.probing, false)
+	drawGhostButton(pg, u.shaper, &dw.probeBtn, probeLbl, !r.probing, false)
 	pOff.Pop()
 
 	if drawSeparator {

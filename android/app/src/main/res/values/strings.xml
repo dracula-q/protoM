@@ -1,6 +1,373 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!--
+  protoM Android strings (EN). Every key here MUST also exist in values-ru/strings.xml
+  (checked by scripts/check-android-strings.sh). Copy rules: sentence case, no
+  exclamation marks, no emoji, never echo links, keys, hosts or other secrets.
+  Overline labels are stored already uppercased.
+-->
 <resources>
-    <string name="app_name">protoM</string>
+    <string name="app_name" translatable="false">protoM</string>
+
+    <!-- Notification channel (used by ProtomVpnService) -->
     <string name="vpn_channel_name">VPN connection</string>
     <string name="vpn_channel_description">Shows active protoM tunnel status and transfer totals</string>
+    <string name="updates_channel_name">Updates</string>
+    <string name="updates_channel_description">Tells you when a new protoM version is ready to install</string>
+
+    <!-- Foreground notification (no server address, ever) -->
+    <string name="notif_title_connected">protoM · Connected</string>
+    <string name="notif_title_connecting">protoM · Connecting…</string>
+    <string name="notif_title_disconnecting">protoM · Disconnecting…</string>
+    <string name="notif_title_kill_switch">protoM · Kill Switch active</string>
+    <string name="notif_text_traffic">TX %1$s · RX %2$s</string>
+    <string name="notif_text_kill_switch">Tunnel lost. Traffic is blocked until you reconnect or disengage.</string>
+    <string name="notif_text_starting">Opening tunnel</string>
+    <string name="notif_action_disconnect">Disconnect</string>
+    <string name="notif_action_reconnect">Reconnect</string>
+    <string name="notif_action_disengage">Disengage</string>
+
+    <!-- Boot / Always-on -->
+    <string name="notif_title_boot_needs_permission">protoM could not connect on boot</string>
+    <string name="notif_text_boot_needs_permission">Open protoM once to allow the VPN connection.</string>
+    <string name="notif_title_always_on_no_profile">Always-on VPN has no profile</string>
+    <string name="notif_text_always_on_no_profile">Open protoM and choose a profile to connect.</string>
+    <string name="always_on_managed_by_system">Always-on VPN is managed in system settings</string>
+
+    <!-- Update / APK install notifications and errors -->
+    <string name="notif_title_update_available">protoM %1$s is available</string>
+    <string name="notif_text_update_available">Open Settings to download and install.</string>
+    <string name="notif_title_update_ready">Update downloaded</string>
+    <string name="notif_text_update_ready">Tap to install protoM %1$s.</string>
+    <string name="notif_title_update_downloading">Downloading protoM %1$s</string>
+    <string name="update_install_permission_needed">Allow installs from protoM to finish the update</string>
+    <string name="update_checksum_mismatch">Update rejected · checksum does not match</string>
+    <string name="update_download_failed">Download failed · %1$s</string>
+    <string name="update_check_failed">Could not check for updates · %1$s</string>
+    <string name="update_no_apk_asset">This release has no Android package</string>
+
+    <!-- Toasts (posted by the view model / activity) -->
+    <string name="toast_already_starting">Already starting</string>
+    <string name="toast_imported">Imported \"%1$s\"</string>
+    <string name="toast_imported_clipboard_cleared">Imported \"%1$s\" · clipboard cleared</string>
+    <string name="toast_rename_failed">Rename failed</string>
+    <string name="toast_disconnect_to_delete">Disconnect to delete</string>
+    <string name="toast_profile_deleted">Profile deleted</string>
+    <string name="toast_delete_failed">Delete failed</string>
+    <string name="toast_storage_active">Secure storage active</string>
+    <string name="toast_storage_still_unavailable">Secure storage still unavailable</string>
+    <string name="toast_clipboard_empty">Clipboard is empty</string>
+    <string name="toast_profile_file_unreadable">Could not read profile file</string>
+    <string name="toast_report_copied">Report copied</string>
+    <string name="toast_subscription_added">Subscription added</string>
+    <string name="toast_subscription_updated">Subscription updated</string>
+    <string name="toast_subscription_removed">Subscription deleted</string>
+    <string name="toast_subscription_update_failed">Subscription update failed</string>
+    <string name="toast_kill_switch_disengaged">Kill Switch disengaged · traffic unblocked</string>
+    <string name="toast_settings_saved">Settings saved</string>
+    <string name="toast_language_changed">Language changed</string>
+    <string name="toast_up_to_date">You have the latest version</string>
+    <string name="toast_update_downloaded">Update downloaded and verified</string>
+    <string name="toast_vpn_settings_unavailable">System VPN settings are not available on this device</string>
+    <string name="toast_split_tunnel_saved">Split tunneling saved · applies on next connect</string>
+
+    <!-- Common actions -->
+    <string name="action_close">Close</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_delete">Delete</string>
+    <string name="action_save">Save</string>
+    <string name="action_rename">Rename</string>
+    <string name="action_set_active">Set active</string>
+    <string name="action_retry">Retry</string>
+    <string name="action_copy">Copy</string>
+    <string name="action_paste">Paste</string>
+    <string name="action_open_file">Open file…</string>
+    <string name="action_import">Import</string>
+    <string name="action_importing">Importing…</string>
+    <string name="action_clear">Clear</string>
+    <string name="action_add">Add</string>
+    <string name="action_remove">Remove</string>
+    <string name="action_open">Open</string>
+    <string name="action_view">View</string>
+    <string name="action_disengage">Disengage</string>
+    <string name="action_refresh">Refresh</string>
+
+    <!-- Top bar -->
+    <string name="top_profiles">Profiles</string>
+    <string name="top_diagnostics">Diagnostics</string>
+    <string name="top_diagnostics_short">Diag</string>
+    <string name="top_settings">Settings</string>
+    <string name="health_session_error">Session error · %1$s</string>
+    <string name="health_check_diagnostics">check diagnostics</string>
+    <string name="health_memory_only">Secure storage unavailable · memory-only mode</string>
+    <string name="health_secure">Secure storage active</string>
+    <string name="health_kill_switch">Kill Switch engaged · traffic blocked</string>
+    <string name="a11y_health_dot">Status: %1$s</string>
+
+    <!-- Banners -->
+    <string name="banner_storage_unavailable">Secure storage unavailable · profiles are kept in memory and lost on exit.</string>
+    <string name="banner_kill_switch_active">Kill Switch active · traffic is blocked until you reconnect or disengage.</string>
+    <string name="update_chip">Update %1$s</string>
+    <string name="a11y_update_chip">Update available, version %1$s. Opens Updates.</string>
+
+    <!-- Hero -->
+    <string name="hero_profile">PROFILE</string>
+    <string name="hero_no_profile">No profile</string>
+    <string name="hero_reconnect_to_apply">Reconnect to apply</string>
+    <string name="mode_vpn">VPN</string>
+    <string name="mode_system_wide">system-wide</string>
+
+    <!-- Connect key -->
+    <string name="connect_import_profile">Import profile</string>
+    <string name="connect_connect">Connect</string>
+    <string name="connect_cancel">Cancel</string>
+    <string name="connect_disconnect">Disconnect</string>
+    <string name="connect_disconnecting">Disconnecting…</string>
+    <string name="a11y_connect_key">%1$s, %2$s</string>
+
+    <!-- Session state -->
+    <string name="state_no_profile">No profile imported</string>
+    <string name="state_idle">Idle</string>
+    <string name="state_connecting">Connecting…</string>
+    <string name="state_connected">Connected</string>
+    <string name="state_disconnecting">Disconnecting…</string>
+    <string name="state_failed">Failed</string>
+    <string name="state_failed_reason">Failed · %1$s</string>
+    <string name="state_failed_fallback">connection failed</string>
+    <string name="state_kill_switch">Blocked · Kill Switch</string>
+    <string name="state_idle_detail">VPN · MTU %1$d</string>
+    <string name="state_starting_detail">opening tunnel</string>
+    <string name="state_kill_switch_detail">traffic held</string>
+    <string name="state_error_code_fallback">ERROR</string>
+
+    <!-- Sanitized session errors, keyed by error code -->
+    <string name="error_vpn_denied">VPN permission denied</string>
+    <string name="error_vpn_establish">VPN interface unavailable</string>
+    <string name="error_domain_pin">Strict domain pin unsupported in VPN mode</string>
+    <string name="error_busy">Already starting</string>
+    <string name="error_not_found">Profile not found</string>
+    <string name="error_protect_failed">Socket protection rejected</string>
+    <string name="error_unknown">Unknown error</string>
+    <string name="error_start_failed">Failed to start VPN</string>
+    <string name="error_tunnel_lost">Tunnel lost</string>
+
+    <!-- Counters and telemetry -->
+    <string name="counter_tx">TX</string>
+    <string name="counter_rx">RX</string>
+    <string name="counter_wire">wire %1$s</string>
+    <string name="tel_vpn">VPN</string>
+    <string name="tel_dns">DNS</string>
+    <string name="tel_server">SERVER</string>
+    <string name="tel_streams">STREAMS</string>
+    <string name="tel_vpn_active">active · MTU %1$d</string>
+    <string name="tel_vpn_ready">ready · MTU %1$d</string>
+    <string name="tel_vpn_blocked">blocked · Kill Switch</string>
+    <string name="tel_dns_value">via tunnel · %1$s</string>
+    <string name="tel_ipv6_tunnelled">IPv6 tunnelled</string>
+    <string name="tel_ipv6_blocked">IPv6 blocked</string>
+    <string name="tel_streams_value">%1$d active · pool %2$d/%3$d</string>
+    <string name="tel_streams_value_nolimit">%1$d active · pool %2$d</string>
+    <string name="tel_streams_fail">· %1$d fail</string>
+    <string name="server_status_ok">ok</string>
+    <string name="server_status_cooling">cooling</string>
+    <string name="server_status_degraded">degraded</string>
+    <string name="server_status_failed">failed</string>
+    <string name="server_status_unknown">unknown</string>
+
+    <!-- Profiles sheet -->
+    <string name="profiles_title">Profiles</string>
+    <string name="profiles_empty">No profiles yet</string>
+    <string name="profile_delete_confirm">Delete \"%1$s\"?</string>
+    <string name="profile_disconnect_to_delete">Disconnect to delete</string>
+    <string name="profile_from_subscription">subscription</string>
+    <string name="import_overline">IMPORT</string>
+    <string name="import_placeholder">Paste a protom:// link, several links (one per line), or client JSON</string>
+    <string name="import_client_json">client JSON</string>
+    <string name="import_held_in_memory">%1$s · %2$s held in memory</string>
+    <string name="import_valid">Valid · %1$s · %2$s</string>
+    <string name="import_needs_ack">External listen address requires confirmation</string>
+    <string name="import_invalid">Invalid profile</string>
+    <string name="import_allow_external">Allow listening on %1$s (reachable from your network)</string>
+    <string name="import_external_fallback">an external address</string>
+    <string name="import_no_auth_warning">No proxy auth: anyone on this network can use it.</string>
+    <string name="import_memory_only_warning">Secure storage unavailable. Profiles imported now are kept in memory only and lost on exit.</string>
+    <string name="import_keep_in_memory">Keep in memory only</string>
+
+    <!-- Diagnostics sheet -->
+    <string name="diag_title">Diagnostics</string>
+    <string name="diag_servers">SERVERS</string>
+    <string name="diag_no_profile">Import a profile to probe servers.</string>
+    <string name="diag_server_fallback">server-%1$d</string>
+    <string name="diag_cooling">cooling</string>
+    <string name="diag_timeout">timeout</string>
+    <string name="diag_fail">fail</string>
+    <string name="diag_probe">Probe</string>
+    <string name="diag_full">FULL DIAGNOSE</string>
+    <string name="diag_full_caption">Sends test data through the selected server. Takes up to 30 s.</string>
+    <string name="diag_run">Run diagnose</string>
+    <string name="diag_privacy">No addresses, keys or links included.</string>
+    <string name="diag_report_ready">ready</string>
+
+    <!-- Settings sheet -->
+    <string name="settings_title">Settings</string>
+    <string name="settings_tab_general">General</string>
+    <string name="settings_tab_network">Network</string>
+    <string name="settings_tab_subscriptions">Subscriptions</string>
+    <string name="settings_tab_updates">Updates</string>
+
+    <!-- Settings · General -->
+    <string name="settings_language">LANGUAGE</string>
+    <string name="language_auto">Auto</string>
+    <string name="language_english">English</string>
+    <string name="language_russian">Русский</string>
+    <string name="language_caption">Auto follows the system language.</string>
+    <string name="settings_startup">STARTUP</string>
+    <string name="setting_start_on_boot">Start on boot</string>
+    <string name="setting_start_on_boot_caption">Connect to the selected profile after the device restarts. Needs VPN permission granted once.</string>
+    <string name="setting_auto_connect">Auto-connect on launch</string>
+    <string name="setting_auto_connect_caption">Connect as soon as protoM opens.</string>
+
+    <!-- Settings · Network & security -->
+    <string name="settings_kill_switch_section">KILL SWITCH</string>
+    <string name="setting_kill_switch">Kill Switch</string>
+    <string name="setting_kill_switch_caption">If the tunnel drops unexpectedly, traffic is blocked instead of leaving outside the VPN.</string>
+    <string name="kill_switch_engaged">Engaged · traffic blocked</string>
+    <string name="setting_system_vpn">Open system VPN settings</string>
+    <string name="setting_system_vpn_caption">Turn on Always-on VPN and Block connections without VPN for protection at the system level.</string>
+    <string name="settings_split_section">SPLIT TUNNELING</string>
+    <string name="split_off">Off</string>
+    <string name="split_exclude">Exclude</string>
+    <string name="split_include">Include</string>
+    <string name="split_caption_off">All traffic goes through the VPN.</string>
+    <string name="split_caption_exclude">Listed apps, domains and networks bypass the VPN.</string>
+    <string name="split_caption_include">Only listed apps, domains and networks use the VPN.</string>
+    <string name="split_applies_next_connect">Changes apply on the next connect.</string>
+    <string name="split_domains">DOMAINS</string>
+    <string name="split_domain_placeholder">example.com</string>
+    <string name="split_domain_invalid">Enter a domain such as example.com</string>
+    <string name="split_domain_duplicate">Already in the list</string>
+    <string name="split_cidrs">NETWORKS (CIDR)</string>
+    <string name="split_cidr_placeholder">10.0.0.0/8</string>
+    <string name="split_cidr_invalid">Enter a network such as 10.0.0.0/8 or fd00::/8</string>
+    <string name="split_list_empty">Nothing added</string>
+    <string name="split_apps">APPS</string>
+    <string name="split_apps_search">Search apps</string>
+    <string name="split_apps_loading">Loading apps…</string>
+    <string name="split_apps_empty">No apps found</string>
+    <string name="split_apps_none_selected">No apps selected</string>
+    <string name="a11y_remove_item">Remove %1$s</string>
+
+    <!-- Settings · Subscriptions -->
+    <string name="sub_add_section">ADD SUBSCRIPTION</string>
+    <string name="sub_url_placeholder">Subscription URL (https://)</string>
+    <string name="sub_url_caption">The link is kept private and never shown after adding.</string>
+    <string name="sub_url_invalid">Enter a URL that starts with https://</string>
+    <string name="sub_name_placeholder">Name (optional)</string>
+    <string name="sub_auto_update">Auto-update</string>
+    <string name="sub_interval">Every</string>
+    <string name="sub_interval_hours">%1$d h</string>
+    <string name="sub_adding">Adding…</string>
+    <string name="sub_list_section">SUBSCRIPTIONS</string>
+    <string name="sub_update_all">Update all</string>
+    <string name="sub_empty">No subscriptions yet</string>
+    <string name="sub_upload">Upload %1$s</string>
+    <string name="sub_download">Download %1$s</string>
+    <string name="sub_total">Total %1$s</string>
+    <string name="sub_unlimited">Total unlimited</string>
+    <string name="sub_expires">Expires %1$s</string>
+    <string name="sub_expired">Expired %1$s</string>
+    <string name="sub_updated">Updated %1$s</string>
+    <string name="sub_never_updated">Not updated yet</string>
+    <string name="sub_error_badge">Error</string>
+    <string name="sub_update_now">Update now</string>
+    <string name="sub_updating">Updating…</string>
+    <string name="sub_delete_confirm">Delete \"%1$s\"?</string>
+    <string name="sub_delete_profiles">Also delete its profiles</string>
+    <string name="sub_every_hours">every %1$d h</string>
+    <string name="sub_manual">manual</string>
+
+    <!-- Settings · Updates -->
+    <string name="update_version_section">VERSION</string>
+    <string name="update_current">Current version</string>
+    <string name="update_auto_check">Check for updates automatically</string>
+    <string name="update_auto_check_caption">Checks once a day. Packages are verified with SHA-256 before install.</string>
+    <string name="update_check">Check for updates</string>
+    <string name="update_checking">Checking…</string>
+    <string name="update_up_to_date">You have the latest version</string>
+    <string name="update_available_title">Version %1$s available</string>
+    <string name="update_published">Published %1$s</string>
+    <string name="update_asset">APK · %1$s</string>
+    <string name="update_notes">RELEASE NOTES</string>
+    <string name="update_no_notes">No release notes.</string>
+    <string name="update_download_install">Download &amp; install APK</string>
+    <string name="update_downloading">Downloading…</string>
+    <string name="update_install">Install APK</string>
+    <string name="update_verified">Downloaded · SHA-256 verified</string>
+    <string name="update_no_apk">No Android APK installer found in this release</string>
+    <string name="update_skip">Skip this version</string>
+    <string name="update_skipped">Skipped · you will not be reminded about this version</string>
+
+    <!-- Plurals -->
+    <plurals name="servers_count">
+        <item quantity="one">%d server</item>
+        <item quantity="other">%d servers</item>
+    </plurals>
+    <plurals name="links_count">
+        <item quantity="one">%d link</item>
+        <item quantity="other">%d links</item>
+    </plurals>
+    <plurals name="profiles_count">
+        <item quantity="one">%d profile</item>
+        <item quantity="other">%d profiles</item>
+    </plurals>
+    <plurals name="subscriptions_count">
+        <item quantity="one">%d subscription</item>
+        <item quantity="other">%d subscriptions</item>
+    </plurals>
+    <plurals name="apps_selected">
+        <item quantity="one">%d app selected</item>
+        <item quantity="other">%d apps selected</item>
+    </plurals>
+    <plurals name="sub_delete_profiles_count">
+        <item quantity="one">Also delete its %d profile</item>
+        <item quantity="other">Also delete its %d profiles</item>
+    </plurals>
+
+    <!-- Quick Settings tile (vpn/ProtomTileService.kt) -->
+    <string name="qs_tile_label" translatable="false">protoM</string>
+    <string name="qs_tile_connected">Connected</string>
+    <string name="qs_tile_connecting">Connecting…</string>
+    <string name="qs_tile_disconnected">Disconnected</string>
+    <string name="qs_tile_kill_switch">Kill Switch on</string>
+    <string name="qs_tile_no_profile">No profile</string>
+
+    <!-- Live throughput sparkline + localized byte units -->
+    <string name="rate_per_second">%1$s/s</string>
+    <string name="spark_a11y">Throughput, last 60 s: down %1$s, up %2$s</string>
+    <string name="unit_b">B</string>
+    <string name="unit_kb">KB</string>
+    <string name="unit_mb">MB</string>
+    <string name="unit_gb">GB</string>
+    <string name="unit_tb">TB</string>
+
+    <!-- Diagnostics tabs, log viewer, diagnostic bundle -->
+    <string name="diag_tab_diagnostics">Diagnostics</string>
+    <string name="diag_tab_logs">Logs</string>
+    <string name="diag_bundle">DIAGNOSTIC BUNDLE</string>
+    <string name="diag_bundle_caption">Report, session state and redacted logs in one file.</string>
+    <string name="diag_export_chooser">Share diagnostic bundle</string>
+    <string name="action_export_bundle">Export bundle</string>
+    <string name="log_filter_all">All</string>
+    <string name="log_filter_info">Info</string>
+    <string name="log_filter_warn">Warn</string>
+    <string name="log_filter_error">Error</string>
+    <string name="log_filter_hint">Filter logs…</string>
+    <string name="log_empty">No log entries yet.</string>
+    <string name="log_no_match">No entries match the filter.</string>
+    <string name="toast_logs_copied">Logs copied</string>
+    <string name="toast_logs_cleared">Logs cleared</string>
+    <string name="toast_bundle_export_failed">Could not export bundle</string>
+    <plurals name="log_entries_count">
+        <item quantity="one">%d entry</item>
+        <item quantity="other">%d entries</item>
+    </plurals>
 </resources>

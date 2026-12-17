@@ -269,6 +269,69 @@ sudo systemctl enable --now protom-relay
 | `dial_timeout_sec` | `10` | Время подключения выхода к адресу назначения, секунды. |
 | `idle_junk_sec` | из диалекта | Интервал фонового трафика, секунды. Переопределение согласуется с клиентом. |
 | `rotation` | по полям ниже | Пороги ротации и завершение старых соединений описаны ниже. |
+| `metrics_listen` | выключен | Адрес HTTP-сервера метрик Prometheus/OpenMetrics (`/metrics`), например `127.0.0.1:9100`. |
+| `admin_listen` | выключен | Адрес Admin HTTP API (`/api/v1/*`) и, если `sub_listen` не задан, провайдера подписок (`/sub/{token}`). Для не-loopback обязателен TLS. |
+| `admin_token` | выключен | Bearer-токен для авторизации запросов к Admin API (`/api/v1/*`). |
+| `admin_token_file` | выключен | Путь к файлу с Bearer-токеном Admin API (предпочтительнее инлайн-поля). |
+| `admin_tls_cert` | выключен | Путь к PEM-сертификату TLS для Admin API. |
+| `admin_tls_key` | выключен | Путь к приватному ключу TLS для Admin API. |
+| `admin_tls_client_ca` | выключен | Путь к CA-сертификату клиентов для обязательной mTLS-проверки Admin API. |
+| `sub_listen` | выключен | Отдельный адрес HTTP-провайдера подписок (`GET /sub/{token}` с заголовками `Profile-Title`, `Profile-Update-Interval`, `Subscription-Userinfo`). |
+| `sub_public_addr` | выключен | Публичный `host[:port]` сервера, подставляемый в ссылки `protom://` от Admin API и `/sub/{token}`. |
+| `sub_title` | имя сервера | Отображаемое имя подписки в заголовке `Profile-Title`. |
+| `sub_interval_hours` | `24` | Рекомендуемый период автообновления подписки в часах (`Profile-Update-Interval`). |
+
+### Пользователи: `users.json`
+
+В записях пользователей помимо ключа и имени поддерживаются необязательные метаданные для Admin API, квот и подписок:
+
+| Поле | По умолчанию | Назначение |
+|---|---|---|
+| `enabled` | `true` | Включает или отключает доступ пользователя без перезапуска сервера. |
+| `quota_bytes` | `0` | Лимит суммарного трафика пользователя в байтах (`0` — без лимита). |
+| `expire_unix` | `0` | Unix-время истечения доступа в секундах (`0` — бессрочно). |
+| `sub_token` | генерируется | Токен для эндпоинта подписки `GET /sub/{sub_token}`. |
+| `upload_bytes` | `0` | Учтённый исходящий трафик пользователя, байты. |
+| `download_bytes` | `0` | Учтённый входящий трафик пользователя, байты. |
+
+#### Пример включения Admin API, подписок и метрик
+
+Добавьте нужные поля в `server.json` и сохраните случайный токен в `admin.token` (права `0600`):
+
+```json
+{
+  "metrics_listen": "127.0.0.1:9100",
+  "admin_listen": "127.0.0.1:9090",
+  "admin_token_file": "admin.token",
+  "sub_listen": "0.0.0.0:8443",
+  "sub_public_addr": "203.0.113.10:443",
+  "sub_title": "My protoM",
+  "sub_interval_hours": 24
+}
+```
+
+Примеры запросов (для не-loopback `admin_listen` обязательно укажите `admin_tls_cert` и `admin_tls_key`, опционально `admin_tls_client_ca` для mTLS):
+
+```bash
+TOKEN=$(cat admin.token)
+# Статус и список пользователей
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:9090/api/v1/status
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:9090/api/v1/users
+
+# Создать пользователя с квотой 50 ГиБ без перезапуска сервера (вернёт link и subscription_url)
+curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"name":"alice","quota_bytes":53687091200}' http://127.0.0.1:9090/api/v1/users
+
+# Отключить пользователя / обновить квоту / сбросить трафик / удалить / сменить sub_token
+curl -X PATCH -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"enabled":false,"reset_traffic":true}' http://127.0.0.1:9090/api/v1/users/alice
+curl -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:9090/api/v1/users/alice/rotate-sub
+curl -X DELETE -H "Authorization: Bearer $TOKEN" http://127.0.0.1:9090/api/v1/users/alice
+
+# Подписка (Base64 protom:// или ?raw=1) и метрики Prometheus
+curl -i http://203.0.113.10:8443/sub/<SUB_TOKEN>
+curl http://127.0.0.1:9100/metrics
+```
 
 ### Клиент: `client.json`
 
@@ -308,11 +371,11 @@ sudo systemctl enable --now protom-relay
 
 | Программа | Параметры |
 |---|---|
-| `protom-server` | `-init` создаёт конфигурацию и ключи. `-add-user`, `-remove-user` и `-list-users` управляют списком пользователей. `-test-config` проверяет конфиг и ключи без запуска. `-link` выводит ссылки, `-user` выбирает пользователя, `-name` именует сервер в ссылке. `-config` задаёт путь к конфигу, `-service` выводит unit systemd, `-version` показывает версию. Сигнал `SIGUSR1` печатает текущий статус в журнал. |
+| `protom-server` | `-init` создаёт конфигурацию и ключи. `-add-user`, `-remove-user` и `-list-users` управляют списком пользователей. `-test-config` проверяет конфиг и ключи без запуска. `-link` выводит ссылки, `-user` выбирает пользователя, `-name` именует сервер в ссылке. `-admin-listen` и `-metrics-listen` переопределяют адреса Admin API и Prometheus `/metrics`. `-config` задаёт путь к конфигу, `-service` выводит unit systemd, `-version` показывает версию. Сигнал `SIGUSR1` печатает текущий статус в журнал. |
 | `protom-client` | `-config` задаёт конфиг, `-test-config` проверяет конфиг без запуска, `-check` проверяет путь до каждого сервера, `-version` показывает версию. Сигнал `SIGUSR1` (на Unix) печатает состояние пула и балансировщика в журнал. |
-| `protom-desktop` | Клиент для Linux и Windows с импортом и шифрованным хранением профилей (`import`, `validate`, `profiles`, `start`, `status`, `stop`, `probe`, `diagnose`, `helper`, `version`), локальным IPC и режимами `local`, `system-proxy` и `tun`. Подробности — в [docs/clients.md](docs/clients.md). |
-| `protom-gui` | Нативный графический клиент для Linux и Windows (Gio) с флагами `-state-dir`, `-memory-only`, `-wintun-dll`, `-tun-name`, `-tun-cidr`, `-tun-dns`. Подробности — в [docs/clients.md](docs/clients.md). |
-| `protom-relay` | `-listen` задаёт входной адрес TCP, `-to` — выходной сервер TCP, `-udp-listen` и `-udp-to` — необязательную слепую пересылку UDP, `-max-conns` — лимит TCP-соединений, `-max-conns-per-ip` — необязательный лимит TCP-соединений с одного IP, `-idle-timeout` — тайм-аут молчащих TCP-соединений, `-version` показывает версию. |
+| `protom-desktop` | Клиент для Linux и Windows с шифрованным хранением профилей (`import`, `validate`, `profiles`, `start`, `status`, `stop`, `probe`, `diagnose`, `sub`, `settings`, `update`, `helper`, `version`), подписками по URL, раздельным туннелированием, Kill Switch, автообновлениями, локальным IPC и режимами `local`, `system-proxy` и `tun`. Полная инструкция — в [docs/clients.ru.md](docs/clients.ru.md) ([EN](docs/clients.md)). |
+| `protom-gui` | Нативный графический клиент для Linux и Windows (Gio) с системным треем, сворачиванием в трей, автозапуском, автоподключением, подписками, раздельным туннелированием, Kill Switch, живым графиком скорости, журналом с экспортом бандла, автообновлением и локализацией RU/EN. Флаги: `-state-dir`, `-memory-only`, `-minimized`, `-wintun-dll`, `-tun-name`, `-tun-cidr`, `-tun-dns`, `-ipv6`, `-version`. Полная инструкция — в [docs/clients.ru.md](docs/clients.ru.md) ([EN](docs/clients.md)). |
+| `protom-relay` | `-listen` задаёт входной адрес TCP, `-to` — выходной сервер TCP, `-udp-listen` и `-udp-to` — необязательную слепую пересылку UDP, `-max-conns` — лимит TCP-соединений, `-max-conns-per-ip` — необязательный лимит TCP-соединений с одного IP, `-idle-timeout` — тайм-аут молчащих TCP-соединений, `-metrics-listen` — адрес Prometheus `/metrics`, `-version` показывает версию. |
 
 ## Диагностика
 

@@ -56,10 +56,11 @@ type Config struct {
 // Lock order: mu (TCP sessions) and udpMu (UDP sessions) are independent and
 // must never be held simultaneously.
 type Relay struct {
-	cfg     Config
-	ln      net.Listener
-	udpConn *net.UDPConn
-	udpTo   *net.UDPAddr
+	cfg       Config
+	ln        net.Listener
+	udpConn   *net.UDPConn
+	udpTo     *net.UDPAddr
+	startedAt time.Time
 
 	mu       sync.Mutex
 	closed   bool
@@ -71,6 +72,28 @@ type Relay struct {
 	udpMu       sync.Mutex
 	udpSessions map[netip.AddrPort]*udpSession
 	udpWG       sync.WaitGroup
+
+	connsOK           atomic.Int64
+	connsRejected     atomic.Int64
+	connsError        atomic.Int64
+	bytesClientToExit atomic.Int64
+	bytesExitToClient atomic.Int64
+	udpPacketsTX      atomic.Int64
+	udpPacketsRX      atomic.Int64
+}
+
+// Stats is a point-in-time snapshot of relay counters for metrics/diagnostics.
+type Stats struct {
+	UptimeSeconds     float64
+	ActiveConns       int64
+	ActiveUDPSessions int64
+	ConnsOK           int64
+	ConnsRejected     int64
+	ConnsError        int64
+	BytesClientToExit int64
+	BytesExitToClient int64
+	UDPPacketsTX      int64
+	UDPPacketsRX      int64
 }
 
 type tcpSession struct {
@@ -126,6 +149,7 @@ func New(cfg Config) (*Relay, error) {
 	r := &Relay{
 		cfg:         cfg,
 		ln:          ln,
+		startedAt:   time.Now(),
 		done:        make(chan struct{}),
 		sessions:    make(map[*tcpSession]struct{}),
 		perIP:       make(map[netip.Addr]int),
@@ -167,6 +191,30 @@ func (r *Relay) UDPAddr() net.Addr {
 		return nil
 	}
 	return r.udpConn.LocalAddr()
+}
+
+// Stats returns a snapshot of the relay's runtime metrics.
+func (r *Relay) Stats() Stats {
+	r.mu.Lock()
+	activeConns := int64(len(r.sessions))
+	r.mu.Unlock()
+
+	r.udpMu.Lock()
+	activeUDP := int64(len(r.udpSessions))
+	r.udpMu.Unlock()
+
+	return Stats{
+		UptimeSeconds:     time.Since(r.startedAt).Seconds(),
+		ActiveConns:       activeConns,
+		ActiveUDPSessions: activeUDP,
+		ConnsOK:           r.connsOK.Load(),
+		ConnsRejected:     r.connsRejected.Load(),
+		ConnsError:        r.connsError.Load(),
+		BytesClientToExit: r.bytesClientToExit.Load(),
+		BytesExitToClient: r.bytesExitToClient.Load(),
+		UDPPacketsTX:      r.udpPacketsTX.Load(),
+		UDPPacketsRX:      r.udpPacketsRX.Load(),
+	}
 }
 
 // Serve forwards connections until Close.
@@ -251,6 +299,7 @@ func (r *Relay) track(c net.Conn) *tcpSession {
 	if r.cfg.MaxConnsPerIP > 0 && hasIP && r.perIP[ip] >= r.cfg.MaxConnsPerIP {
 		victim := r.pickVictimLocked(now, ip, true)
 		if victim == nil {
+			r.connsRejected.Add(1)
 			return nil
 		}
 		r.removeLocked(victim)
@@ -259,6 +308,7 @@ func (r *Relay) track(c net.Conn) *tcpSession {
 	if len(r.sessions) >= r.cfg.MaxConns {
 		victim := r.pickVictimLocked(now, netip.Addr{}, false)
 		if victim == nil {
+			r.connsRejected.Add(1)
 			return nil
 		}
 		r.removeLocked(victim)
@@ -332,6 +382,7 @@ func (r *Relay) forward(s *tcpSession) {
 
 	u, err := net.DialTimeout("tcp", r.cfg.To, r.cfg.DialTimeout)
 	if err != nil {
+		r.connsError.Add(1)
 		return
 	}
 	s.upstream.Store(&u)
@@ -341,10 +392,11 @@ func (r *Relay) forward(s *tcpSession) {
 	if !alive {
 		return
 	}
+	r.connsOK.Add(1)
 
 	var wg sync.WaitGroup
 	wg.Add(2)
-	pipe := func(dst, src net.Conn) {
+	pipe := func(dst, src net.Conn, counter *atomic.Int64) {
 		defer wg.Done()
 		buf := make([]byte, 32<<10)
 		for {
@@ -355,6 +407,7 @@ func (r *Relay) forward(s *tcpSession) {
 				if _, werr := dst.Write(buf[:n]); werr != nil {
 					break
 				}
+				counter.Add(int64(n))
 			}
 			if rerr != nil {
 				break
@@ -367,8 +420,8 @@ func (r *Relay) forward(s *tcpSession) {
 			dst.Close()
 		}
 	}
-	go pipe(u, s.client)
-	go pipe(s.client, u)
+	go pipe(u, s.client, &r.bytesClientToExit)
+	go pipe(s.client, u, &r.bytesExitToClient)
 	wg.Wait()
 }
 
@@ -382,6 +435,7 @@ func (r *Relay) serveUDP() {
 		if err != nil {
 			return
 		}
+		r.udpPacketsRX.Add(1)
 		key := from.AddrPort()
 		us := r.udpSessionFor(from)
 		if us == nil {
@@ -468,6 +522,7 @@ func (r *Relay) udpSessionFor(from *net.UDPAddr) *udpSession {
 			if _, err := r.udpConn.WriteToUDP(buf[:n], us.client); err != nil {
 				return
 			}
+			r.udpPacketsTX.Add(1)
 		}
 	}()
 	return us
