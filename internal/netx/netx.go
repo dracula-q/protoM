@@ -4,8 +4,26 @@ package netx
 import (
 	"errors"
 	"net"
+	"net/netip"
+	"strings"
 	"time"
 )
+
+// IsLoopbackListen reports whether addr binds to a loopback interface
+// (127.0.0.0/8, ::1, or localhost).
+func IsLoopbackListen(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil || host == "" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return ip.Unmap().IsLoopback()
+	}
+	return false
+}
 
 const (
 	backoffMin = 5 * time.Millisecond

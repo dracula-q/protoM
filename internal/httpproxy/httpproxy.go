@@ -40,6 +40,9 @@ type Config struct {
 	MaxHeaderBytes   int // default 64 KiB
 	Username         string
 	Password         string
+	// OnTraffic, if set, receives application payload byte deltas (tx, rx)
+	// forwarded through this HTTP proxy server.
+	OnTraffic func(tx, rx int64)
 }
 
 // Server is a local HTTP/HTTPS proxy listener.
@@ -274,7 +277,10 @@ func (s *Server) handleConnect(conn net.Conn, br *bufio.Reader, target string) {
 			logConnectError(err)
 			return
 		}
-		netx.Bridge(conn, br, st, nil)
+		if n > 0 && s.cfg.OnTraffic != nil {
+			s.cfg.OnTraffic(int64(n), 0)
+		}
+		netx.Bridge(conn, br, s.wrapStream(st), nil)
 		return
 	}
 	st, err := s.cfg.Dial(addr, nil)
@@ -293,7 +299,14 @@ func (s *Server) handleConnect(conn net.Conn, br *bufio.Reader, target string) {
 		return
 	}
 	conn.SetDeadline(time.Time{})
-	netx.Bridge(conn, br, st, nil)
+	netx.Bridge(conn, br, s.wrapStream(st), nil)
+}
+
+func (s *Server) wrapStream(st *mux.Stream) netx.TunnelStream {
+	if s.cfg.OnTraffic == nil {
+		return st
+	}
+	return &netx.CountingStream{TunnelStream: st, OnTraffic: s.cfg.OnTraffic}
 }
 
 var baseSkipRequestHeaders = map[string]bool{
@@ -390,12 +403,13 @@ func (s *Server) handleHTTP(conn net.Conn, br *bufio.Reader, req *http.Request) 
 	req.Header.WriteSubset(&hdrBuf, skip)
 	hdrBuf.WriteString("\r\n")
 
-	if _, err := st.Write(hdrBuf.Bytes()); err != nil {
-		st.Reset()
+	wst := s.wrapStream(st)
+	if _, err := wst.Write(hdrBuf.Bytes()); err != nil {
+		wst.Reset()
 		return
 	}
 	if isUpgrade {
-		s.handleUpgrade(conn, br, st, req)
+		s.handleUpgrade(conn, br, wst, req)
 		return
 	}
 
@@ -406,7 +420,7 @@ func (s *Server) handleHTTP(conn net.Conn, br *bufio.Reader, req *http.Request) 
 	// final responses concurrently while the request body is being streamed.
 	go func() {
 		defer wg.Done()
-		if _, err := io.Copy(conn, st); err != nil {
+		if _, err := io.Copy(conn, wst); err != nil {
 			conn.Close()
 			return
 		}
@@ -424,7 +438,7 @@ func (s *Server) handleHTTP(conn net.Conn, br *bufio.Reader, req *http.Request) 
 		var werr error
 		switch {
 		case chunked:
-			cw := httputil.NewChunkedWriter(st)
+			cw := httputil.NewChunkedWriter(wst)
 			if _, werr = io.Copy(cw, req.Body); werr == nil {
 				werr = cw.Close()
 			}
@@ -434,10 +448,10 @@ func (s *Server) handleHTTP(conn net.Conn, br *bufio.Reader, req *http.Request) 
 					req.Trailer.Write(&tr)
 				}
 				tr.WriteString("\r\n")
-				_, werr = st.Write(tr.Bytes())
+				_, werr = wst.Write(tr.Bytes())
 			}
 		case req.ContentLength > 0:
-			_, werr = io.CopyN(st, req.Body, req.ContentLength)
+			_, werr = io.CopyN(wst, req.Body, req.ContentLength)
 		}
 		req.Body.Close()
 		if werr != nil {
@@ -445,13 +459,13 @@ func (s *Server) handleHTTP(conn net.Conn, br *bufio.Reader, req *http.Request) 
 			// waiting for client body bytes, keep the response clean.
 			var ne net.Error
 			if errors.As(werr, &ne) && ne.Timeout() {
-				st.Close()
+				wst.Close()
 				return
 			}
-			st.Reset()
+			wst.Reset()
 			return
 		}
-		st.Close()
+		wst.Close()
 	}()
 
 	done := make(chan struct{})
@@ -461,13 +475,13 @@ func (s *Server) handleHTTP(conn net.Conn, br *bufio.Reader, req *http.Request) 
 	}()
 	select {
 	case <-done:
-	case <-st.ConnDying():
+	case <-wst.ConnDying():
 		conn.Close()
 		<-done
 	}
 }
 
-func (s *Server) handleUpgrade(conn net.Conn, br *bufio.Reader, st *mux.Stream, req *http.Request) {
+func (s *Server) handleUpgrade(conn net.Conn, br *bufio.Reader, st netx.TunnelStream, req *http.Request) {
 	if req.ContentLength > 0 {
 		if _, err := io.CopyN(st, req.Body, req.ContentLength); err != nil {
 			req.Body.Close()

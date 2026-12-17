@@ -1,0 +1,936 @@
+{
+  "meta": {
+    "name": "protoM design tokens",
+    "version": "1.0.0",
+    "spec": "docs/design-system.md",
+    "units": "All lengths are density-independent: Gio unit.Dp / unit.Sp, Compose .dp / .sp. 1dp borders are 1dp on both platforms.",
+    "colorFormats": "hex=#RRGGBB (opaque base); argb=0xAARRGGBB for Compose Color(Long); rgba=[r,g,b,a] for Gio color.NRGBA.",
+    "theme": "dark-only"
+  },
+  "color": {
+    "bg": {
+      "base": {
+        "hex": "#0A0A0A",
+        "alpha": 1.0,
+        "argb": "0xFF0A0A0A",
+        "rgba": [
+          10,
+          10,
+          10,
+          255
+        ],
+        "usage": "App/window background (obsidian). Also the inset well for inputs and reports inside sheets."
+      },
+      "sunken": {
+        "hex": "#060606",
+        "alpha": 1.0,
+        "argb": "0xFF060606",
+        "rgba": [
+          6,
+          6,
+          6,
+          255
+        ],
+        "usage": "Inner top edge of a latched (engaged) key; never a large fill."
+      }
+    },
+    "surface": {
+      "s1": {
+        "hex": "#111111",
+        "alpha": 1.0,
+        "argb": "0xFF111111",
+        "rgba": [
+          17,
+          17,
+          17,
+          255
+        ],
+        "usage": "Sheets, banners, segmented-control track, toasts."
+      },
+      "s2": {
+        "hex": "#161616",
+        "alpha": 1.0,
+        "argb": "0xFF161616",
+        "rgba": [
+          22,
+          22,
+          22,
+          255
+        ],
+        "usage": "Latched connect key fill, row hover, ghost hover, disabled key fill."
+      },
+      "s3": {
+        "hex": "#1C1C1C",
+        "alpha": 1.0,
+        "argb": "0xFF1C1C1C",
+        "rgba": [
+          28,
+          28,
+          28,
+          255
+        ],
+        "usage": "Row pressed, ghost pressed, selected segment."
+      },
+      "s4": {
+        "hex": "#232323",
+        "alpha": 1.0,
+        "argb": "0xFF232323",
+        "rgba": [
+          35,
+          35,
+          35,
+          255
+        ],
+        "usage": "Selected segment pressed, latched key pressed."
+      }
+    },
+    "line": {
+      "subtle": {
+        "hex": "#1F1F1F",
+        "alpha": 1.0,
+        "argb": "0xFF1F1F1F",
+        "rgba": [
+          31,
+          31,
+          31,
+          255
+        ],
+        "usage": "Section dividers, list separators, top-bar/footer rules."
+      },
+      "default": {
+        "hex": "#2A2A2A",
+        "alpha": 1.0,
+        "argb": "0xFF2A2A2A",
+        "rgba": [
+          42,
+          42,
+          42,
+          255
+        ],
+        "usage": "Control borders: inputs, segmented track, report well, sheet top edge."
+      },
+      "highlight": {
+        "hex": "#2E2E2E",
+        "alpha": 1.0,
+        "argb": "0xFF2E2E2E",
+        "rgba": [
+          46,
+          46,
+          46,
+          255
+        ],
+        "usage": "1dp inner top highlight on dark key-caps (selected segment)."
+      },
+      "strong": {
+        "hex": "#3A3A3A",
+        "alpha": 1.0,
+        "argb": "0xFF3A3A3A",
+        "rgba": [
+          58,
+          58,
+          58,
+          255
+        ],
+        "usage": "Outline buttons, latched key border, checkbox border, drag handle."
+      },
+      "hover": {
+        "hex": "#4A4A4A",
+        "alpha": 1.0,
+        "argb": "0xFF4A4A4A",
+        "rgba": [
+          74,
+          74,
+          74,
+          255
+        ],
+        "usage": "Hover border for outline/latched controls (desktop)."
+      }
+    },
+    "text": {
+      "primary": {
+        "hex": "#F2F0EB",
+        "alpha": 1.0,
+        "argb": "0xFFF2F0EB",
+        "rgba": [
+          242,
+          240,
+          235,
+          255
+        ],
+        "usage": "Bone. Titles, values, live data, primary labels."
+      },
+      "secondary": {
+        "hex": "#A8A49C",
+        "alpha": 1.0,
+        "argb": "0xFFA8A49C",
+        "rgba": [
+          168,
+          164,
+          156,
+          255
+        ],
+        "usage": "Supporting copy, unit suffixes, idle ghost labels. 8.0:1 on bg.base."
+      },
+      "tertiary": {
+        "hex": "#6E6B65",
+        "alpha": 1.0,
+        "argb": "0xFF6E6B65",
+        "rgba": [
+          110,
+          107,
+          101,
+          255
+        ],
+        "usage": "Overlines, captions, configured-but-not-live values, placeholders. 3.7:1 — never for essential body text."
+      },
+      "disabled": {
+        "hex": "#45433F",
+        "alpha": 1.0,
+        "argb": "0xFF45433F",
+        "rgba": [
+          69,
+          67,
+          63,
+          255
+        ],
+        "usage": "Disabled labels only."
+      },
+      "onAccent": {
+        "hex": "#0A0A0A",
+        "alpha": 1.0,
+        "argb": "0xFF0A0A0A",
+        "rgba": [
+          10,
+          10,
+          10,
+          255
+        ],
+        "usage": "Text and glyphs on cream surfaces."
+      }
+    },
+    "accent": {
+      "base": {
+        "hex": "#EAE3D2",
+        "alpha": 1.0,
+        "argb": "0xFFEAE3D2",
+        "rgba": [
+          234,
+          227,
+          210,
+          255
+        ],
+        "usage": "Warm cream. Raised Connect key, active dots, LED, focus ring, progress fill, input focus border."
+      },
+      "hover": {
+        "hex": "#F1EBDD",
+        "alpha": 1.0,
+        "argb": "0xFFF1EBDD",
+        "rgba": [
+          241,
+          235,
+          221,
+          255
+        ],
+        "usage": "Cream key hover (desktop)."
+      },
+      "pressed": {
+        "hex": "#DDD3BE",
+        "alpha": 1.0,
+        "argb": "0xFFDDD3BE",
+        "rgba": [
+          221,
+          211,
+          190,
+          255
+        ],
+        "usage": "Cream key pressed."
+      },
+      "highlight": {
+        "hex": "#F7F3EA",
+        "alpha": 1.0,
+        "argb": "0xFFF7F3EA",
+        "rgba": [
+          247,
+          243,
+          234,
+          255
+        ],
+        "usage": "1dp inner top highlight on raised cream key."
+      },
+      "edge": {
+        "hex": "#C2B89F",
+        "alpha": 1.0,
+        "argb": "0xFFC2B89F",
+        "rgba": [
+          194,
+          184,
+          159,
+          255
+        ],
+        "usage": "1dp inner bottom edge on raised cream key."
+      }
+    },
+    "status": {
+      "ok": {
+        "hex": "#EAE3D2",
+        "alpha": 1.0,
+        "argb": "0xFFEAE3D2",
+        "rgba": [
+          234,
+          227,
+          210,
+          255
+        ],
+        "usage": "Server ok / session connected / secure storage. Same as accent.base; status is never green."
+      },
+      "warning": {
+        "hex": "#C29A55",
+        "alpha": 1.0,
+        "argb": "0xFFC29A55",
+        "rgba": [
+          194,
+          154,
+          85,
+          255
+        ],
+        "usage": "Muted ochre. Server cooling, memory-only storage, pending restore, unacknowledged risk."
+      },
+      "danger": {
+        "hex": "#C4664F",
+        "alpha": 1.0,
+        "argb": "0xFFC4664F",
+        "rgba": [
+          196,
+          102,
+          79,
+          255
+        ],
+        "usage": "Muted brick. Failed session, validation error, destructive label. 5.1:1 on bg.base."
+      },
+      "dangerLine": {
+        "hex": "#42261F",
+        "alpha": 1.0,
+        "argb": "0xFF42261F",
+        "rgba": [
+          66,
+          38,
+          31,
+          255
+        ],
+        "usage": "Destructive button border (danger 30% over bg.base)."
+      },
+      "dangerHover": {
+        "hex": "#201512",
+        "alpha": 1.0,
+        "argb": "0xFF201512",
+        "rgba": [
+          32,
+          21,
+          18,
+          255
+        ],
+        "usage": "Destructive button hover fill (danger 12%)."
+      },
+      "dangerPressed": {
+        "hex": "#2B1B16",
+        "alpha": 1.0,
+        "argb": "0xFF2B1B16",
+        "rgba": [
+          43,
+          27,
+          22,
+          255
+        ],
+        "usage": "Destructive button pressed fill (danger 18%)."
+      },
+      "unknown": {
+        "hex": "#6E6B65",
+        "alpha": 1.0,
+        "argb": "0xFF6E6B65",
+        "rgba": [
+          110,
+          107,
+          101,
+          255
+        ],
+        "usage": "Hollow 1dp ring only. Server status unknown / not probed."
+      }
+    },
+    "overlay": {
+      "scrim": {
+        "hex": "#000000",
+        "alpha": 0.72,
+        "argb": "0xB8000000",
+        "rgba": [
+          0,
+          0,
+          0,
+          184
+        ],
+        "usage": "Flat scrim behind sheets. No blur, ever."
+      }
+    }
+  },
+  "typography": {
+    "families": {
+      "sans": {
+        "family": "Inter",
+        "license": "SIL OFL 1.1",
+        "weights": {
+          "regular": 400,
+          "medium": 500,
+          "semibold": 600
+        },
+        "files": [
+          "Inter-Regular.ttf",
+          "Inter-Medium.ttf",
+          "Inter-SemiBold.ttf"
+        ],
+        "gioEmbedPath": "internal/gui/fonts/",
+        "androidResPath": "android/app/src/main/res/font/",
+        "gioFallback": "gioui.org/font/gofont (Go Regular/Medium/Bold)",
+        "androidFallback": "FontFamily.Default (Roboto)"
+      },
+      "mono": {
+        "family": "JetBrains Mono",
+        "license": "SIL OFL 1.1",
+        "weights": {
+          "regular": 400,
+          "medium": 500
+        },
+        "files": [
+          "JetBrainsMono-Regular.ttf",
+          "JetBrainsMono-Medium.ttf"
+        ],
+        "gioEmbedPath": "internal/gui/fonts/",
+        "androidResPath": "android/app/src/main/res/font/",
+        "gioFallback": "gioui.org/font/gofont (Go Mono)",
+        "androidFallback": "FontFamily.Monospace"
+      }
+    },
+    "styles": {
+      "wordmark": {
+        "family": "sans",
+        "weight": 600,
+        "sizeSp": 16,
+        "lineHeightSp": 20,
+        "trackingEm": -0.01,
+        "trackingSp": -0.16,
+        "case": "none",
+        "color": "text.primary"
+      },
+      "title": {
+        "family": "sans",
+        "weight": 500,
+        "sizeSp": 20,
+        "lineHeightSp": 26,
+        "trackingEm": -0.01,
+        "trackingSp": -0.2,
+        "case": "none",
+        "color": "text.primary"
+      },
+      "heading": {
+        "family": "sans",
+        "weight": 500,
+        "sizeSp": 15,
+        "lineHeightSp": 20,
+        "trackingEm": -0.005,
+        "trackingSp": -0.075,
+        "case": "none",
+        "color": "text.primary"
+      },
+      "state": {
+        "family": "sans",
+        "weight": 500,
+        "sizeSp": 15,
+        "lineHeightSp": 20,
+        "trackingEm": 0.0,
+        "trackingSp": 0.0,
+        "case": "none",
+        "color": "text.primary"
+      },
+      "buttonPrimary": {
+        "family": "sans",
+        "weight": 600,
+        "sizeSp": 15,
+        "lineHeightSp": 20,
+        "trackingEm": 0.01,
+        "trackingSp": 0.15,
+        "case": "none",
+        "color": "text.onAccent"
+      },
+      "body": {
+        "family": "sans",
+        "weight": 400,
+        "sizeSp": 14,
+        "lineHeightSp": 20,
+        "trackingEm": 0.0,
+        "trackingSp": 0.0,
+        "case": "none",
+        "color": "text.primary"
+      },
+      "label": {
+        "family": "sans",
+        "weight": 500,
+        "sizeSp": 14,
+        "lineHeightSp": 20,
+        "trackingEm": 0.0,
+        "trackingSp": 0.0,
+        "case": "none",
+        "color": "text.primary"
+      },
+      "labelSmall": {
+        "family": "sans",
+        "weight": 500,
+        "sizeSp": 13,
+        "lineHeightSp": 18,
+        "trackingEm": 0.0,
+        "trackingSp": 0.0,
+        "case": "none",
+        "color": "text.secondary"
+      },
+      "caption": {
+        "family": "sans",
+        "weight": 400,
+        "sizeSp": 12,
+        "lineHeightSp": 16,
+        "trackingEm": 0.0,
+        "trackingSp": 0.0,
+        "case": "none",
+        "color": "text.secondary"
+      },
+      "overline": {
+        "family": "sans",
+        "weight": 500,
+        "sizeSp": 11,
+        "lineHeightSp": 14,
+        "trackingEm": 0.08,
+        "trackingSp": 0.88,
+        "case": "upper",
+        "color": "text.tertiary"
+      },
+      "monoDisplay": {
+        "family": "mono",
+        "weight": 400,
+        "sizeSp": 22,
+        "lineHeightSp": 28,
+        "trackingEm": 0.0,
+        "trackingSp": 0.0,
+        "case": "none",
+        "color": "text.primary"
+      },
+      "monoState": {
+        "family": "mono",
+        "weight": 400,
+        "sizeSp": 15,
+        "lineHeightSp": 20,
+        "trackingEm": 0.0,
+        "trackingSp": 0.0,
+        "case": "none",
+        "color": "text.primary"
+      },
+      "monoBody": {
+        "family": "mono",
+        "weight": 400,
+        "sizeSp": 13,
+        "lineHeightSp": 18,
+        "trackingEm": 0.0,
+        "trackingSp": 0.0,
+        "case": "none",
+        "color": "text.primary"
+      },
+      "monoReport": {
+        "family": "mono",
+        "weight": 400,
+        "sizeSp": 12,
+        "lineHeightSp": 18,
+        "trackingEm": 0.0,
+        "trackingSp": 0.0,
+        "case": "none",
+        "color": "text.primary"
+      },
+      "monoSmall": {
+        "family": "mono",
+        "weight": 400,
+        "sizeSp": 11,
+        "lineHeightSp": 16,
+        "trackingEm": 0.0,
+        "trackingSp": 0.0,
+        "case": "none",
+        "color": "text.tertiary"
+      },
+      "monoUnit": {
+        "family": "mono",
+        "weight": 400,
+        "sizeSp": 13,
+        "lineHeightSp": 18,
+        "trackingEm": 0.0,
+        "trackingSp": 0.0,
+        "case": "none",
+        "color": "text.secondary"
+      }
+    },
+    "rules": {
+      "numbers": "Every live or changing number (bytes, latency, ports, uptime, counts, IDs) uses a mono style. Never animate digits.",
+      "bytes": "SI 1000 steps: B, KB, MB, GB, TB. 1 decimal at >=1 KB; integers for B. Unit rendered as monoUnit after a thin space.",
+      "latency": "Integer ms below 1000 ('84 ms'); seconds with 2 decimals above ('1.24 s'); 'timeout'; '—' when unknown.",
+      "uptime": "HH:MM:SS; beyond 24h 'Nd HH:MM:SS'."
+    }
+  },
+  "space": {
+    "unitDp": 4,
+    "scale": {
+      "s0": 0,
+      "s1": 2,
+      "s2": 4,
+      "s3": 8,
+      "s4": 12,
+      "s5": 16,
+      "s6": 20,
+      "s7": 24,
+      "s8": 32,
+      "s9": 40,
+      "s10": 48,
+      "s11": 64
+    },
+    "gutter": {
+      "desktop": 24,
+      "androidCompact": 20,
+      "androidRegular": 24,
+      "androidRegularMinWidth": 380
+    }
+  },
+  "radius": {
+    "none": 0,
+    "xs": 2,
+    "sm": 4,
+    "md": 8,
+    "segment": 6,
+    "lg": 12,
+    "full": 9999,
+    "usage": {
+      "xs": "LED square, progress bar",
+      "sm": "checkbox, inline chips",
+      "md": "inputs, ghost/outline/small buttons, segmented track, banners, report well",
+      "segment": "selected segment inside track (md - track padding)",
+      "lg": "primary Connect key, sheet top corners",
+      "full": "status dots only"
+    }
+  },
+  "border": {
+    "hairline": 1,
+    "focusRing": 1,
+    "focusRingOffset": 2,
+    "progress": 2,
+    "activeBar": 2,
+    "bannerBar": 2,
+    "ringStatus": 1
+  },
+  "elevation": {
+    "policy": "flat",
+    "shadows": "none",
+    "blur": "none",
+    "note": "Depth comes only from surface steps and 1dp hairlines. Compose: tonalElevation=0, shadowElevation=0. Gio: never draw shadows."
+  },
+  "opacity": {
+    "disabled": 0.4,
+    "ledStopping": 0.4,
+    "scrim": 0.72,
+    "keyHintGlyph": 0.55
+  },
+  "motion": {
+    "durationMs": {
+      "press": 80,
+      "hover": 120,
+      "state": 180,
+      "sheetEnter": 240,
+      "sheetExit": 200,
+      "progressSweep": 1200,
+      "inlineConfirmTimeout": 5000,
+      "toast": 3200
+    },
+    "easing": {
+      "standard": [
+        0.2,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "exit": [
+        0.4,
+        0.0,
+        1.0,
+        1.0
+      ],
+      "linear": [
+        0.0,
+        0.0,
+        1.0,
+        1.0
+      ]
+    },
+    "rules": "No spring overshoot, no bounce, no pulsing glow. Reduced motion (Android animator scale 0 / user setting) => all durations 0, progress sweep becomes static 30% bar.",
+    "telemetryRefreshMs": 1000
+  },
+  "size": {
+    "window": {
+      "desktopWidth": 440,
+      "desktopHeight": 680,
+      "desktopMinWidth": 400,
+      "desktopMinHeight": 600,
+      "contentMaxWidth": 440,
+      "title": "protoM"
+    },
+    "android": {
+      "minWidth": 360,
+      "maxDesignWidth": 412,
+      "compactHeightBelow": 600
+    },
+    "topBar": {
+      "height": 52
+    },
+    "divider": {
+      "height": 1
+    },
+    "banner": {
+      "minHeight": 44,
+      "bar": 2,
+      "paddingH": 16
+    },
+    "hero": {
+      "height": 384,
+      "heightCompact": 340,
+      "paddingTop": 32,
+      "paddingTopCompact": 20,
+      "paddingBottom": 32,
+      "paddingBottomCompact": 20
+    },
+    "telemetry": {
+      "rowHeight": 36,
+      "rows": 4,
+      "paddingV": 8,
+      "height": 161
+    },
+    "footer": {
+      "height": 36,
+      "desktopOnly": true
+    },
+    "sheet": {
+      "headerHeight": 52,
+      "topRadius": 12,
+      "dragHandleWidth": 32,
+      "dragHandleHeight": 3,
+      "dragHandleTop": 8,
+      "desktopTop": 52
+    },
+    "connectKey": {
+      "height": 64,
+      "radius": 12,
+      "ledSize": 6,
+      "ledInsetStart": 20,
+      "progressHeight": 2,
+      "pressOffsetY": 1,
+      "keyHintGlyph": "↵"
+    },
+    "segmented": {
+      "height": 36,
+      "padding": 2,
+      "segmentHeight": 32,
+      "radius": 8,
+      "segmentRadius": 6,
+      "segmentsDesktop": [
+        "Local",
+        "Proxy",
+        "TUN"
+      ],
+      "androidStaticLabel": "VPN"
+    },
+    "buttonSmallPrimary": {
+      "height": 40,
+      "radius": 8,
+      "paddingH": 16
+    },
+    "buttonOutline": {
+      "height": 40,
+      "radius": 8,
+      "paddingH": 16
+    },
+    "buttonGhost": {
+      "height": 32,
+      "radius": 8,
+      "paddingH": 12
+    },
+    "buttonDestructive": {
+      "height": 32,
+      "heightLarge": 40,
+      "radius": 8,
+      "paddingH": 12
+    },
+    "touchTargetMin": {
+      "android": 48,
+      "desktop": 32
+    },
+    "profileRow": {
+      "height": 56,
+      "dot": 6,
+      "overflowButton": 32
+    },
+    "serverRow": {
+      "height": 48,
+      "dot": 6,
+      "activeBarWidth": 2,
+      "activeBarHeight": 24
+    },
+    "pasteField": {
+      "minHeight": 88,
+      "radius": 8,
+      "padding": 12
+    },
+    "input": {
+      "height": 40,
+      "radius": 8,
+      "paddingH": 12
+    },
+    "checkbox": {
+      "size": 16,
+      "radius": 4,
+      "checkStroke": 1.5
+    },
+    "statusDot": {
+      "hero": 8,
+      "topBar": 8,
+      "row": 6
+    },
+    "reportWell": {
+      "radius": 8,
+      "paddingH": 16,
+      "paddingV": 12,
+      "maxHeight": 280
+    },
+    "icon": {
+      "size": 12,
+      "stroke": 1.5,
+      "allowed": [
+        "chevron-down",
+        "close",
+        "overflow-dots",
+        "check",
+        "keycap-return"
+      ]
+    }
+  },
+  "layout": {
+    "desktopMainYOffsets": {
+      "note": "Window 440x680, no banner. Banner (44) is inserted after the divider and absorbs the flex gap.",
+      "topBar": [
+        0,
+        52
+      ],
+      "divider": [
+        52,
+        53
+      ],
+      "hero": [
+        53,
+        437
+      ],
+      "flex": [
+        437,
+        483
+      ],
+      "telemetry": [
+        483,
+        644
+      ],
+      "footer": [
+        644,
+        680
+      ]
+    },
+    "heroYOffsets": {
+      "note": "Relative to hero top. Compact values (Android height < 600dp) in heroYOffsetsCompact.",
+      "overline": [
+        32,
+        46
+      ],
+      "titleRow": [
+        50,
+        76
+      ],
+      "segmented": [
+        96,
+        132
+      ],
+      "connectKey": [
+        156,
+        220
+      ],
+      "stateLine": [
+        244,
+        268
+      ],
+      "counterCaption": [
+        284,
+        300
+      ],
+      "counterValue": [
+        304,
+        332
+      ],
+      "counterWire": [
+        336,
+        352
+      ],
+      "end": 384
+    },
+    "heroYOffsetsCompact": {
+      "overline": [
+        20,
+        34
+      ],
+      "titleRow": [
+        38,
+        64
+      ],
+      "segmented": [
+        80,
+        116
+      ],
+      "connectKey": [
+        132,
+        196
+      ],
+      "stateLine": [
+        212,
+        236
+      ],
+      "counterCaption": [
+        252,
+        268
+      ],
+      "counterValue": [
+        272,
+        300
+      ],
+      "counterWire": [
+        304,
+        320
+      ],
+      "end": 340
+    },
+    "counters": {
+      "columns": 2,
+      "columnGap": 24
+    },
+    "profilesImportPanel": {
+      "paddingAll": 24,
+      "overline": 14,
+      "gapAfterOverline": 8,
+      "pasteField": 88,
+      "gap": 12,
+      "validationLine": 20,
+      "buttons": 40,
+      "height": 242
+    }
+  }
+}

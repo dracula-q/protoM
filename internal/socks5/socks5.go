@@ -50,6 +50,9 @@ type Config struct {
 	// username/password authentication instead of no-auth.
 	Username string
 	Password string
+	// OnTraffic, if set, receives application payload byte deltas (tx, rx)
+	// forwarded through this SOCKS5 server.
+	OnTraffic func(tx, rx int64)
 }
 
 // Association is one datagram association.
@@ -259,7 +262,7 @@ func (s *Server) serveConn(conn net.Conn) {
 	// Bridge established: no deadlines from here; the stream and the
 	// local connection manage their own lifetimes.
 	conn.SetDeadline(time.Time{})
-	netx.Bridge(conn, nil, st, nil)
+	netx.Bridge(conn, nil, s.wrapStream(st), nil)
 }
 
 // maxFirstData bounds the first data gathered for an optimistic CONNECT.
@@ -290,7 +293,17 @@ func (s *Server) connectOptimistic(conn net.Conn, addr mux.Addr) {
 	if waitForConnect(st) != 0 {
 		return
 	}
-	netx.Bridge(conn, nil, st, nil)
+	if n > 0 && s.cfg.OnTraffic != nil {
+		s.cfg.OnTraffic(int64(n), 0)
+	}
+	netx.Bridge(conn, nil, s.wrapStream(st), nil)
+}
+
+func (s *Server) wrapStream(st *mux.Stream) netx.TunnelStream {
+	if s.cfg.OnTraffic == nil {
+		return st
+	}
+	return &netx.CountingStream{TunnelStream: st, OnTraffic: s.cfg.OnTraffic}
 }
 
 // authUserPass performs RFC 1929 username/password subnegotiation.

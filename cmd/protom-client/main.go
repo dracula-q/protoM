@@ -10,18 +10,15 @@ import (
 	"flag"
 	"fmt"
 	"log"
-	"net"
-	"net/netip"
 	"os"
 	"os/signal"
 	"strings"
 	"syscall"
 	"time"
 
-	"protom/internal/balance"
+	"protom/core"
 	"protom/internal/config"
 	"protom/internal/diag"
-	"protom/internal/handshake"
 	"protom/internal/httpproxy"
 	"protom/internal/mux"
 	"protom/internal/socks5"
@@ -29,17 +26,7 @@ import (
 )
 
 func isLoopbackListen(addr string) bool {
-	host, _, err := net.SplitHostPort(addr)
-	if err != nil || host == "" {
-		return false
-	}
-	if strings.EqualFold(host, "localhost") {
-		return true
-	}
-	if ip, err := netip.ParseAddr(host); err == nil {
-		return ip.Unmap().IsLoopback()
-	}
-	return false
+	return core.IsLoopbackListen(addr)
 }
 
 func warnOpenLocalProxies(cfg *config.Client) {
@@ -89,27 +76,9 @@ func main() {
 		return
 	}
 
+	notice := func(msg string) { log.Print(msg) }
 	clientCfg := func(s config.Link) transport.ClientConfig {
-		return transport.ClientConfig{
-			Server:         s.Server,
-			PortLow:        s.PortLow,
-			PortHigh:       s.PortHigh,
-			Entries:        s.Via,
-			User:           handshake.User{ID: s.UserID, PSK: s.PSK},
-			DialectSecret:  s.DialectSecret,
-			Epoch:          s.Epoch,
-			EpochDays:      s.EpochDays,
-			NoShield:       s.NoShield,
-			RotBytes:       cfg.Rotation.Bytes,
-			RotSec:         cfg.Rotation.Sec,
-			RotStreams:     cfg.Rotation.Streams,
-			GoAwayGraceSec: cfg.Rotation.GraceSec,
-			HoldMs:         cfg.Rotation.HoldMs,
-			IdleReapSec:    cfg.IdleReapSec,
-			IdleJunkSec:    cfg.IdleJunkSec,
-			DisableUDP:     cfg.DisableUDP,
-			Notice:         func(msg string) { log.Print(msg) },
-		}
+		return core.BuildClientConfig(s, cfg, core.SocketHooks{}, notice)
 	}
 
 	if *check {
@@ -129,27 +98,13 @@ func main() {
 		return
 	}
 
-	pins, err := cfg.PinIndexes(servers)
-	if err != nil {
-		log.Fatalf("loading config: %v", err)
-	}
-	clients := make([]*transport.Client, 0, len(servers))
-	backends := make([]balance.Backend, 0, len(servers))
-	for _, s := range servers {
-		tc := transport.NewClient(clientCfg(s))
-		clients = append(clients, tc)
-		backends = append(backends, balance.FromClient(tc))
-	}
-	bal, err := balance.New(backends, balance.Options{
-		Mode:       balance.Mode(cfg.Balance.Mode),
-		Active:     cfg.Balance.Active,
-		NoFailover: !cfg.Balance.FailoverOn(),
-		Pins:       pins,
-	})
+	rt, err := core.BuildRuntime(cfg, core.RuntimeOptions{Notice: notice})
 	if err != nil {
 		log.Fatalf("balance: %v", err)
 	}
-	defer bal.Close()
+	defer rt.Close()
+	clients := rt.Clients
+	bal := rt.Balancer
 
 	dial := func(a mux.Addr, first []byte) (*mux.Stream, error) {
 		st, err := bal.Open(a, first)

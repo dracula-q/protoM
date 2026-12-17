@@ -420,11 +420,18 @@ func LoadClient(path string) (*Client, error) {
 // ParseClientJSON decodes and validates a client config directly from JSON bytes
 // without touching the filesystem.
 func ParseClientJSON(raw []byte) (*Client, error) {
+	return ParseClientJSONWithOptions(raw, true)
+}
+
+// ParseClientJSONWithOptions decodes and validates a client config directly
+// from JSON bytes. When requireSOCKS5 is false, an empty socks5 address is
+// permitted (used for TUN-only sessions).
+func ParseClientJSONWithOptions(raw []byte, requireSOCKS5 bool) (*Client, error) {
 	var c Client
 	if err := decodeJSONBytes(raw, &c); err != nil {
 		return nil, fmt.Errorf("config: %w", err)
 	}
-	if err := c.Validate(); err != nil {
+	if err := c.ValidateWithOptions(requireSOCKS5); err != nil {
 		return nil, err
 	}
 	return &c, nil

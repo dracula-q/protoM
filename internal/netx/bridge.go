@@ -13,6 +13,29 @@ type TunnelStream interface {
 	ConnDying() <-chan struct{}
 }
 
+// CountingStream wraps a TunnelStream and reports payload bytes written (tx)
+// and read (rx) through onTraffic.
+type CountingStream struct {
+	TunnelStream
+	OnTraffic func(tx, rx int64)
+}
+
+func (c *CountingStream) Read(p []byte) (int, error) {
+	n, err := c.TunnelStream.Read(p)
+	if n > 0 && c.OnTraffic != nil {
+		c.OnTraffic(0, int64(n))
+	}
+	return n, err
+}
+
+func (c *CountingStream) Write(p []byte) (int, error) {
+	n, err := c.TunnelStream.Write(p)
+	if n > 0 && c.OnTraffic != nil {
+		c.OnTraffic(int64(n), 0)
+	}
+	return n, err
+}
+
 // Bridge pumps both directions between a local net.Conn and a TunnelStream,
 // propagating half-closes (local EOF -> stream Close/FIN, stream EOF ->
 // CloseWrite) and tearing down the local connection if the tunnel dies.

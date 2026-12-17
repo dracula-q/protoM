@@ -1,0 +1,362 @@
+// Package tunnel bridges raw L3 IP packets from a TUN device into protoM
+// multiplexed TCP streams and UDP datagram associations using gVisor's
+// userspace TCP/IP netstack.
+package tunnel
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/netip"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"gvisor.dev/gvisor/pkg/buffer"
+	"gvisor.dev/gvisor/pkg/tcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/header"
+	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/icmp"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
+
+	"protom/internal/balance"
+	"protom/internal/mux"
+)
+
+const (
+	defaultNICID            tcpip.NICID = 1
+	defaultMTU                          = 1400
+	defaultChannelQueue                 = 512
+	defaultMaxTCPInFlight               = 512
+	defaultMaxUDPFlows                  = 512
+	defaultUDPIdleTimeout               = 60 * time.Second
+	defaultTCPReceiveWindow             = 256 << 10
+	defaultTCPCopyBufSize               = 32 << 10
+)
+
+// PacketDevice is the L3 packet I/O interface satisfied by platform.TunDevice
+// and by in-memory test TUN pairs.
+type PacketDevice interface {
+	ReadPacket(buf []byte) (int, error)
+	WritePacket(pkt []byte) (int, error)
+	MTU() int
+	Close() error
+}
+
+// Dialer is the protoM outbound interface directly satisfied by *balance.Balancer.
+type Dialer interface {
+	Open(a mux.Addr, first []byte) (*mux.Stream, error)
+	DialUDP(recv func(src mux.Addr, payload []byte)) (balance.Datagrams, error)
+}
+
+// IPv6Policy governs how IPv6 packets arriving on the TUN interface are handled.
+type IPv6Policy string
+
+const (
+	// IPv6Block (default) registers IPv6 in netstack and cleanly rejects/drops
+	// IPv6 packets so IPv6 never silently leaks outside the tunnel.
+	IPv6Block IPv6Policy = "block"
+	// IPv6Tunnel forwards IPv6 TCP/UDP traffic through the protoM dialer.
+	IPv6Tunnel IPv6Policy = "tunnel"
+)
+
+// Config configures a userspace TUN Stack.
+type Config struct {
+	MTU                  int
+	BlockQUIC            bool
+	IPv6Policy           IPv6Policy
+	DNSAddr              netip.Addr // optional virtual DNS server IP inside TUN (e.g. 198.18.0.2)
+	UpstreamDNS          string     // upstream DNS host:port forwarded through protoM (e.g. 1.1.1.1:53)
+	MaxTCPInFlight       int
+	MaxUDPFlows          int
+	UDPIdleTimeout       time.Duration
+	TCPReceiveBufferSize int
+	Notice               func(string)
+}
+
+// Stats captures live counters for a Stack.
+type Stats struct {
+	ActiveTCP     int64
+	ActiveUDP     int64
+	BlockedQUIC   int64
+	BlockedIPv6   int64
+	DNSQueriesUDP int64
+	DNSQueriesTCP int64
+	PacketsIn     int64
+	PacketsOut    int64
+}
+
+// Stack terminates L3 IP packets from a PacketDevice in gVisor netstack and
+// bridges TCP streams and UDP flows directly to a protoM Dialer.
+type Stack struct {
+	dev    PacketDevice
+	dialer Dialer
+	cfg    Config
+	dns    dnsInterceptor
+
+	netstack *stack.Stack
+	linkEP   *channel.Endpoint
+	udpMgr   *udpTable
+
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	closeMu   sync.Mutex
+	closing   bool
+	closeOnce sync.Once
+	wg        sync.WaitGroup
+
+	tcpMu      sync.Mutex
+	activeTCPs map[*activeTCP]struct{}
+
+	activeTCP     atomic.Int64
+	activeUDP     atomic.Int64
+	blockedQUIC   atomic.Int64
+	blockedIPv6   atomic.Int64
+	dnsQueriesUDP atomic.Int64
+	dnsQueriesTCP atomic.Int64
+	packetsIn     atomic.Int64
+	packetsOut    atomic.Int64
+}
+
+// New builds and starts a userspace TCP/IP stack attached to dev and dialer.
+func New(dev PacketDevice, dialer Dialer, cfg Config) (*Stack, error) {
+	if dev == nil {
+		return nil, errors.New("tunnel: nil PacketDevice")
+	}
+	if dialer == nil {
+		return nil, errors.New("tunnel: nil Dialer")
+	}
+	if cfg.MTU <= 0 {
+		if m := dev.MTU(); m > 0 {
+			cfg.MTU = m
+		} else {
+			cfg.MTU = defaultMTU
+		}
+	}
+	if cfg.IPv6Policy == "" {
+		cfg.IPv6Policy = IPv6Block
+	}
+	switch cfg.IPv6Policy {
+	case IPv6Block, IPv6Tunnel:
+	default:
+		return nil, fmt.Errorf("tunnel: invalid IPv6Policy %q (must be %q or %q)", cfg.IPv6Policy, IPv6Block, IPv6Tunnel)
+	}
+	if cfg.MaxTCPInFlight <= 0 {
+		cfg.MaxTCPInFlight = defaultMaxTCPInFlight
+	}
+	if cfg.MaxUDPFlows <= 0 {
+		cfg.MaxUDPFlows = defaultMaxUDPFlows
+	}
+	if cfg.UDPIdleTimeout <= 0 {
+		cfg.UDPIdleTimeout = defaultUDPIdleTimeout
+	}
+	if cfg.TCPReceiveBufferSize <= 0 {
+		cfg.TCPReceiveBufferSize = defaultTCPReceiveWindow
+	}
+
+	dns, err := newDNSInterceptor(cfg.DNSAddr, cfg.UpstreamDNS)
+	if err != nil {
+		return nil, err
+	}
+
+	s := stack.New(stack.Options{
+		NetworkProtocols: []stack.NetworkProtocolFactory{
+			ipv4.NewProtocol,
+			ipv6.NewProtocol,
+		},
+		TransportProtocols: []stack.TransportProtocolFactory{
+			tcp.NewProtocol,
+			udp.NewProtocol,
+			icmp.NewProtocol4,
+			icmp.NewProtocol6,
+		},
+	})
+
+	// Configure TCP tuning (SACK + bounded receive/send buffers).
+	sack := tcpip.TCPSACKEnabled(true)
+	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &sack)
+	rcvRange := tcpip.TCPReceiveBufferSizeRangeOption{
+		Min:     4 << 10,
+		Default: cfg.TCPReceiveBufferSize,
+		Max:     4 << 20,
+	}
+	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &rcvRange)
+	sndRange := tcpip.TCPSendBufferSizeRangeOption{
+		Min:     4 << 10,
+		Default: cfg.TCPReceiveBufferSize,
+		Max:     4 << 20,
+	}
+	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &sndRange)
+
+	linkEP := channel.New(defaultChannelQueue, uint32(cfg.MTU), "")
+	if tcperr := s.CreateNIC(defaultNICID, linkEP); tcperr != nil {
+		s.Close()
+		linkEP.Close()
+		return nil, fmt.Errorf("tunnel: CreateNIC: %s", tcperr)
+	}
+	// Promiscuous + spoofing allow the userspace stack to accept packets for
+	// any destination IP and emit replies with the original target IP as source.
+	if tcperr := s.SetPromiscuousMode(defaultNICID, true); tcperr != nil {
+		s.Close()
+		linkEP.Close()
+		return nil, fmt.Errorf("tunnel: SetPromiscuousMode: %s", tcperr)
+	}
+	if tcperr := s.SetSpoofing(defaultNICID, true); tcperr != nil {
+		s.Close()
+		linkEP.Close()
+		return nil, fmt.Errorf("tunnel: SetSpoofing: %s", tcperr)
+	}
+	s.SetRouteTable([]tcpip.Route{
+		{Destination: netip.MustParsePrefix("0.0.0.0/0"), NIC: defaultNICID},
+		{Destination: netip.MustParsePrefix("::/0"), NIC: defaultNICID},
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	st := &Stack{
+		dev:        dev,
+		dialer:     dialer,
+		cfg:        cfg,
+		dns:        dns,
+		netstack:   s,
+		linkEP:     linkEP,
+		ctx:        ctx,
+		cancel:     cancel,
+		activeTCPs: make(map[*activeTCP]struct{}),
+	}
+	st.udpMgr = newUDPTable(st)
+
+	tcpFwd := tcp.NewForwarder(s, cfg.TCPReceiveBufferSize, cfg.MaxTCPInFlight, st.handleTCP)
+	s.SetTransportProtocolHandler(tcp.ProtocolNumber, tcpFwd.HandlePacket)
+
+	udpFwd := udp.NewForwarder(s, st.handleUDP)
+	s.SetTransportProtocolHandler(udp.ProtocolNumber, udpFwd.HandlePacket)
+
+	st.wg.Add(3)
+	go st.readLoop()
+	go st.writeLoop()
+	go st.udpMgr.reapLoop()
+
+	return st, nil
+}
+
+// Stats returns a snapshot of tunnel stack counters.
+func (st *Stack) Stats() Stats {
+	return Stats{
+		ActiveTCP:     st.activeTCP.Load(),
+		ActiveUDP:     st.activeUDP.Load(),
+		BlockedQUIC:   st.blockedQUIC.Load(),
+		BlockedIPv6:   st.blockedIPv6.Load(),
+		DNSQueriesUDP: st.dnsQueriesUDP.Load(),
+		DNSQueriesTCP: st.dnsQueriesTCP.Load(),
+		PacketsIn:     st.packetsIn.Load(),
+		PacketsOut:    st.packetsOut.Load(),
+	}
+}
+
+// Close shuts down the TUN device, cancels all active TCP streams and UDP
+// associations, closes gVisor netstack, and waits for all background goroutines
+// to exit cleanly.
+func (st *Stack) Close() error {
+	var devErr error
+	st.closeOnce.Do(func() {
+		st.closeMu.Lock()
+		st.closing = true
+		st.closeMu.Unlock()
+
+		st.cancel()
+		st.udpMgr.closeAll()
+		st.abortAllTCP()
+		st.linkEP.Close()
+		devErr = st.dev.Close()
+		st.netstack.Close()
+		st.netstack.Wait()
+		st.wg.Wait()
+	})
+	return devErr
+}
+
+func (st *Stack) enterHandler() bool {
+	st.closeMu.Lock()
+	defer st.closeMu.Unlock()
+	if st.closing {
+		return false
+	}
+	st.wg.Add(1)
+	return true
+}
+
+func (st *Stack) readLoop() {
+	defer st.wg.Done()
+	// Allocate room for jumbo/max IP packets cleanly above MTU.
+	bufSize := max(st.cfg.MTU+256, 65536)
+	buf := make([]byte, bufSize)
+	for {
+		n, err := st.dev.ReadPacket(buf)
+		if err != nil {
+			return
+		}
+		if n < 1 {
+			continue
+		}
+		pktBytes := buf[:n]
+		ver := header.IPVersion(pktBytes)
+		var proto tcpip.NetworkProtocolNumber
+		switch ver {
+		case header.IPv4Version:
+			if n < header.IPv4MinimumSize {
+				continue
+			}
+			proto = header.IPv4ProtocolNumber
+		case header.IPv6Version:
+			if n < header.IPv6MinimumSize {
+				continue
+			}
+			proto = header.IPv6ProtocolNumber
+		default:
+			continue
+		}
+
+		// Copy packet bytes into an owned gVisor PacketBuffer before reusing buf.
+		payload := make([]byte, n)
+		copy(payload, pktBytes)
+		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+			Payload: buffer.MakeWithData(payload),
+		})
+		st.packetsIn.Add(1)
+		st.linkEP.InjectInbound(proto, pkt)
+		pkt.DecRef()
+	}
+}
+
+func (st *Stack) writeLoop() {
+	defer st.wg.Done()
+	outBuf := make([]byte, 0, max(st.cfg.MTU+256, 4096))
+	for {
+		pkt := st.linkEP.ReadContext(st.ctx)
+		if pkt == nil {
+			return
+		}
+		outBuf = outBuf[:0]
+		for _, slice := range pkt.AsSlices() {
+			outBuf = append(outBuf, slice...)
+		}
+		pkt.DecRef()
+		if len(outBuf) == 0 {
+			continue
+		}
+		if _, err := st.dev.WritePacket(outBuf); err != nil {
+			select {
+			case <-st.ctx.Done():
+				return
+			default:
+			}
+			continue
+		}
+		st.packetsOut.Add(1)
+	}
+}
