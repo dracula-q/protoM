@@ -8,8 +8,21 @@
 /protom-server.previous
 /protom-relay
 /protom-client.exe
+/protom-desktop
+/protom-desktop.exe
+/protom-gui
+/protom-gui.exe
 *.test
 *.out
+
+# Android build outputs and local SDK pointers
+android/.gradle/
+android/local.properties
+android/app/build/
+android/app/libs/protom.aar
+android/app/libs/protom-sources.jar
+*.keystore
+*.jks
 
 # coverage and fuzz artifacts
 *.prof

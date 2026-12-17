@@ -310,6 +310,8 @@ Each server sets its own `opening_shield` value. With `false`, client links incl
 |---|---|
 | `protom-server` | `-init` creates the configuration and keys. `-add-user`, `-remove-user` and `-list-users` manage user records. `-test-config` validates the config and keys without starting. `-link` prints connection links, `-user` selects a user, and `-name` labels the server in the link. `-config` selects the configuration file, `-service` prints a systemd unit, and `-version` reports the version. `SIGUSR1` logs a runtime status snapshot. |
 | `protom-client` | `-config` selects the configuration file, `-test-config` validates the config without starting, `-check` tests the path to each server, and `-version` reports the version. `SIGUSR1` (on Unix) logs pool and balancer status. |
+| `protom-desktop` | Desktop client for Linux and Windows with encrypted profile import/storage (`import`, `validate`, `profiles`, `start`, `status`, `stop`, `probe`, `diagnose`, `helper`, `version`), local IPC, and `local`, `system-proxy`, and `tun` modes. See [docs/clients.md](docs/clients.md). |
+| `protom-gui` | Native desktop GUI for Linux and Windows (Gio) supporting `-state-dir`, `-memory-only`, `-wintun-dll`, `-tun-name`, `-tun-cidr`, and `-tun-dns`. See [docs/clients.md](docs/clients.md). |
 | `protom-relay` | `-listen` sets the TCP listener address, `-to` selects the TCP exit server, `-udp-listen` and `-udp-to` enable optional blind UDP forwarding, `-max-conns` limits concurrent TCP connections, `-max-conns-per-ip` optionally caps TCP connections per source IP, `-idle-timeout` sets the silent TCP timeout, and `-version` reports the version. |
 
 ## Troubleshooting

@@ -310,6 +310,8 @@ sudo systemctl enable --now protom-relay
 |---|---|
 | `protom-server` | `-init` создаёт конфигурацию и ключи. `-add-user`, `-remove-user` и `-list-users` управляют списком пользователей. `-test-config` проверяет конфиг и ключи без запуска. `-link` выводит ссылки, `-user` выбирает пользователя, `-name` именует сервер в ссылке. `-config` задаёт путь к конфигу, `-service` выводит unit systemd, `-version` показывает версию. Сигнал `SIGUSR1` печатает текущий статус в журнал. |
 | `protom-client` | `-config` задаёт конфиг, `-test-config` проверяет конфиг без запуска, `-check` проверяет путь до каждого сервера, `-version` показывает версию. Сигнал `SIGUSR1` (на Unix) печатает состояние пула и балансировщика в журнал. |
+| `protom-desktop` | Клиент для Linux и Windows с импортом и шифрованным хранением профилей (`import`, `validate`, `profiles`, `start`, `status`, `stop`, `probe`, `diagnose`, `helper`, `version`), локальным IPC и режимами `local`, `system-proxy` и `tun`. Подробности — в [docs/clients.md](docs/clients.md). |
+| `protom-gui` | Нативный графический клиент для Linux и Windows (Gio) с флагами `-state-dir`, `-memory-only`, `-wintun-dll`, `-tun-name`, `-tun-cidr`, `-tun-dns`. Подробности — в [docs/clients.md](docs/clients.md). |
 | `protom-relay` | `-listen` задаёт входной адрес TCP, `-to` — выходной сервер TCP, `-udp-listen` и `-udp-to` — необязательную слепую пересылку UDP, `-max-conns` — лимит TCP-соединений, `-max-conns-per-ip` — необязательный лимит TCP-соединений с одного IP, `-idle-timeout` — тайм-аут молчащих TCP-соединений, `-version` показывает версию. |
 
 ## Диагностика
