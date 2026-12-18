@@ -106,6 +106,7 @@ type Conn struct {
 	nextID   uint32
 	opened   int
 	draining bool
+	dead     bool
 	goAwayAt time.Time
 	drained  chan struct{} // closed once draining with no live streams
 
@@ -231,6 +232,10 @@ func (c *Conn) OpenWith(a Addr, first []byte) (*Stream, error) {
 		return nil, err
 	}
 	c.mu.Lock()
+	if c.dead {
+		c.mu.Unlock()
+		return nil, ErrClosed
+	}
 	if c.draining {
 		c.mu.Unlock()
 		return nil, ErrGoingAway
@@ -240,15 +245,21 @@ func (c *Conn) OpenWith(a Addr, first []byte) (*Stream, error) {
 		return nil, ErrTooManyStreams
 	}
 	c.nextID++
+	for isReservedStreamID(c.nextID) {
+		c.nextID++
+	}
 	id := c.nextID
 	payload, _ := ctrlOpenPayload(id, a) // the address was validated above
 	st := newStream(c, id)
+	// Never emit DATA or FIN for this stream before its ctrlOpen has been
+	// encoded by writeLoop, even when len(first) == 0.
+	st.awaitingOpen = true
 	if len(first) > 0 {
 		// Unflushed and not parked: the writer leaves the data alone until
 		// it has encoded this stream's OPEN, so the data can never overtake
 		// it, and both leave in the same write.
 		st.pending.Write(first)
-		st.awaitingOpen = true
+		st.skipHold = true
 	}
 	c.streams[id] = st
 	c.opened++
@@ -348,10 +359,12 @@ func (c *Conn) die(err error) {
 		c.ctrlClosed = true
 		c.ctrlQueue = nil
 		c.ctrlMu.Unlock()
-		c.rwc.Close()
-		close(c.dying)
 
+		// Mark the connection and all live streams dead BEFORE closing
+		// c.dying so waiters waking on <-c.dying always observe st.dead != nil
+		// and handleOpen cannot admit new streams after teardown.
 		c.mu.Lock()
+		c.dead = true
 		for _, st := range c.streams {
 			st.mu.Lock()
 			if st.dead == nil {
@@ -363,6 +376,9 @@ func (c *Conn) die(err error) {
 			notify(st.windowNotify)
 		}
 		c.mu.Unlock()
+
+		c.rwc.Close()
+		close(c.dying)
 	})
 }
 
@@ -504,8 +520,11 @@ func (c *Conn) sweepHeld() {
 		}
 		elapsed := now.Sub(st.firstWrite)
 		if st.awaitingOpen {
-			// OpenWith data: the writer releases it with the OPEN.
-			delete(c.held, id)
+			// OpenWith data: the writer releases it with the OPEN. For
+			// Open(a) without initial data, keep st parked until OPEN leaves.
+			if st.skipHold {
+				delete(c.held, id)
+			}
 		} else if elapsed >= time.Duration(c.holdMs)*time.Millisecond || st.pending.Len() >= c.bulkFlush {
 			delete(c.held, id)
 			st.flushed = true

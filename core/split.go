@@ -178,12 +178,20 @@ func parseCIDROrIP(raw string) (netip.Prefix, error) {
 		if err != nil {
 			return netip.Prefix{}, err
 		}
-		addr := pfx.Addr().Unmap()
+		addr := pfx.Addr()
 		bits := pfx.Bits()
-		if pfx.Addr().Is4In6() && bits >= 96 {
+		if addr.Is4In6() {
+			if bits < 96 {
+				return netip.Prefix{}, fmt.Errorf("IPv4-mapped IPv6 CIDR %q must have prefix length >= 96", raw)
+			}
+			addr = addr.Unmap()
 			bits -= 96
 		}
-		return netip.PrefixFrom(addr, bits).Masked(), nil
+		out := netip.PrefixFrom(addr, bits).Masked()
+		if !out.IsValid() {
+			return netip.Prefix{}, fmt.Errorf("invalid CIDR prefix %q", raw)
+		}
+		return out, nil
 	}
 	trimmed := strings.TrimSuffix(strings.TrimPrefix(raw, "["), "]")
 	ip, err := netip.ParseAddr(trimmed)

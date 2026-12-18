@@ -123,6 +123,7 @@ type Server struct {
 	nConns     int        // authenticated connections
 	userStates map[[8]byte]*userState
 	userOrder  [][8]byte
+	userMap    atomic.Pointer[map[[8]byte]*userState]
 
 	accepts            atomic.Int64
 	handshakesOK       atomic.Int64
@@ -156,6 +157,7 @@ type serverConn struct {
 	c         net.Conn
 	sess      *mux.Conn
 	pendEl    *list.Element // nil once authenticated or evicted
+	evicted   atomic.Bool
 	admitted  bool
 	user      handshake.User
 	userState *userState
@@ -206,7 +208,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	cfg.Users = users
 	cfg.Accounts = nil
 
-	return &Server{
+	srv := &Server{
 		cfg:        cfg,
 		d:          src.current(time.Now()),
 		src:        src,
@@ -218,7 +220,51 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		pending:    list.New(),
 		userStates: userStates,
 		userOrder:  userOrder,
-	}, nil
+	}
+	srv.publishUserMapLocked()
+	return srv, nil
+}
+
+func (s *Server) publishUserMapLocked() {
+	snap := make(map[[8]byte]*userState, len(s.userStates))
+	for k, v := range s.userStates {
+		snap[k] = v
+	}
+	s.userMap.Store(&snap)
+}
+
+func (s *Server) recordUDPTraffic(owner [8]byte, uploadBytes, downloadBytes, rxPkts, txPkts int64) bool {
+	if uploadBytes > 0 {
+		s.bytesRX.Add(uploadBytes)
+	}
+	if downloadBytes > 0 {
+		s.bytesTX.Add(downloadBytes)
+	}
+	if rxPkts > 0 {
+		s.udpPacketsRX.Add(rxPkts)
+	}
+	if txPkts > 0 {
+		s.udpPacketsTX.Add(txPkts)
+	}
+	mp := s.userMap.Load()
+	if mp == nil {
+		return false
+	}
+	us := (*mp)[owner]
+	if us == nil {
+		return false
+	}
+	if uploadBytes > 0 {
+		us.uploadBytes.Add(uploadBytes)
+	}
+	if downloadBytes > 0 {
+		us.downloadBytes.Add(downloadBytes)
+	}
+	if !isUserAllowedLocked(us, time.Now().Unix()) {
+		go s.KickUserID(owner)
+		return false
+	}
+	return true
 }
 
 // Listen binds the configured address or port range. Close stops the server.
@@ -244,7 +290,11 @@ func (s *Server) Listen() error {
 		s.lns = append(s.lns, ln)
 	}
 	if s.cfg.UDPListen != "" {
-		s.udp, err = udp.NewServer(udp.ServerConfig{Listen: s.cfg.UDPListen, Policy: s.policy})
+		s.udp, err = udp.NewServer(udp.ServerConfig{
+			Listen:    s.cfg.UDPListen,
+			Policy:    s.policy,
+			OnTraffic: s.recordUDPTraffic,
+		})
 		if err != nil {
 			closeAll()
 			return err
@@ -261,8 +311,13 @@ func (s *Server) UDPPorts() (low, high uint16) {
 	return s.udp.Ports()
 }
 
-// Addr returns the first bound address (after Listen).
-func (s *Server) Addr() net.Addr { return s.lns[0].Addr() }
+// Addr returns the first bound address (after Listen), or nil if not listening.
+func (s *Server) Addr() net.Addr {
+	if len(s.lns) == 0 {
+		return nil
+	}
+	return s.lns[0].Addr()
+}
 
 // Accepts reports how many TCP connections were accepted (diagnostics).
 func (s *Server) Accepts() int64 { return s.accepts.Load() }
@@ -383,6 +438,17 @@ func (s *Server) MetricsSnapshot() ServerMetricsSnapshot {
 // Serve accepts connections on every port until Close. Each connection is
 // handled in its own goroutine.
 func (s *Server) Serve() error {
+	stopExpiry := make(chan struct{})
+	expiryDone := make(chan struct{})
+	go func() {
+		defer close(expiryDone)
+		s.expiryLoop(stopExpiry)
+	}()
+	defer func() {
+		close(stopExpiry)
+		<-expiryDone
+	}()
+
 	errs := make(chan error, len(s.lns))
 	for _, ln := range s.lns {
 		go func() { errs <- s.serveListener(ln) }()
@@ -395,6 +461,57 @@ func (s *Server) Serve() error {
 		}
 	}
 	return first
+}
+
+func (s *Server) expiryLoop(stop <-chan struct{}) {
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-s.closedCh:
+			return
+		case <-tick.C:
+			s.enforceActivePolicies(time.Now().Unix())
+		}
+	}
+}
+
+func (s *Server) enforceActivePolicies(nowUnix int64) {
+	s.mu.Lock()
+	var revokedConns []net.Conn
+	var revokedIDs [][8]byte
+	seen := make(map[[8]byte]bool)
+	for sc := range s.conns {
+		if sc.admitted && !sc.revoked && !isUserAllowedLocked(sc.userState, nowUnix) {
+			sc.revoked = true
+			revokedConns = append(revokedConns, sc.c)
+			if !seen[sc.user.ID] {
+				seen[sc.user.ID] = true
+				revokedIDs = append(revokedIDs, sc.user.ID)
+			}
+		}
+	}
+	for id, us := range s.userStates {
+		if !seen[id] && !isUserAllowedLocked(us, nowUnix) {
+			if exp := us.expireUnix.Load(); exp > 0 && nowUnix > exp {
+				seen[id] = true
+				revokedIDs = append(revokedIDs, id)
+			}
+		}
+	}
+	udpSrv := s.udp
+	s.mu.Unlock()
+
+	if udpSrv != nil {
+		for _, id := range revokedIDs {
+			udpSrv.RevokeUser(id)
+		}
+	}
+	for _, c := range revokedConns {
+		c.Close()
+	}
 }
 
 func (s *Server) serveListener(ln net.Listener) error {
@@ -574,6 +691,7 @@ func (s *Server) ReplaceAccounts(accounts []UserAccount) {
 	s.cfg.Users = newUsers
 	s.userStates = newStates
 	s.userOrder = newOrder
+	s.publishUserMapLocked()
 
 	var revokedConns []net.Conn
 	for sc := range s.conns {
@@ -690,6 +808,7 @@ func (s *Server) addPendingLocked(sc *serverConn) {
 	for s.pending.Len() >= s.cfg.MaxPending {
 		oldest := s.pending.Remove(s.pending.Front()).(*serverConn)
 		oldest.pendEl = nil
+		oldest.evicted.Store(true)
 		oldest.c.SetReadDeadline(time.Now())
 	}
 	sc.pendEl = s.pending.PushBack(sc)
@@ -819,8 +938,8 @@ func (s *Server) serveConn(sc *serverConn) {
 				s.handshakesFailed.Add(1)
 			}
 			var ne net.Error
-			if errors.As(err, &ne) && ne.Timeout() {
-				closeQuietly(conn)
+			if errors.As(err, &ne) && ne.Timeout() && !sc.evicted.Load() {
+				closeQuietly(conn, buf)
 			}
 			return
 		}
@@ -852,14 +971,25 @@ func (s *Server) serveConn(sc *serverConn) {
 				return 0, 0, errors.New("transport: UDP is off")
 			}
 			s.mu.Lock()
-			defer s.mu.Unlock()
-			if sc.revoked || s.state != stateRunning {
+			allowed := !sc.revoked && s.state == stateRunning && isUserAllowedLocked(sc.userState, time.Now().Unix())
+			userID := sc.user.ID
+			udpSrv := s.udp
+			s.mu.Unlock()
+			if !allowed {
 				return 0, 0, net.ErrClosed
 			}
-			if err := s.udp.Bind(sc.user.ID, id, d, result.Session.UDPKeys(id)); err != nil {
+			if err := udpSrv.Bind(userID, id, d, result.Session.UDPKeys(id)); err != nil {
 				return 0, 0, err
 			}
-			lo, hi := s.udp.Ports()
+			// Re-check revocation/state after releasing Server.mu around Bind.
+			s.mu.Lock()
+			stillAllowed := !sc.revoked && s.state == stateRunning && isUserAllowedLocked(sc.userState, time.Now().Unix())
+			s.mu.Unlock()
+			if !stillAllowed {
+				udpSrv.Unbind(id)
+				return 0, 0, net.ErrClosed
+			}
+			lo, hi := udpSrv.Ports()
 			return lo, hi, nil
 		},
 		RotBytes:       s.cfg.RotBytes,
@@ -890,6 +1020,9 @@ func (s *Server) serveConn(sc *serverConn) {
 
 // exitDialContext connects a stream target, canceling promptly with ctx.
 func (s *Server) exitDialContext(ctx context.Context, a mux.Addr) (io.ReadWriteCloser, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if udp.IsTunnelAddr(a) {
 		rwc, err := udp.ServeTunnel(s.policy)
 		if err != nil {
@@ -945,14 +1078,18 @@ func muxParams(cp *dialect.ConnParams) mux.Params {
 // closeQuietly sends a FIN and keeps discarding input for a moment. Closing a
 // socket with unread data would send a RST, which a prober could use to
 // detect how much the server has read.
-func closeQuietly(conn net.Conn) {
+func closeQuietly(conn net.Conn, buf []byte) {
 	tc, ok := conn.(*net.TCPConn)
 	if !ok {
 		return
 	}
 	tc.CloseWrite()
 	conn.SetReadDeadline(time.Now().Add(randDuration(closeGraceMin, closeGraceMax)))
-	io.Copy(io.Discard, conn)
+	if len(buf) > 0 {
+		io.CopyBuffer(io.Discard, conn, buf)
+	} else {
+		io.Copy(io.Discard, conn)
+	}
 }
 
 // leftoverConn serves bytes that arrived with the handshake flight before
@@ -1021,11 +1158,7 @@ func (c *countingConn) Write(p []byte) (int, error) {
 }
 
 func (c *countingConn) enforceQuota() {
-	q := c.us.quotaBytes.Load()
-	if q <= 0 {
-		return
-	}
-	if c.us.uploadBytes.Load()+c.us.downloadBytes.Load() < q {
+	if isUserAllowedLocked(c.us, time.Now().Unix()) {
 		return
 	}
 	if c.kicked.Swap(true) {
@@ -1117,4 +1250,11 @@ func (u *udpTunnelCounter) Write(p []byte) (int, error) {
 		}
 	}
 	return n, err
+}
+
+func (u *udpTunnelCounter) CloseWrite() error {
+	if cw, ok := u.ReadWriteCloser.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return u.ReadWriteCloser.Close()
 }

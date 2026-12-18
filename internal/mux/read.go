@@ -239,7 +239,14 @@ func (c *Conn) handleControl(msg interface{}) error {
 }
 
 func (c *Conn) handleOpen(m openMsg) error {
+	if isReservedStreamID(m.id) {
+		return ErrProtocol
+	}
 	c.mu.Lock()
+	if c.dead {
+		c.mu.Unlock()
+		return ErrClosed
+	}
 	// opened >= rotStreams: the cap was reached and GOAWAY is on its way (it
 	// leaves after the cap-th dial). A peer with a higher cap of its own, such
 	// as a client whose server overrides rotation.streams lower, may still send
@@ -271,8 +278,14 @@ func (c *Conn) handleOpen(m openMsg) error {
 }
 
 func (c *Conn) serveOpen(st *Stream, a Addr, drainAfter bool) {
+	failAndMaybeDrain := func(reason byte, err error) {
+		c.failOpen(st, reason, err)
+		if drainAfter && c.ctx.Err() == nil {
+			c.GoAway(GoAwayRotation)
+		}
+	}
 	if c.opt.DialContext == nil && c.opt.Dial == nil {
-		c.failOpen(st, FailNetError, errors.New("mux: no dial function"))
+		failAndMaybeDrain(FailNetError, errors.New("mux: no dial function"))
 		return
 	}
 	var target io.ReadWriteCloser
@@ -307,7 +320,7 @@ func (c *Conn) serveOpen(st *Stream, a Addr, drainAfter bool) {
 			target, err = res.target, res.err
 		case <-time.After(c.dialTimeout):
 			abandon()
-			c.failOpen(st, FailNetError, errors.New("mux: dial timeout"))
+			failAndMaybeDrain(FailNetError, errors.New("mux: dial timeout"))
 			return
 		case <-c.dying:
 			abandon()
@@ -321,7 +334,7 @@ func (c *Conn) serveOpen(st *Stream, a Addr, drainAfter bool) {
 		} else if errors.Is(err, ErrBadAddr) {
 			reason = FailBadAddr
 		}
-		c.failOpen(st, reason, err)
+		failAndMaybeDrain(reason, err)
 		return
 	}
 	ok := ctrlSimple(ctrlOpenOK, st.id)

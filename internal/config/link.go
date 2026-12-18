@@ -124,8 +124,8 @@ func ParseLink(s string) (Link, error) {
 		l.PortLow, l.PortHigh = lo, hi
 	}
 	if days, ok := q["days"]; ok {
-		if l.EpochDays, err = strconv.Atoi(days[0]); err != nil || l.EpochDays < 0 {
-			return l, errors.New("link: days must be a non-negative number")
+		if l.EpochDays, err = strconv.Atoi(days[0]); err != nil || l.EpochDays < 0 || l.EpochDays > maxEpochDays {
+			return l, fmt.Errorf("link: days must be between 0 and %d", maxEpochDays)
 		}
 	}
 	if shield, ok := q["shield"]; ok {

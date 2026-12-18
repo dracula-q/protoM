@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"os/user"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -152,6 +153,7 @@ type windowsIPCListener struct {
 	mu         sync.Mutex
 	closed     bool
 	curHandle  windows.Handle
+	ioWG       sync.WaitGroup
 }
 
 func listenIPC(endpoint string) (ipcListener, error) {
@@ -224,6 +226,14 @@ func (l *windowsIPCListener) createPipeInstance(first bool) (windows.Handle, err
 
 func (l *windowsIPCListener) Addr() string { return l.path }
 
+func cancelAndWaitOverlapped(h windows.Handle, ol *windows.Overlapped) {
+	r1, _, callErr := procCancelIoEx.Call(uintptr(h), uintptr(unsafe.Pointer(ol)))
+	if r1 != 0 || !errors.Is(callErr, windows.ERROR_NOT_FOUND) {
+		var ignored uint32
+		_ = windows.GetOverlappedResult(h, ol, &ignored, true)
+	}
+}
+
 func (l *windowsIPCListener) Close() error {
 	l.mu.Lock()
 	if l.closed {
@@ -238,6 +248,9 @@ func (l *windowsIPCListener) Close() error {
 	_ = windows.SetEvent(l.closeEvent)
 	if cur != 0 && cur != windows.InvalidHandle {
 		_, _, _ = procCancelIoEx.Call(uintptr(cur), 0)
+	}
+	l.ioWG.Wait()
+	if cur != 0 && cur != windows.InvalidHandle {
 		_ = windows.CloseHandle(cur)
 	}
 	return windows.CloseHandle(l.closeEvent)
@@ -249,9 +262,11 @@ func (l *windowsIPCListener) AcceptPeer() (ipcAccepted, error) {
 		l.mu.Unlock()
 		return ipcAccepted{}, net.ErrClosed
 	}
+	l.ioWG.Add(1)
 	h := l.curHandle
 	l.curHandle = windows.InvalidHandle
 	l.mu.Unlock()
+	defer l.ioWG.Done()
 
 	var err error
 	if h == 0 || h == windows.InvalidHandle {
@@ -272,11 +287,15 @@ func (l *windowsIPCListener) AcceptPeer() (ipcAccepted, error) {
 
 	if err := l.waitConnect(h); err != nil {
 		l.mu.Lock()
+		owned := false
 		if l.curHandle == h {
 			l.curHandle = windows.InvalidHandle
+			owned = true
 		}
 		l.mu.Unlock()
-		_ = windows.CloseHandle(h)
+		if owned {
+			_ = windows.CloseHandle(h)
+		}
 		return ipcAccepted{}, err
 	}
 
@@ -324,11 +343,11 @@ func (l *windowsIPCListener) waitConnect(h windows.Handle) error {
 	handles := []windows.Handle{ev, l.closeEvent}
 	res, werr := windows.WaitForMultipleObjects(handles, false, windows.INFINITE)
 	if werr != nil {
-		_, _, _ = procCancelIoEx.Call(uintptr(h), uintptr(unsafe.Pointer(&ol)))
+		cancelAndWaitOverlapped(h, &ol)
 		return werr
 	}
 	if res == windows.WAIT_OBJECT_0+1 {
-		_, _, _ = procCancelIoEx.Call(uintptr(h), uintptr(unsafe.Pointer(&ol)))
+		cancelAndWaitOverlapped(h, &ol)
 		return net.ErrClosed
 	}
 	var transferred uint32
@@ -347,6 +366,27 @@ func currentUserSID() (*windows.SID, error) {
 	return tu.User.Sid.Copy()
 }
 
+func verifyPipeServerOwner(h windows.Handle) error {
+	sd, err := windows.GetSecurityInfo(h, windows.SE_KERNEL_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+	if err != nil {
+		return fmt.Errorf("%w: GetSecurityInfo: %v", ErrIPCUnauthorized, err)
+	}
+	ownerSID, _, err := sd.Owner()
+	if err != nil || ownerSID == nil {
+		return fmt.Errorf("%w: query pipe owner SID: %v", ErrIPCUnauthorized, err)
+	}
+	if me, merr := currentUserSID(); merr == nil && ownerSID.Equals(me) {
+		return nil
+	}
+	if sysSID, serr := windows.CreateWellKnownSid(windows.WinLocalSystemSid); serr == nil && ownerSID.Equals(sysSID) {
+		return nil
+	}
+	if admSID, aerr := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid); aerr == nil && ownerSID.Equals(admSID) {
+		return nil
+	}
+	return fmt.Errorf("%w: pipe server owner SID is not current user, SYSTEM, or Administrators", ErrIPCUnauthorized)
+}
+
 func verifyPipeClient(h windows.Handle, expectedSID *windows.SID) (uint32, error) {
 	var pid uint32
 	r1, _, callErr := procGetNamedPipeClientPid.Call(uintptr(h), uintptr(unsafe.Pointer(&pid)))
@@ -354,11 +394,29 @@ func verifyPipeClient(h windows.Handle, expectedSID *windows.SID) (uint32, error
 		return 0, fmt.Errorf("%w: GetNamedPipeClientProcessId: %v", ErrIPCUnauthorized, callErr)
 	}
 
+	// Pin goroutine to a single OS thread across ImpersonateNamedPipeClient ->
+	// OpenThreadToken -> RevertToSelf so the thread impersonation token cannot
+	// migrate across OS threads.
+	runtime.LockOSThread()
+	reverted := false
+	defer func() {
+		if reverted {
+			runtime.UnlockOSThread()
+		}
+		// If RevertToSelf failed, intentionally leave the thread locked so the
+		// Go runtime discards the tainted OS thread instead of reusing it.
+	}()
+
 	r1, _, callErr = procImpersonateNamedPipe.Call(uintptr(h))
 	if r1 == 0 {
+		reverted = true
 		return 0, fmt.Errorf("%w: ImpersonateNamedPipeClient: %v", ErrIPCUnauthorized, callErr)
 	}
-	defer procRevertToSelf.Call()
+	defer func() {
+		if rr, _, _ := procRevertToSelf.Call(); rr != 0 {
+			reverted = true
+		}
+	}()
 
 	var threadTok windows.Token
 	if err := windows.OpenThreadToken(windows.CurrentThread(), windows.TOKEN_QUERY, true, &threadTok); err != nil {
@@ -405,6 +463,10 @@ func dialIPC(ctx context.Context, endpoint string) (net.Conn, error) {
 				_ = windows.CloseHandle(h)
 				return nil, fmt.Errorf("%w: GetNamedPipeServerProcessId: %v", ErrIPCUnauthorized, callErr)
 			}
+			if verr := verifyPipeServerOwner(h); verr != nil {
+				_ = windows.CloseHandle(h)
+				return nil, verr
+			}
 			conn, cerr := newWinPipeConn(h, endpoint, false)
 			if cerr != nil {
 				_ = windows.CloseHandle(h)
@@ -435,6 +497,7 @@ type winPipeConn struct {
 	closed        bool
 	readDeadline  time.Time
 	writeDeadline time.Time
+	ioWG          sync.WaitGroup
 }
 
 func newWinPipeConn(h windows.Handle, path string, isServer bool) (*winPipeConn, error) {
@@ -467,11 +530,13 @@ func (c *winPipeConn) doOverlapped(p []byte, isRead bool) (int, error) {
 		c.mu.Unlock()
 		return 0, net.ErrClosed
 	}
+	c.ioWG.Add(1)
 	deadline := c.writeDeadline
 	if isRead {
 		deadline = c.readDeadline
 	}
 	c.mu.Unlock()
+	defer c.ioWG.Done()
 
 	ev, err := windows.CreateEvent(nil, 1, 0, nil)
 	if err != nil {
@@ -503,7 +568,7 @@ func (c *winPipeConn) doOverlapped(p []byte, isRead bool) (int, error) {
 	if !deadline.IsZero() {
 		rem := time.Until(deadline)
 		if rem <= 0 {
-			_, _, _ = procCancelIoEx.Call(uintptr(c.h), uintptr(unsafe.Pointer(&ol)))
+			cancelAndWaitOverlapped(c.h, &ol)
 			return 0, osTimeoutError{}
 		}
 		timeoutMs = uint32(rem.Milliseconds())
@@ -512,7 +577,7 @@ func (c *winPipeConn) doOverlapped(p []byte, isRead bool) (int, error) {
 	handles := []windows.Handle{ev, c.closeEvent}
 	res, werr := windows.WaitForMultipleObjects(handles, false, timeoutMs)
 	if werr != nil {
-		_, _, _ = procCancelIoEx.Call(uintptr(c.h), uintptr(unsafe.Pointer(&ol)))
+		cancelAndWaitOverlapped(c.h, &ol)
 		return 0, werr
 	}
 	switch res {
@@ -528,13 +593,13 @@ func (c *winPipeConn) doOverlapped(p []byte, isRead bool) (int, error) {
 		}
 		return int(done), nil
 	case windows.WAIT_OBJECT_0 + 1:
-		_, _, _ = procCancelIoEx.Call(uintptr(c.h), uintptr(unsafe.Pointer(&ol)))
+		cancelAndWaitOverlapped(c.h, &ol)
 		return 0, net.ErrClosed
 	case uint32(windows.WAIT_TIMEOUT):
-		_, _, _ = procCancelIoEx.Call(uintptr(c.h), uintptr(unsafe.Pointer(&ol)))
+		cancelAndWaitOverlapped(c.h, &ol)
 		return 0, osTimeoutError{}
 	default:
-		_, _, _ = procCancelIoEx.Call(uintptr(c.h), uintptr(unsafe.Pointer(&ol)))
+		cancelAndWaitOverlapped(c.h, &ol)
 		return 0, errors.New("platform: unexpected pipe wait result")
 	}
 }
@@ -550,6 +615,7 @@ func (c *winPipeConn) Close() error {
 
 	_ = windows.SetEvent(c.closeEvent)
 	_, _, _ = procCancelIoEx.Call(uintptr(c.h), 0)
+	c.ioWG.Wait()
 	if c.isServer {
 		_, _, _ = procDisconnectNamedPipe.Call(uintptr(c.h))
 	}

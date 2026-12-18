@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"time"
@@ -95,6 +96,20 @@ func RedactURL(rawURL string) string {
 	return profiles.SanitizeText(u.Scheme + "://[REDACTED]")
 }
 
+func isPrivateOrLocalHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	h = strings.TrimSuffix(strings.TrimPrefix(h, "["), "]")
+	if h == "" || h == "localhost" || strings.HasSuffix(h, ".localhost") {
+		return true
+	}
+	if ip, err := netip.ParseAddr(h); err == nil {
+		ip = ip.Unmap()
+		return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
+			ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast()
+	}
+	return false
+}
+
 // Fetch downloads a subscription body and response headers from rawURL.
 func (f *Fetcher) Fetch(ctx context.Context, rawURL string) ([]byte, http.Header, error) {
 	if ctx == nil {
@@ -132,13 +147,21 @@ func (f *Fetcher) Fetch(ctx context.Context, rawURL string) ([]byte, http.Header
 			client.Timeout = timeout
 		}
 	}
+	initialIsLocal := isPrivateOrLocalHost(u.Hostname())
 	prevRedirect := client.CheckRedirect
 	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if len(via) >= maxRedirects {
 			return errors.New("too many redirects")
 		}
-		if _, err := ValidateURL(req.URL.String()); err != nil {
+		targetU, err := ValidateURL(req.URL.String())
+		if err != nil {
 			return err
+		}
+		if len(via) > 0 && strings.EqualFold(via[0].URL.Scheme, "https") && !strings.EqualFold(targetU.Scheme, "https") {
+			return fmt.Errorf("%w: refusing https to %s redirect downgrade", ErrInvalidURL, targetU.Scheme)
+		}
+		if !initialIsLocal && isPrivateOrLocalHost(targetU.Hostname()) {
+			return fmt.Errorf("%w: refusing redirect to private or local address", ErrInvalidURL)
 		}
 		if prevRedirect != nil {
 			return prevRedirect(req, via)
@@ -451,6 +474,33 @@ func ApplyParsedSubscription(store *profiles.Store, sub settings.SubscriptionMet
 	}
 
 	return res, updatedSub, nil
+}
+
+// MergeSyncMeta selectively merges sync-managed fields into cur without
+// clobbering concurrent user edits (such as Name, URL, AutoUpdate, or an
+// explicitly configured IntervalHours).
+func MergeSyncMeta(cur *settings.SubscriptionMeta, updated settings.SubscriptionMeta, parsed *ParsedSubscription, syncErr error) {
+	if cur == nil {
+		return
+	}
+	if syncErr != nil {
+		cur.LastError = updated.LastError
+		return
+	}
+	if strings.TrimSpace(cur.Name) == "" && strings.TrimSpace(updated.Name) != "" {
+		cur.Name = updated.Name
+	}
+	if cur.IntervalHours <= 0 && updated.IntervalHours > 0 {
+		cur.IntervalHours = updated.IntervalHours
+	}
+	cur.LastUpdated = updated.LastUpdated
+	cur.LastError = ""
+	if parsed != nil && parsed.HasUserinfo {
+		cur.Upload = updated.Upload
+		cur.Download = updated.Download
+		cur.Total = updated.Total
+		cur.Expire = updated.Expire
+	}
 }
 
 func normalizeMatchKey(s string) string {

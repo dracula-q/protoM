@@ -37,8 +37,12 @@ type Stream struct {
 	finQueued bool  // send FIN after pending
 	wroteFin  bool  // FIN sent
 	flushed   bool  // first data chunk already scheduled
-	// awaitingOpen: OpenWith data waits for the writer to encode the OPEN.
+	// awaitingOpen: stream waits for writeLoop to encode its OPEN before any
+	// DATA or FIN frame can be emitted.
 	awaitingOpen bool
+	// skipHold: OpenWith(a, first) with non-empty first data skips the
+	// formation window as soon as OPEN is encoded.
+	skipHold bool
 	// gotData: the peer has sent data on this stream (server: before the
 	// dial completed, it means the client opened with data).
 	gotData bool
@@ -105,6 +109,9 @@ func (s *Stream) WaitReady() error {
 		if s.dead != nil {
 			return s.dead
 		}
+		if err := s.conn.Err(); err != nil {
+			return err
+		}
 		return ErrClosed
 	}
 }
@@ -144,10 +151,24 @@ func (s *Stream) Read(p []byte) (int, error) {
 			s.mu.Unlock()
 			return 0, s.dead
 		}
+		if isClosedChan(s.conn.dying) {
+			s.mu.Unlock()
+			if err := s.conn.Err(); err != nil {
+				return 0, err
+			}
+			return 0, ErrClosed
+		}
 		if s.fin {
 			s.recv.Reset()
 			s.mu.Unlock()
 			return 0, io.EOF
+		}
+		if isClosedChan(s.conn.dying) {
+			s.mu.Unlock()
+			if err := s.conn.Err(); err != nil {
+				return 0, err
+			}
+			return 0, ErrClosed
 		}
 		s.mu.Unlock()
 
@@ -180,6 +201,13 @@ func (s *Stream) Write(p []byte) (int, error) {
 		if s.dead != nil {
 			s.mu.Unlock()
 			return 0, s.dead
+		}
+		if isClosedChan(s.conn.dying) {
+			s.mu.Unlock()
+			if err := s.conn.Err(); err != nil {
+				return 0, err
+			}
+			return 0, ErrClosed
 		}
 		if s.wroteFin || s.finQueued {
 			s.mu.Unlock()

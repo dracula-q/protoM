@@ -223,6 +223,8 @@ func checkUDP(ctx context.Context, cfg transport.ClientConfig, r *Result, out io
 		return
 	}
 	defer a.Close()
+	stopAssoc := context.AfterFunc(ctx, func() { _ = a.Close() })
+	defer stopAssoc()
 	if a.UsesTunnel() {
 		fmt.Fprintln(out, "udp: not available directly, datagrams use the TCP tunnel (higher latency)")
 		return
@@ -230,6 +232,10 @@ func checkUDP(ctx context.Context, cfg transport.ClientConfig, r *Result, out io
 	r.UDPDirect, r.UDPSent = true, 20
 	r.UDPAnswered, r.UDPRTT, err = a.Ping(r.UDPSent, 500*time.Millisecond)
 	if err != nil {
+		if ctx.Err() != nil {
+			fmt.Fprintf(out, "udp: FAILED: %v\n", ctx.Err())
+			return
+		}
 		fmt.Fprintf(out, "udp: FAILED: %v\n", err)
 		return
 	}
@@ -237,6 +243,10 @@ func checkUDP(ctx context.Context, cfg transport.ClientConfig, r *Result, out io
 	const wait = 500 * time.Millisecond
 	supported := false
 	for range 3 {
+		if ctx.Err() != nil {
+			fmt.Fprintf(out, "udp sizes: %v\n", ctx.Err())
+			return
+		}
 		supported, err = a.ProbeSize(udp.SmallProbe, udp.SmallProbe, wait)
 		if err != nil {
 			fmt.Fprintf(out, "udp sizes: %v\n", err)
@@ -254,6 +264,10 @@ func checkUDP(ctx context.Context, cfg transport.ClientConfig, r *Result, out io
 	for _, size := range []int{256, 1000, 1350} {
 		var up, down int
 		for range attempts {
+			if ctx.Err() != nil {
+				fmt.Fprintf(out, "udp sizes: %v\n", ctx.Err())
+				return
+			}
 			ok, err := a.ProbeSize(size, udp.SmallProbe, wait)
 			if err != nil {
 				fmt.Fprintf(out, "udp sizes: %v\n", err)
@@ -261,6 +275,10 @@ func checkUDP(ctx context.Context, cfg transport.ClientConfig, r *Result, out io
 			}
 			if ok {
 				up++
+			}
+			if ctx.Err() != nil {
+				fmt.Fprintf(out, "udp sizes: %v\n", ctx.Err())
+				return
 			}
 			ok, err = a.ProbeSize(udp.SmallProbe, size, wait)
 			if err != nil {

@@ -7,9 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"runtime"
 	"strconv"
 	"strings"
-	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -259,6 +259,7 @@ func queryWinINetConnection(connName string) (wininetConnSnapshot, error) {
 }
 
 func queryWinINetFlags(connPtr *uint16) (uint32, error) {
+	var lastErr error
 	for _, which := range []uint32{internetPerConnFlagsUI, internetPerConnFlags} {
 		var opt internetPerConnOptionW
 		opt.dwOption = which
@@ -269,17 +270,26 @@ func queryWinINetFlags(connPtr *uint16) (uint32, error) {
 			pOptions:      &opt,
 		}
 		size := list.dwSize
-		r1, _, _ := procInternetQueryOptionW.Call(
+		r1, _, callErr := procInternetQueryOptionW.Call(
 			0,
 			internetOptionPerConnectionOption,
 			uintptr(unsafe.Pointer(&list)),
 			uintptr(unsafe.Pointer(&size)),
 		)
+		runtime.KeepAlive(connPtr)
+		runtime.KeepAlive(&opt)
+		runtime.KeepAlive(&list)
 		if r1 != 0 {
 			return uint32(opt.value), nil
 		}
+		if callErr != nil && callErr != windows.ERROR_SUCCESS {
+			lastErr = callErr
+		}
 	}
-	return 0, syscall.GetLastError()
+	if lastErr != nil {
+		return 0, lastErr
+	}
+	return 0, errors.New("platform: InternetQueryOptionW failed")
 }
 
 func setWinINetConnection(connName string, snap wininetConnSnapshot) error {
@@ -322,6 +332,12 @@ func setWinINetConnection(connName string, snap wininetConnSnapshot) error {
 		uintptr(unsafe.Pointer(&list)),
 		uintptr(list.dwSize),
 	)
+	runtime.KeepAlive(connPtr)
+	runtime.KeepAlive(serverPtr)
+	runtime.KeepAlive(bypassPtr)
+	runtime.KeepAlive(pacPtr)
+	runtime.KeepAlive(&opts)
+	runtime.KeepAlive(&list)
 	if r1 == 0 {
 		return callErr
 	}

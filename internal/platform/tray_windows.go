@@ -233,6 +233,7 @@ func (b *windowsTrayBackend) runLoop(ready chan<- error) {
 	defer trayWndTable.Delete(hwndRaw)
 
 	if err := b.addOrUpdateIcon(nimAdd); err != nil {
+		b.removeIcon()
 		_, _, _ = procDestroyWindow.Call(hwndRaw)
 		ready <- err
 		return
@@ -397,7 +398,9 @@ func createWinTrayIcon(status TrayStatus) windows.Handle {
 	copy(dst, bgra)
 
 	// 1-bit monochrome mask bitmap (all zeros = alpha channel from 32-bit color bitmap governs).
-	hMaskRaw, _, _ := procCreateBitmap.Call(size, size, 1, 1, 0)
+	var maskBits [size * size / 8]byte
+	hMaskRaw, _, _ := procCreateBitmap.Call(size, size, 1, 1, uintptr(unsafe.Pointer(&maskBits[0])))
+	runtime.KeepAlive(&maskBits)
 	if hMaskRaw == 0 {
 		return 0
 	}

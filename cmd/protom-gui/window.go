@@ -39,14 +39,17 @@ type windowHost struct {
 	quitCh      chan int
 	quitOnce    sync.Once
 	restartArgs []string
+	exePath     string
 }
 
 func newWindowHost(ctx context.Context, backend gui.Backend) *windowHost {
+	exe, _ := os.Executable()
 	return &windowHost{
 		ctx:         ctx,
 		backend:     backend,
 		trayRefresh: make(chan struct{}, 1),
 		quitCh:      make(chan int, 1),
+		exePath:     exe,
 	}
 }
 
@@ -277,10 +280,14 @@ func (h *windowHost) quit(code int) {
 // restart relaunches the (freshly updated) executable with the same
 // arguments after a clean shutdown.
 func (h *windowHost) restart() {
-	exe, err := os.Executable()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: restart: %s\n", profiles.RedactError(err))
-		return
+	exe := h.exePath
+	if exe == "" {
+		var err error
+		exe, err = os.Executable()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: restart: %s\n", profiles.RedactError(err))
+			return
+		}
 	}
 	h.quitOnce.Do(func() {
 		h.mu.Lock()

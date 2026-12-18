@@ -54,6 +54,7 @@ import mobile.PlatformBridge
 import java.io.File
 import java.net.Inet4Address
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -79,9 +80,12 @@ class ProtomVpnService : VpnService() {
     private var secretBridge: KeystoreSecretBridge? = null
 
     private val activePhysicalNetwork = AtomicReference<Network?>(null)
+    private val physicalNetworksLock = Any()
+    private val availablePhysicalNetworks = LinkedHashSet<Network>()
     private val callbackRegistered = AtomicBoolean(false)
     private val powerReceiverRegistered = AtomicBoolean(false)
     private val stopping = AtomicBoolean(false)
+    private val stopGeneration = AtomicLong(0L)
     private val startCoordinator = VpnStartCoordinator()
     private val killSwitchManager = KillSwitchStateMachine()
 
@@ -140,8 +144,12 @@ class ProtomVpnService : VpnService() {
         if (eventJSON.isNullOrEmpty()) return@EventListener
         val parsed = MobileJsonParser.parseEvent(eventJSON) ?: return@EventListener
         if (parsed.state == SessionState.FAILED && parsed.killSwitchActive) {
+            val expectedGen = stopGeneration.get()
             serviceScope.launch {
-                val engaged = engageKillSwitchBlocking()
+                val engaged = engageKillSwitchBlocking(expectedStopGen = expectedGen)
+                if (stopping.get() || stopGeneration.get() != expectedGen) {
+                    return@launch
+                }
                 val confirmedEvent = if (engaged) {
                     parsed
                 } else {
@@ -168,7 +176,12 @@ class ProtomVpnService : VpnService() {
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            val prev = activePhysicalNetwork.getAndSet(network)
+            val prev: Network?
+            synchronized(physicalNetworksLock) {
+                availablePhysicalNetworks.remove(network)
+                availablePhysicalNetworks.add(network)
+                prev = activePhysicalNetwork.getAndSet(network)
+            }
             updateUnderlyingNetwork(network)
             if (prev != null && prev != network) {
                 controller?.notifyNetworkChanged()
@@ -176,7 +189,25 @@ class ProtomVpnService : VpnService() {
         }
 
         override fun onLost(network: Network) {
-            if (activePhysicalNetwork.compareAndSet(network, null)) {
+            val fallback: Network?
+            val changed: Boolean
+            synchronized(physicalNetworksLock) {
+                availablePhysicalNetworks.remove(network)
+                if (activePhysicalNetwork.get() == network) {
+                    fallback = availablePhysicalNetworks.lastOrNull()
+                    activePhysicalNetwork.set(fallback)
+                    changed = true
+                } else {
+                    fallback = null
+                    changed = false
+                }
+            }
+            if (changed) {
+                if (fallback != null) {
+                    updateUnderlyingNetwork(fallback)
+                } else {
+                    runCatching { setUnderlyingNetworks(null) }
+                }
                 controller?.notifyNetworkChanged()
             }
         }
@@ -228,9 +259,11 @@ class ProtomVpnService : VpnService() {
                 disengageKillSwitch()
             }
             ACTION_RECONNECT -> {
+                promoteForegroundForStartCommand()
                 startWithResolvedProfile(intent.getStringExtra(EXTRA_PROFILE_ID))
             }
             ACTION_START -> {
+                promoteForegroundForStartCommand()
                 val profileId = intent.getStringExtra(EXTRA_PROFILE_ID)
                 if (!profileId.isNullOrBlank()) {
                     startVpnSession(profileId)
@@ -240,11 +273,43 @@ class ProtomVpnService : VpnService() {
             }
             null, SERVICE_INTERFACE -> {
                 // System Always-on VPN start intent (no custom action or SERVICE_INTERFACE).
+                promoteForegroundForStartCommand()
                 startWithResolvedProfile(null)
             }
         }
         // Explicitly forbid Android from auto-restarting after stop or revoke.
         return START_NOT_STICKY
+    }
+
+    /**
+     * Satisfies Android's strict startForegroundService() 5-second foreground
+     * contract synchronously inside onStartCommand before dispatching IO work.
+     */
+    private fun promoteForegroundForStartCommand() {
+        val ctx = localizedContext()
+        when {
+            killSwitchManager.isActive -> {
+                startForegroundWithNotification(
+                    title = ctx.getString(R.string.notif_title_kill_switch),
+                    text = ctx.getString(R.string.notif_text_kill_switch),
+                    killSwitchMode = true,
+                )
+            }
+            notifTickerJob?.isActive == true -> {
+                startForegroundWithNotification(
+                    title = ctx.getString(R.string.notif_title_connected),
+                    text = ctx.getString(R.string.state_connected),
+                    killSwitchMode = false,
+                )
+            }
+            else -> {
+                startForegroundWithNotification(
+                    title = ctx.getString(R.string.notif_title_connecting),
+                    text = ctx.getString(R.string.notif_text_starting),
+                    killSwitchMode = false,
+                )
+            }
+        }
     }
 
     override fun onRevoke() {
@@ -253,6 +318,7 @@ class ProtomVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        stopGeneration.incrementAndGet()
         notifTickerJob?.cancel()
         notifTickerJob = null
         subscriptionSyncWorker?.stop()
@@ -293,6 +359,7 @@ class ProtomVpnService : VpnService() {
 
     private fun startWithResolvedProfile(explicitProfileId: String?) {
         serviceScope.launch {
+            val expectedStopGen = stopGeneration.get()
             val ctrl = ensureController()
             val settings = runCatching { MobileJsonParser.parseSettings(ctrl.getSettingsJSON()) }.getOrNull()
             val profiles = runCatching { MobileJsonParser.parseProfiles(ctrl.listProfiles()) }.getOrDefault(emptyList())
@@ -308,12 +375,20 @@ class ProtomVpnService : VpnService() {
             } else {
                 val ctx = localizedContext()
                 _startErrors.tryEmit(ctx.getString(R.string.notif_text_always_on_no_profile))
+                val snap = runCatching { MobileJsonParser.parseSnapshot(ctrl.snapshotJSON()) }.getOrNull()
+                if (!killSwitchManager.isActive && (snap == null || snap.state == SessionState.IDLE || snap.state == SessionState.FAILED)) {
+                    runCatching {
+                        ServiceCompat.stopForeground(this@ProtomVpnService, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                    }
+                    stopSelf()
+                }
             }
         }
     }
 
     fun startVpnSession(profileId: String) {
         serviceScope.launch {
+            val expectedStopGen = stopGeneration.get()
             val ctrl = ensureController()
             val settings = runCatching { MobileJsonParser.parseSettings(ctrl.getSettingsJSON()) }
                 .getOrDefault(dev.protom.client.state.SettingsUi())
@@ -386,7 +461,7 @@ class ProtomVpnService : VpnService() {
                 VpnStartOutcome.EstablishNull -> {
                     _startErrors.tryEmit("VPN establish returned null")
                     if (settings.killSwitch) {
-                        engageKillSwitchBlocking(forceReestablish = false)
+                        engageKillSwitchBlocking(forceReestablish = false, expectedStopGen = expectedStopGen)
                     } else {
                         stopSession(userRequested = false)
                     }
@@ -395,7 +470,7 @@ class ProtomVpnService : VpnService() {
                     _startErrors.tryEmit(Formatters.sanitizeText(outcome.error.message ?: "Failed to start VPN"))
                     if (!outcome.isBusy) {
                         if (settings.killSwitch) {
-                            engageKillSwitchBlocking(forceReestablish = true)
+                            engageKillSwitchBlocking(forceReestablish = true, expectedStopGen = expectedStopGen)
                         } else {
                             stopSession(userRequested = false)
                         }
@@ -406,6 +481,7 @@ class ProtomVpnService : VpnService() {
     }
 
     fun disengageKillSwitch() {
+        stopGeneration.incrementAndGet()
         serviceScope.launch {
             killSwitchManager.disengage()
             _killSwitchActive.value = false
@@ -428,6 +504,7 @@ class ProtomVpnService : VpnService() {
     }
 
     fun stopSession(userRequested: Boolean) {
+        stopGeneration.incrementAndGet()
         if (!stopping.compareAndSet(false, true)) {
             return
         }
@@ -458,17 +535,32 @@ class ProtomVpnService : VpnService() {
         }
     }
 
-    private fun engageKillSwitchBlocking(forceReestablish: Boolean = false): Boolean {
+    private fun engageKillSwitchBlocking(
+        forceReestablish: Boolean = false,
+        expectedStopGen: Long = stopGeneration.get(),
+    ): Boolean {
+        if (stopping.get() || stopGeneration.get() != expectedStopGen) {
+            return false
+        }
         notifTickerJob?.cancel()
         notifTickerJob = null
         unregisterPowerReceiver()
         val establishBlocking: () -> TunDescriptor? = {
-            buildBlockingKillSwitchInterface()?.let { ParcelTunDescriptor(it) }
+            if (stopping.get() || stopGeneration.get() != expectedStopGen) {
+                null
+            } else {
+                buildBlockingKillSwitchInterface()?.let { ParcelTunDescriptor(it) }
+            }
         }
         val engaged = if (forceReestablish) {
             killSwitchManager.reengage(establishBlocking)
         } else {
             killSwitchManager.engage(establishBlocking)
+        }
+        if (stopping.get() || stopGeneration.get() != expectedStopGen) {
+            killSwitchManager.disengage()
+            _killSwitchActive.value = false
+            return false
         }
         if (engaged) {
             _killSwitchActive.value = true
@@ -624,7 +716,10 @@ class ProtomVpnService : VpnService() {
         val cm = connectivityManager ?: return
         if (!callbackRegistered.compareAndSet(true, false)) return
         runCatching { cm.unregisterNetworkCallback(networkCallback) }
-        activePhysicalNetwork.set(null)
+        synchronized(physicalNetworksLock) {
+            availablePhysicalNetworks.clear()
+            activePhysicalNetwork.set(null)
+        }
     }
 
     private fun registerPowerReceiver() {
@@ -676,6 +771,9 @@ class ProtomVpnService : VpnService() {
                     val tx = Formatters.formatBytesInline(snap.counters.payloadTxBytes)
                     val rx = Formatters.formatBytesInline(snap.counters.payloadRxBytes)
                     val text = ctx.getString(R.string.notif_text_traffic, tx, rx)
+                    if (!isActive || stopping.get() || killSwitchManager.isActive || _killSwitchActive.value) {
+                        break
+                    }
                     nm.notify(NOTIFICATION_ID, buildNotification(title, text, killSwitchMode = false))
                 }
                 delay(1_000L)

@@ -506,42 +506,60 @@ func (s *Server) serveAssociate(conn net.Conn) {
 	conn.SetDeadline(time.Time{})
 
 	var (
-		directMu   sync.Mutex
-		directSock *net.UDPConn
-		directDone bool
+		directMu    sync.Mutex
+		directSock4 *net.UDPConn
+		directSock6 *net.UDPConn
+		directDone  bool
 	)
 	defer func() {
 		directMu.Lock()
 		directDone = true
-		sock := directSock
-		directSock = nil
+		s4, s6 := directSock4, directSock6
+		directSock4, directSock6 = nil, nil
 		directMu.Unlock()
-		if sock != nil {
-			_ = sock.Close()
+		if s4 != nil {
+			_ = s4.Close()
+		}
+		if s6 != nil {
+			_ = s6.Close()
 		}
 	}()
-	getDirectUDP := func() (*net.UDPConn, error) {
+	getDirectUDP := func(is6 bool) (*net.UDPConn, error) {
 		directMu.Lock()
 		defer directMu.Unlock()
 		if directDone {
 			return nil, net.ErrClosed
 		}
-		if directSock != nil {
-			return directSock, nil
+		if is6 {
+			if directSock6 != nil {
+				return directSock6, nil
+			}
+		} else {
+			if directSock4 != nil {
+				return directSock4, nil
+			}
+		}
+		netName := "udp4"
+		if is6 {
+			netName = "udp6"
 		}
 		var (
 			sock *net.UDPConn
 			uerr error
 		)
 		if s.cfg.DirectUDP != nil {
-			sock, uerr = s.cfg.DirectUDP(context.Background(), "udp", "")
+			sock, uerr = s.cfg.DirectUDP(context.Background(), netName, "")
 		} else {
-			sock, uerr = net.ListenUDP("udp", nil)
+			sock, uerr = net.ListenUDP(netName, nil)
 		}
 		if uerr != nil {
 			return nil, uerr
 		}
-		directSock = sock
+		if is6 {
+			directSock6 = sock
+		} else {
+			directSock4 = sock
+		}
 		go func(u *net.UDPConn) {
 			rbuf := make([]byte, 65535)
 			for {
@@ -584,12 +602,13 @@ func (s *Server) serveAssociate(conn net.Conn) {
 				continue
 			}
 			if s.shouldBypass(dst.Host) {
-				sock, uerr := getDirectUDP()
-				if uerr != nil {
-					continue
-				}
 				target, rerr := net.ResolveUDPAddr("udp", net.JoinHostPort(dst.Host, strconv.Itoa(int(dst.Port))))
 				if rerr != nil {
+					continue
+				}
+				is6 := target.IP.To4() == nil
+				sock, uerr := getDirectUDP(is6)
+				if uerr != nil {
 					continue
 				}
 				if wn, werr := sock.WriteToUDP(body, target); werr == nil && wn > 0 && s.cfg.OnTraffic != nil {

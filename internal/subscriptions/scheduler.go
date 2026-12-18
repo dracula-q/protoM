@@ -164,13 +164,21 @@ func (s *Scheduler) TriggerNow(ctx context.Context, subID string) (SyncResult, s
 	return SyncResult{}, settings.SubscriptionMeta{}, fmt.Errorf("%w: %q", ErrSubscriptionNotFound, subID)
 }
 
-// Close cancels the scheduler background loop and waits for it to exit cleanly.
+// Close cancels the scheduler background loop and any in-flight syncs, then
+// waits for all active sync operations to finish cleanly.
 func (s *Scheduler) Close() error {
 	s.closeOnce.Do(func() {
 		s.mu.Lock()
 		s.closed = true
+		cancels := make([]context.CancelFunc, 0, len(s.inFlight))
+		for _, fn := range s.inFlight {
+			cancels = append(cancels, fn)
+		}
 		s.mu.Unlock()
 		s.cancel()
+		for _, fn := range cancels {
+			fn()
+		}
 		s.wg.Wait()
 	})
 	return nil
@@ -330,20 +338,17 @@ func (s *Scheduler) syncOne(ctx context.Context, sub settings.SubscriptionMeta) 
 		}
 	}
 
-	// Persist updated subscription metadata back into settings.Store if still present.
+	// Persist updated subscription metadata back into settings.Store if still
+	// present, performing a selective field-level merge so concurrent user
+	// edits (Name, IntervalHours, URL, AutoUpdate) are never overwritten.
 	stillPresent := false
 	_, persistErr := s.settingsStore.Update(func(cfg *settings.Settings) error {
 		for i := range cfg.Subscriptions {
 			if cfg.Subscriptions[i].ID == sub.ID {
 				stillPresent = true
-				cfg.Subscriptions[i].Name = updated.Name
-				cfg.Subscriptions[i].IntervalHours = updated.IntervalHours
-				cfg.Subscriptions[i].LastUpdated = updated.LastUpdated
-				cfg.Subscriptions[i].LastError = updated.LastError
-				cfg.Subscriptions[i].Upload = updated.Upload
-				cfg.Subscriptions[i].Download = updated.Download
-				cfg.Subscriptions[i].Total = updated.Total
-				cfg.Subscriptions[i].Expire = updated.Expire
+				cur := &cfg.Subscriptions[i]
+				MergeSyncMeta(cur, updated, parsed, err)
+				updated = *cur
 				break
 			}
 		}
@@ -394,6 +399,7 @@ func (s *Scheduler) tryBegin(ctx context.Context, subID string) (context.Context
 	if _, exists := s.inFlight[subID]; exists {
 		return nil, 0, false, ErrSyncInProgress
 	}
+	s.wg.Add(1)
 	s.nextGen++
 	gen := s.nextGen
 	fetchCtx, fetchCancel := context.WithCancel(ctx)
@@ -409,4 +415,5 @@ func (s *Scheduler) end(subID string) {
 	if cancel != nil {
 		cancel()
 	}
+	s.wg.Done()
 }

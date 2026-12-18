@@ -424,6 +424,7 @@ private fun ImportPanel(
                 }
                 PmGhostButton(
                     label = stringResource(R.string.action_clear),
+                    enabled = !importState.importing,
                     onClick = onClear,
                     modifier = Modifier.align(Alignment.BottomEnd),
                 )
@@ -523,9 +524,17 @@ private fun ImportPanel(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            PmOutlineButton(label = stringResource(R.string.action_paste), onClick = onPasteFromClipboard)
+            PmOutlineButton(
+                label = stringResource(R.string.action_paste),
+                enabled = !importState.importing,
+                onClick = onPasteFromClipboard,
+            )
             Spacer(modifier = Modifier.width(PmSpace.s2))
-            PmGhostButton(label = stringResource(R.string.action_open_file), onClick = onOpenFile)
+            PmGhostButton(
+                label = stringResource(R.string.action_open_file),
+                enabled = !importState.importing,
+                onClick = onOpenFile,
+            )
             Spacer(modifier = Modifier.weight(1f))
             PmSmallPrimaryButton(
                 label = stringResource(if (importState.importing) R.string.action_importing else R.string.action_import),

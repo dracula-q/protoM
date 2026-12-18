@@ -1375,7 +1375,7 @@ func (u *UI) layoutSettingsUpdates(gtx layout.Context) int {
 		instLbl = u.t("set.downloading")
 	}
 	bh := gtx.Dp(theme.ButtonSmallHeight)
-	iw := measureStyledText(gtx, u.shaper, theme.StyleLabel, 1, instLbl).Size.X + 2*gtx.Dp(theme.ButtonSmallPadH)
+	iw := min(cw, measureStyledText(gtx, u.shaper, theme.StyleLabel, 1, instLbl).Size.X+2*gtx.Dp(theme.ButtonSmallPadH))
 	at(gtx, padH, cy, layout.Exact(image.Pt(iw, bh)), func(gtx layout.Context) layout.Dimensions {
 		return drawSmallPrimaryButton(gtx, u.shaper, &s.installBtn, instLbl, !a.downloading && rel.AssetURL != "")
 	})
@@ -1383,15 +1383,32 @@ func (u *UI) layoutSettingsUpdates(gtx layout.Context) int {
 	if skipped {
 		sl := u.t("set.skipped")
 		sm := measureStyledText(gtx, u.shaper, theme.StyleCaption, 1, sl)
-		u.textAt(gtx, padH+iw+gtx.Dp(theme.Space12), cy+(bh-sm.Size.Y)/2, cw-iw, theme.StyleCaption, theme.TextTertiary, 1, sl)
+		gap := gtx.Dp(theme.Space12)
+		if iw+gap+sm.Size.X <= cw {
+			u.textAt(gtx, padH+iw+gap, cy+(bh-sm.Size.Y)/2, cw-iw-gap, theme.StyleCaption, theme.TextTertiary, 1, sl)
+			cy += bh + padV
+		} else {
+			cy += bh + gtx.Dp(theme.Space8)
+			cy += u.textAt(gtx, padH, cy, cw, theme.StyleCaption, theme.TextTertiary, 1, sl).Size.Y + padV
+		}
 	} else {
 		sl := u.t("set.skip")
-		sw := u.ghostW(gtx, sl)
-		at(gtx, padH+iw+gtx.Dp(theme.Space8), cy+(bh-gtx.Dp(theme.ButtonGhostHeight))/2, layout.Exact(image.Pt(sw, gtx.Dp(theme.ButtonGhostHeight))), func(gtx layout.Context) layout.Dimensions {
-			return drawGhostButton(gtx, u.shaper, &s.skipBtn, sl, !a.downloading, false)
-		})
+		sw := min(cw, u.ghostW(gtx, sl))
+		gh := gtx.Dp(theme.ButtonGhostHeight)
+		gap := gtx.Dp(theme.Space8)
+		if iw+gap+sw <= cw {
+			at(gtx, padH+iw+gap, cy+(bh-gh)/2, layout.Exact(image.Pt(sw, gh)), func(gtx layout.Context) layout.Dimensions {
+				return drawGhostButton(gtx, u.shaper, &s.skipBtn, sl, !a.downloading, false)
+			})
+			cy += bh + padV
+		} else {
+			cy += bh + gtx.Dp(theme.Space8)
+			at(gtx, padH, cy, layout.Exact(image.Pt(sw, gh)), func(gtx layout.Context) layout.Dimensions {
+				return drawGhostButton(gtx, u.shaper, &s.skipBtn, sl, !a.downloading, false)
+			})
+			cy += gh + padV
+		}
 	}
-	cy += bh + padV
 	call := rec.Stop()
 
 	drawBorderedRRect(gtx.Ops, image.Rect(gutter, y, gutter+cardW, y+cy), gtx.Dp(theme.RadiusMD), hairline, theme.LineDefault, theme.BgBase)

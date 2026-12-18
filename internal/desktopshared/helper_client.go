@@ -447,8 +447,6 @@ func OpenHelperTunWithOptions(ctx context.Context, endpoint string, cfg platform
 		HostIPs:           opts.HostIPs,
 		KillSwitch:        opts.KillSwitch,
 		RouteDefault:      &routeDefault,
-		WintunDLLDir:      cfg.WintunDLLDir,
-		WintunSHA256:      cfg.WintunSHA256,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("encode helper tun.up parameters: %w", err)

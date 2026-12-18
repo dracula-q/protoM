@@ -28,6 +28,8 @@ import (
 	"net"
 	"strconv"
 	"time"
+
+	"protom/internal/frame"
 )
 
 // Errors.
@@ -187,6 +189,18 @@ func ctrlCreditPayload(id uint32, delta uint32) []byte {
 
 func ctrlGoAwayPayload(reason byte) []byte { return []byte{ctrlGoAway, reason} }
 
+func isReservedStreamID(id uint32) bool {
+	return id == frame.StreamControl || id == frame.StreamJunk
+}
+
+func parseControlStreamID(p []byte) (uint32, error) {
+	id := binary.LittleEndian.Uint32(p[1:5])
+	if isReservedStreamID(id) {
+		return 0, ErrProtocol
+	}
+	return id, nil
+}
+
 // parseControl decodes one control payload. Unknown types are an error:
 // both ends run the same protocol version.
 func parseControl(p []byte) (interface{}, error) {
@@ -198,7 +212,10 @@ func parseControl(p []byte) (interface{}, error) {
 		if len(p) < 6 {
 			return nil, ErrProtocol
 		}
-		id := binary.LittleEndian.Uint32(p[1:5])
+		id, err := parseControlStreamID(p)
+		if err != nil {
+			return nil, err
+		}
 		a, err := parseAddr(p[5:])
 		if err != nil {
 			return nil, err
@@ -208,18 +225,30 @@ func parseControl(p []byte) (interface{}, error) {
 		if len(p) != 5 {
 			return nil, ErrProtocol
 		}
-		return idMsg{typ: ctrlOpenOK, id: binary.LittleEndian.Uint32(p[1:5])}, nil
+		id, err := parseControlStreamID(p)
+		if err != nil {
+			return nil, err
+		}
+		return idMsg{typ: ctrlOpenOK, id: id}, nil
 	case ctrlOpenFail:
 		if len(p) != 6 {
 			return nil, ErrProtocol
 		}
-		return failMsg{id: binary.LittleEndian.Uint32(p[1:5]), reason: p[5]}, nil
+		id, err := parseControlStreamID(p)
+		if err != nil {
+			return nil, err
+		}
+		return failMsg{id: id, reason: p[5]}, nil
 	case ctrlCredit:
 		if len(p) != 9 {
 			return nil, ErrProtocol
 		}
+		id, err := parseControlStreamID(p)
+		if err != nil {
+			return nil, err
+		}
 		return creditMsg{
-			id:    binary.LittleEndian.Uint32(p[1:5]),
+			id:    id,
 			delta: binary.LittleEndian.Uint32(p[5:9]),
 		}, nil
 	case ctrlGoAway:
@@ -251,7 +280,11 @@ func parseControl(p []byte) (interface{}, error) {
 		if len(p) != 5 {
 			return nil, ErrProtocol
 		}
-		return idMsg{typ: ctrlReset, id: binary.LittleEndian.Uint32(p[1:5])}, nil
+		id, err := parseControlStreamID(p)
+		if err != nil {
+			return nil, err
+		}
+		return idMsg{typ: ctrlReset, id: id}, nil
 	default:
 		return nil, fmt.Errorf("%w: control type %d", ErrProtocol, p[0])
 	}

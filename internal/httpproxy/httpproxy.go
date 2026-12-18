@@ -151,12 +151,12 @@ func (s *Server) checkAuth(req *http.Request) bool {
 	if s.cfg.Username == "" {
 		return true
 	}
-	hdr := req.Header.Get("Proxy-Authorization")
-	const prefix = "Basic "
-	if !strings.HasPrefix(hdr, prefix) {
+	hdr := strings.TrimSpace(req.Header.Get("Proxy-Authorization"))
+	scheme, creds, ok := strings.Cut(hdr, " ")
+	if !ok || !strings.EqualFold(scheme, "Basic") {
 		return false
 	}
-	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(hdr[len(prefix):]))
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(creds))
 	if err != nil {
 		return false
 	}
@@ -593,7 +593,46 @@ func (s *Server) handleHTTP(conn net.Conn, br *bufio.Reader, req *http.Request) 
 }
 
 func (s *Server) handleUpgrade(conn net.Conn, br *bufio.Reader, st netx.TunnelStream, req *http.Request) {
-	if req.ContentLength > 0 {
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-done:
+		case <-st.ConnDying():
+			conn.Close()
+		case <-s.closeCh:
+			st.Reset()
+			conn.Close()
+		}
+	}()
+	defer close(done)
+
+	chunked := len(req.TransferEncoding) > 0 && strings.EqualFold(req.TransferEncoding[len(req.TransferEncoding)-1], "chunked")
+	switch {
+	case chunked:
+		cw := httputil.NewChunkedWriter(st)
+		_, err := io.Copy(cw, req.Body)
+		if cerr := cw.Close(); err == nil {
+			err = cerr
+		}
+		if err == nil {
+			var tr bytes.Buffer
+			for k, vals := range req.Trailer {
+				for _, v := range vals {
+					tr.WriteString(k)
+					tr.WriteString(": ")
+					tr.WriteString(v)
+					tr.WriteString("\r\n")
+				}
+			}
+			tr.WriteString("\r\n")
+			_, err = st.Write(tr.Bytes())
+		}
+		req.Body.Close()
+		if err != nil {
+			st.Reset()
+			return
+		}
+	case req.ContentLength > 0:
 		if _, err := io.CopyN(st, req.Body, req.ContentLength); err != nil {
 			req.Body.Close()
 			st.Reset()

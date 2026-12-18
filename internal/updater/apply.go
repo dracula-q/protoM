@@ -299,7 +299,8 @@ func extractFromZip(archivePath, targetBase string, dst *os.File) error {
 	defer zr.Close()
 
 	for _, entry := range zr.File {
-		if entry.FileInfo().IsDir() {
+		mode := entry.Mode()
+		if entry.FileInfo().IsDir() || mode&os.ModeSymlink != 0 || (mode&os.ModeType != 0) {
 			continue
 		}
 		if !isSafeArchiveEntryPath(entry.Name) {

@@ -100,17 +100,24 @@ func RunAutoHelper() error {
 	}
 	ksDir := platform.DefaultRootKillSwitchStateDir()
 	if ksDir == "" {
-		ksDir = os.TempDir()
+		return errors.New("refusing to start elevated TUN helper without a protected Kill Switch state directory")
 	}
-	h := NewTunHelper(platform.OpenTun, platform.NewKillSwitch(ksDir), log.Printf)
-	defer h.Close()
+	ks := platform.NewKillSwitch(ksDir)
+	if adopted, rerr := ks.AdoptOrRecover(); rerr != nil {
+		log.Printf("warn: adopt/recover Kill Switch state: %v", rerr)
+	} else if adopted {
+		log.Printf("info: adopted active Kill Switch protection from %s", ksDir)
+	}
+	if rerr := platform.RecoverPlatformTunBypassRoutes(); rerr != nil {
+		log.Printf("warn: recover TUN bypass routes: %v", rerr)
+	}
+	h := NewTunHelper(platform.OpenTun, ks, log.Printf)
+	defer h.Shutdown()
 	srv, err := platform.NewIPCServer(ep, h.Handle)
 	if err != nil {
 		return err
 	}
 	defer srv.Close()
-	_ = platform.RecoverKillSwitch(ksDir)
-	_ = platform.RecoverPlatformTunBypassRoutes()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	done := make(chan error, 1)

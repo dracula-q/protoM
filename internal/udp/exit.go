@@ -229,6 +229,14 @@ func TunnelAddr() mux.Addr { return mux.Addr{ATYP: 3, Host: tunnelMagic, Port: 9
 // IsTunnelAddr reports whether a stream asks for the datagram tunnel.
 func IsTunnelAddr(a mux.Addr) bool { return a.ATYP == 3 && a.Host == tunnelMagic }
 
+type tunnelPipeConn struct {
+	net.Conn
+}
+
+// CloseWrite tears down the datagram tunnel when the client half-closes the
+// stream (FIN), preventing leaked exit sockets and goroutines.
+func (c *tunnelPipeConn) CloseWrite() error { return c.Close() }
+
 // ServeTunnel returns the exit side of a datagram tunnel stream. The mux pumps
 // the returned end; datagrams go out from their own socket.
 func ServeTunnel(policy *exitpolicy.Policy) (io.ReadWriteCloser, error) {
@@ -259,5 +267,5 @@ func ServeTunnel(policy *exitpolicy.Policy) (io.ReadWriteCloser, error) {
 			e.send(a, payload)
 		}
 	}()
-	return outer, nil
+	return &tunnelPipeConn{Conn: outer}, nil
 }

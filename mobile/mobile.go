@@ -207,6 +207,7 @@ type Controller struct {
 
 	diagMu     sync.Mutex
 	diagCancel context.CancelFunc
+	diagGen    uint64
 
 	unsubEvents    func()
 	quitCh         chan struct{}
@@ -899,9 +900,6 @@ func (c *Controller) StartVPN(profileID string, tunFD int32, mtu int32, tunCIDR 
 		},
 	}
 
-	if c.throughput != nil {
-		c.throughput.Reset()
-	}
 	if c.logs != nil {
 		c.logs.Addf(logbuf.LevelInfo, "vpn", "starting VPN session for profile %q (mtu=%d kill_switch=%t)", loaded.Meta.Name, effectiveMTU, curSettings.KillSwitch)
 	}
@@ -928,17 +926,27 @@ func (c *Controller) StartVPN(profileID string, tunFD int32, mtu int32, tunCIDR 
 		return errors.New(profiles.RedactError(err))
 	}
 	if c.throughput != nil {
+		c.throughput.Reset()
 		c.throughput.Record(time.Now().UTC(), 0, 0)
 	}
 
 	snap := c.engine.Snapshot()
 	c.mu.Lock()
-	if c.closed || sid <= c.endedSessionID || snap.SessionID != sid || snap.State != core.StateRunning {
+	wasClosed := c.closed
+	if wasClosed || sid <= c.endedSessionID || snap.SessionID != sid || snap.State != core.StateRunning {
 		if sid > c.endedSessionID {
 			c.endedSessionID = sid
 		}
 		c.mu.Unlock()
+		if wasClosed {
+			stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = c.engine.Stop(stopCtx)
+			stopCancel()
+		}
 		tracker.ResetAll()
+		if wasClosed {
+			return errors.New("mobile: controller is closed")
+		}
 		return nil
 	}
 	var oldTracker *socketTracker
@@ -1200,13 +1208,17 @@ func (c *Controller) DiagnoseWithProgress(profileID string, serverIndex int32, p
 	if c.diagCancel != nil {
 		c.diagCancel()
 	}
+	c.diagGen++
+	myDiagGen := c.diagGen
 	c.diagCancel = cancel
 	c.diagMu.Unlock()
 
 	defer func() {
 		cancel()
 		c.diagMu.Lock()
-		c.diagCancel = nil
+		if c.diagGen == myDiagGen {
+			c.diagCancel = nil
+		}
 		c.diagMu.Unlock()
 	}()
 
@@ -1220,8 +1232,8 @@ func (c *Controller) DiagnoseWithProgress(profileID string, serverIndex int32, p
 				step = totalSteps
 			}
 			clean := strings.TrimSpace(profiles.SanitizeText(line))
-			if len(clean) > 48 {
-				clean = clean[:48]
+			if runes := []rune(clean); len(runes) > 48 {
+				clean = string(runes[:48])
 			}
 			progress.OnProgress(step, totalSteps, clean)
 		}

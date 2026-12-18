@@ -9,6 +9,40 @@ import (
 	"syscall"
 )
 
+// UpdateNamedUsers performs a locked read-modify-write of path under the
+// parent directory's exclusive advisory flock, ensuring concurrent CLI edits
+// and Admin API mutations do not clobber each other.
+func UpdateNamedUsers(path string, fn func(users []NamedUser) ([]NamedUser, bool, error)) ([]NamedUser, error) {
+	resolved := path
+	if target, err := filepath.EvalSymlinks(path); err == nil {
+		resolved = target
+	}
+	dirPath := filepath.Dir(resolved)
+	dir, err := os.Open(dirPath)
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	if err := syscall.Flock(int(dir.Fd()), syscall.LOCK_EX); err != nil {
+		return nil, err
+	}
+	cur, err := LoadNamedUsers(resolved)
+	if err != nil {
+		return nil, err
+	}
+	updated, changed, err := fn(cur)
+	if err != nil {
+		return nil, err
+	}
+	if !changed {
+		return cur, nil
+	}
+	if err := writeNamedUsersLocked(resolved, updated, dir); err != nil {
+		return nil, err
+	}
+	return updated, nil
+}
+
 // SaveNamedUsers atomically writes users to path using an exclusive advisory
 // lock on the parent directory, preserving existing file permissions and
 // ownership when possible.

@@ -135,7 +135,7 @@ func escapeDesktopExecArg(arg string) string {
 	needsQuote := arg == ""
 	for _, r := range arg {
 		switch r {
-		case ' ', '\t', '\n', '"', '\'', '\\', '>', '<', '~', '|', '&', ';', '$', '*', '?', '#', '(', ')', '`':
+		case ' ', '\t', '\n', '\r', '"', '\'', '\\', '>', '<', '~', '|', '&', ';', '$', '*', '?', '#', '(', ')', '`':
 			needsQuote = true
 		}
 	}

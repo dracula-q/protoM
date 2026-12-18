@@ -70,6 +70,8 @@ type linuxTrayBackend struct {
 	ctx       context.Context
 	cancel    context.CancelFunc
 	wg        sync.WaitGroup
+	mu        sync.Mutex
+	closed    bool
 	closeOnce sync.Once
 	closeErr  error
 }
@@ -230,7 +232,14 @@ func (b *linuxTrayBackend) watchStatusNotifierWatcher() {
 }
 
 func (b *linuxTrayBackend) update(state TrayState) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return
+	}
 	rev := b.menu.updateState(state)
+	// IconPixmap and ToolTip use EmitFalse so SetMust cannot panic if D-Bus
+	// disconnects; we emit the SNI change signals below and ignore errors.
 	b.sniProps.SetMust(sniInterface, "IconPixmap", makeSNIPixmaps(state.Status))
 	b.sniProps.SetMust(sniInterface, "ToolTip", makeSNIToolTip(b.cfg.Title, state))
 	_ = b.conn.Emit(sniObjectPath, sniInterface+".NewIcon")
@@ -243,6 +252,9 @@ func (b *linuxTrayBackend) close() error {
 	b.closeOnce.Do(func() {
 		b.cancel()
 		b.wg.Wait()
+		b.mu.Lock()
+		b.closed = true
+		defer b.mu.Unlock()
 		_ = b.conn.Export(nil, sniObjectPath, sniInterface)
 		_ = b.conn.Export(nil, sniObjectPath, "org.freedesktop.DBus.Properties")
 		_ = b.conn.Export(nil, sniObjectPath, "org.freedesktop.DBus.Introspectable")
@@ -282,13 +294,13 @@ func buildSNIPropSpec(cfg TrayConfig, state TrayState) map[string]map[string]*pr
 			"Status":              {Value: "Active", Writable: false, Emit: prop.EmitTrue},
 			"WindowId":            {Value: int32(0), Writable: false, Emit: prop.EmitTrue},
 			"IconName":            {Value: "", Writable: false, Emit: prop.EmitTrue},
-			"IconPixmap":          {Value: makeSNIPixmaps(state.Status), Writable: false, Emit: prop.EmitTrue},
+			"IconPixmap":          {Value: makeSNIPixmaps(state.Status), Writable: false, Emit: prop.EmitFalse},
 			"OverlayIconName":     {Value: "", Writable: false, Emit: prop.EmitTrue},
 			"OverlayIconPixmap":   {Value: []sniPixmap{}, Writable: false, Emit: prop.EmitTrue},
 			"AttentionIconName":   {Value: "", Writable: false, Emit: prop.EmitTrue},
 			"AttentionIconPixmap": {Value: []sniPixmap{}, Writable: false, Emit: prop.EmitTrue},
 			"AttentionMovieName":  {Value: "", Writable: false, Emit: prop.EmitTrue},
-			"ToolTip":             {Value: makeSNIToolTip(cfg.Title, state), Writable: false, Emit: prop.EmitTrue},
+			"ToolTip":             {Value: makeSNIToolTip(cfg.Title, state), Writable: false, Emit: prop.EmitFalse},
 			"ItemIsMenu":          {Value: false, Writable: false, Emit: prop.EmitTrue},
 			"Menu":                {Value: dbusMenuObjectPath, Writable: false, Emit: prop.EmitTrue},
 		},

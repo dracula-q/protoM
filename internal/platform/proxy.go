@@ -542,6 +542,14 @@ func (m *ProxyManager) Restore() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if m.lock == nil {
+		lk, err := acquireFileLock(m.LockPath())
+		if err != nil {
+			return err
+		}
+		m.lock = lk
+	}
+
 	j := m.journal
 	if j == nil {
 		var err error
@@ -555,16 +563,10 @@ func (m *ProxyManager) Restore() error {
 				}
 				return nil
 			}
+			_ = m.lock.Close()
+			m.lock = nil
 			return err
 		}
-	}
-
-	if m.lock == nil {
-		lk, err := acquireFileLock(m.LockPath())
-		if err != nil {
-			return err
-		}
-		m.lock = lk
 	}
 
 	err := m.restoreFromJournalLocked(j)

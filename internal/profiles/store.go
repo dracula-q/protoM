@@ -140,17 +140,18 @@ func OpenStore(opts StoreOptions) (*Store, error) {
 	}
 
 	if !inMemOnly {
-		if err := os.MkdirAll(filepath.Join(dir, "blobs"), 0o700); err != nil {
-			return nil, fmt.Errorf("profiles: create store dir: %w", err)
-		}
-		unlock, err := s.lockShared()
-		if err != nil {
-			return nil, err
-		}
-		loadErr := s.loadIndexLocked()
-		unlock()
-		if loadErr != nil {
-			return nil, loadErr
+		if _, statErr := os.Stat(dir); statErr == nil {
+			unlock, err := s.lockShared()
+			if err != nil {
+				return nil, err
+			}
+			loadErr := s.loadIndexLocked()
+			unlock()
+			if loadErr != nil {
+				return nil, loadErr
+			}
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return nil, fmt.Errorf("profiles: stat store dir: %w", statErr)
 		}
 	}
 	return s, nil
@@ -789,8 +790,26 @@ func (s *Store) loadIndexLocked() error {
 	if idx.SchemaVersion != SchemaVersion {
 		return fmt.Errorf("%w: got %d, want %d", ErrSchemaUnsupported, idx.SchemaVersion, SchemaVersion)
 	}
+	for _, p := range idx.Profiles {
+		if err := validateBlobFile(p.BlobFile); err != nil {
+			return fmt.Errorf("profiles: invalid index entry %q: %w", p.ID, err)
+		}
+	}
 	s.index = idx
 	s.lastIndexRaw = raw
+	return nil
+}
+
+func validateBlobFile(name string) error {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) || filepath.Base(name) != name {
+		return errors.New("invalid blob filename")
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') {
+			return errors.New("invalid blob filename")
+		}
+	}
 	return nil
 }
 
@@ -828,17 +847,27 @@ func (s *Store) commitIndexLocked(next indexFile) ([]byte, error) {
 }
 
 func (s *Store) writeBlobLocked(blobFile string, data []byte) error {
+	if err := validateBlobFile(blobFile); err != nil {
+		return err
+	}
 	if s.inMemoryOnly {
 		cp := make([]byte, len(data))
 		copy(cp, data)
 		s.memBlobs[blobFile] = cp
 		return nil
 	}
-	path := filepath.Join(s.dir, "blobs", blobFile)
+	blobsDir := filepath.Join(s.dir, "blobs")
+	if err := os.MkdirAll(blobsDir, 0o700); err != nil {
+		return fmt.Errorf("profiles: create blobs dir: %w", err)
+	}
+	path := filepath.Join(blobsDir, blobFile)
 	return writeFileAtomic(path, data, 0o600)
 }
 
 func (s *Store) readBlobLocked(blobFile string) ([]byte, error) {
+	if err := validateBlobFile(blobFile); err != nil {
+		return nil, err
+	}
 	if s.inMemoryOnly {
 		b, ok := s.memBlobs[blobFile]
 		if !ok {
@@ -852,7 +881,7 @@ func (s *Store) readBlobLocked(blobFile string) ([]byte, error) {
 }
 
 func (s *Store) removeBlobLocked(blobFile string) {
-	if blobFile == "" {
+	if blobFile == "" || validateBlobFile(blobFile) != nil {
 		return
 	}
 	if s.inMemoryOnly {

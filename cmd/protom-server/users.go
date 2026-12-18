@@ -91,10 +91,12 @@ func replaceUsers(path string, entries []config.UserEntry, dir *os.File) error {
 	defer os.Remove(tmp.Name())
 	defer tmp.Close()
 
-	// An administrator may edit a file owned by the service account.
-	owner := info.Sys().(*syscall.Stat_t)
-	if err := tmp.Chown(int(owner.Uid), int(owner.Gid)); err != nil {
-		return err
+	// An administrator may edit a file owned by the service account. Preserve
+	// ownership when running as root; best-effort for non-root group admins.
+	if owner, ok := info.Sys().(*syscall.Stat_t); ok {
+		if err := tmp.Chown(int(owner.Uid), int(owner.Gid)); err != nil && os.Geteuid() == 0 {
+			return err
+		}
 	}
 	if err := tmp.Chmod(info.Mode().Perm()); err != nil {
 		return err

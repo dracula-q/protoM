@@ -91,6 +91,7 @@ class ClientStateController(
 
     // Private write-only secret buffer; NEVER exposed in ClientUiState.
     private var importBuffer: ByteArray? = null
+    private var importGeneration: Long = 0L
     private var lastObservedSessionId: Long = 0L
     private var toastJob: Job? = null
     private var diagnoseJob: Job? = null
@@ -795,6 +796,9 @@ class ClientStateController(
      * Raw bytes are NEVER copied into ClientUiState.
      */
     fun stageImportBytes(raw: ByteArray, fromClipboard: Boolean) {
+        if (_state.value.importState.importing) return
+        importGeneration++
+        val myGen = importGeneration
         clearImportBufferOnly()
         if (raw.isEmpty()) {
             _state.update { it.copy(importState = ImportUiState()) }
@@ -815,59 +819,70 @@ class ClientStateController(
             )
         }
 
+        val validateCopy = copy.copyOf()
         scope.launch {
-            val strict = withContext(ioDispatcher) {
-                runCatching { gateway.validateProfile(copy, allowExternal = false) }
-                    .getOrElse { ValidationResultUi(valid = false, code = "invalid_config", message = Formatters.sanitizeText(it.message)) }
-            }
-            if (strict.code == "external_listen") {
-                val relaxed = withContext(ioDispatcher) {
-                    runCatching { gateway.validateProfile(copy, allowExternal = true) }.getOrNull()
+            try {
+                val strict = withContext(ioDispatcher) {
+                    runCatching { gateway.validateProfile(validateCopy, allowExternal = false) }
+                        .getOrElse { ValidationResultUi(valid = false, code = "invalid_config", message = Formatters.sanitizeText(it.message)) }
                 }
-                val listenAddr = relaxed?.socks5?.ifEmpty { relaxed.http } ?: ""
-                val noAuth = relaxed != null && !relaxed.hasAuth
-                _state.update { cur ->
-                    if (!cur.importState.hasBuffer) return@update cur
-                    cur.copy(
-                        importState = cur.importState.copy(
-                            validation = strict,
-                            requiresExternalAck = relaxed?.valid == true,
-                            externalListenAddress = listenAddr,
-                            externalWithoutAuth = noAuth,
-                            externalAckChecked = false,
+                if (myGen != importGeneration) return@launch
+                if (strict.code == "external_listen") {
+                    val relaxed = withContext(ioDispatcher) {
+                        runCatching { gateway.validateProfile(validateCopy, allowExternal = true) }.getOrNull()
+                    }
+                    if (myGen != importGeneration) return@launch
+                    val listenAddr = relaxed?.socks5?.ifEmpty { relaxed.http } ?: ""
+                    val noAuth = relaxed != null && !relaxed.hasAuth
+                    _state.update { cur ->
+                        if (!cur.importState.hasBuffer || myGen != importGeneration) return@update cur
+                        cur.copy(
+                            importState = cur.importState.copy(
+                                validation = strict,
+                                requiresExternalAck = relaxed?.valid == true,
+                                externalListenAddress = listenAddr,
+                                externalWithoutAuth = noAuth,
+                                externalAckChecked = false,
+                            )
                         )
-                    )
-                }
-            } else {
-                _state.update { cur ->
-                    if (!cur.importState.hasBuffer) return@update cur
-                    cur.copy(
-                        importState = cur.importState.copy(
-                            validation = strict,
-                            requiresExternalAck = false,
-                            externalListenAddress = "",
-                            externalWithoutAuth = false,
-                            externalAckChecked = false,
+                    }
+                } else {
+                    _state.update { cur ->
+                        if (!cur.importState.hasBuffer || myGen != importGeneration) return@update cur
+                        cur.copy(
+                            importState = cur.importState.copy(
+                                validation = strict,
+                                requiresExternalAck = false,
+                                externalListenAddress = "",
+                                externalWithoutAuth = false,
+                                externalAckChecked = false,
+                            )
                         )
-                    )
+                    }
                 }
+            } finally {
+                Arrays.fill(validateCopy, 0.toByte())
             }
         }
     }
 
     fun setExternalAckChecked(checked: Boolean) {
+        if (_state.value.importState.importing) return
         _state.update { cur ->
             cur.copy(importState = cur.importState.copy(externalAckChecked = checked))
         }
     }
 
     fun confirmMemoryOnlyImport() {
+        if (_state.value.importState.importing) return
         _state.update { cur ->
             cur.copy(importState = cur.importState.copy(pendingMemoryOnlyConfirm = false))
         }
     }
 
     fun clearImport() {
+        if (_state.value.importState.importing) return
+        importGeneration++
         clearImportBufferOnly()
         _state.update { it.copy(importState = ImportUiState()) }
     }
@@ -875,18 +890,24 @@ class ClientStateController(
     fun commitImport() {
         val buf = importBuffer ?: return
         val impState = _state.value.importState
-        if (!impState.canImport || impState.pendingMemoryOnlyConfirm) return
+        if (impState.importing || !impState.canImport || impState.pendingMemoryOnlyConfirm) return
         val allowExternal = impState.requiresExternalAck && impState.externalAckChecked
         val wasClipboard = impState.fromClipboard
+        val commitCopy = buf.copyOf()
 
         _state.update { it.copy(importState = it.importState.copy(importing = true)) }
 
         scope.launch {
-            val result = withContext(ioDispatcher) {
-                runCatching { gateway.importProfile("", buf, allowExternal) }
-                    .getOrElse { ImportCallResult(ok = false, error = Formatters.sanitizeText(it.message)) }
+            val result = try {
+                withContext(ioDispatcher) {
+                    runCatching { gateway.importProfile("", commitCopy, allowExternal) }
+                        .getOrElse { ImportCallResult(ok = false, error = Formatters.sanitizeText(it.message)) }
+                }
+            } finally {
+                Arrays.fill(commitCopy, 0.toByte())
             }
             if (result.ok && result.profile != null) {
+                importGeneration++
                 clearImportBufferOnly()
                 if (wasClipboard) {
                     onClearClipboard()

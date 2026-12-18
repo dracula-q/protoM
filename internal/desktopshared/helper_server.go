@@ -134,6 +134,7 @@ type tunHelperState struct {
 	dataPipe          *platform.TunDataPipeServer
 	dataPipeCancel    context.CancelFunc
 	closing           chan struct{}
+	updating          chan struct{}
 	killSwitchEnabled bool
 	bypassIPs         []netip.Addr
 	bypassEndpoints   []platform.BypassEndpoint
@@ -225,12 +226,20 @@ func parseHelperBypassCIDR(raw string) (netip.Prefix, error) {
 		if err != nil {
 			return netip.Prefix{}, err
 		}
-		addr := pfx.Addr().Unmap()
+		addr := pfx.Addr()
 		bits := pfx.Bits()
-		if pfx.Addr().Is4In6() && bits >= 96 {
+		if addr.Is4In6() {
+			if bits < 96 {
+				return netip.Prefix{}, fmt.Errorf("IPv4-mapped IPv6 CIDR %q must have prefix length >= 96", raw)
+			}
+			addr = addr.Unmap()
 			bits -= 96
 		}
-		return netip.PrefixFrom(addr, bits).Masked(), nil
+		out := netip.PrefixFrom(addr, bits).Masked()
+		if !out.IsValid() {
+			return netip.Prefix{}, fmt.Errorf("invalid CIDR %q", raw)
+		}
+		return out, nil
 	}
 	trimmed = strings.TrimSuffix(strings.TrimPrefix(trimmed, "["), "]")
 	ip, err := netip.ParseAddr(trimmed)
@@ -241,9 +250,47 @@ func parseHelperBypassCIDR(raw string) (netip.Prefix, error) {
 	return netip.PrefixFrom(ip, ip.BitLen()), nil
 }
 
+func parseHelperBypassIPs(raw []string) ([]netip.Addr, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	ips := make([]netip.Addr, 0, len(raw))
+	for _, s := range raw {
+		ip, err := netip.ParseAddr(strings.TrimSpace(s))
+		if err != nil {
+			return nil, fmt.Errorf("invalid bypass_ips entry %q", profiles.SanitizeText(s))
+		}
+		ips = append(ips, ip.Unmap())
+	}
+	return ips, nil
+}
+
+func parseHelperBypassEndpoints(raw []platform.BypassEndpoint) ([]platform.BypassEndpoint, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	out := make([]platform.BypassEndpoint, 0, len(raw))
+	for _, ep := range raw {
+		if !ep.IP.IsValid() {
+			return nil, fmt.Errorf("invalid bypass_endpoints IP")
+		}
+		ep.IP = ep.IP.Unmap()
+		proto := strings.ToLower(strings.TrimSpace(ep.Proto))
+		if proto != "" && proto != "tcp" && proto != "udp" {
+			return nil, fmt.Errorf("invalid bypass_endpoints proto %q", profiles.SanitizeText(ep.Proto))
+		}
+		ep.Proto = proto
+		out = append(out, ep)
+	}
+	return out, nil
+}
+
 func (h *tunHelperState) waitClosingLocked() {
-	for h.closing != nil {
+	for h.closing != nil || h.updating != nil {
 		ch := h.closing
+		if ch == nil {
+			ch = h.updating
+		}
 		h.mu.Unlock()
 		<-ch
 		h.mu.Lock()
@@ -304,32 +351,26 @@ func (h *tunHelperState) tunUp(rawParams json.RawMessage) (any, error) {
 	if p.RouteDefault != nil {
 		cfg.RouteDefault = *p.RouteDefault
 	}
-	if dllPath, rerr := platform.ResolveWintunDLLPath(p.WintunDLLDir); rerr == nil {
+	// Security: never allow an untrusted IPC client to specify a DLL path or
+	// digest for the privileged helper to LoadLibrary. Resolve wintun.dll
+	// strictly from the helper's own protected installation directory.
+	if strings.TrimSpace(p.WintunDLLDir) != "" || strings.TrimSpace(p.WintunSHA256) != "" {
+		return nil, errors.New("helper refuses client-supplied wintun_dll_dir or wintun_sha256")
+	}
+	if dllPath, rerr := platform.ResolveWintunDLLPath(""); rerr == nil {
 		cfg.WintunDLLDir = dllPath
-	} else {
-		cfg.WintunDLLDir = strings.TrimSpace(p.WintunDLLDir)
 	}
-	cfg.WintunSHA256 = strings.TrimSpace(p.WintunSHA256)
 
-	for _, s := range p.BypassIPs {
-		ip, err := netip.ParseAddr(strings.TrimSpace(s))
-		if err != nil {
-			return nil, fmt.Errorf("invalid bypass_ips entry %q", profiles.SanitizeText(s))
-		}
-		cfg.BypassIPs = append(cfg.BypassIPs, ip.Unmap())
+	bypassIPs, err := parseHelperBypassIPs(p.BypassIPs)
+	if err != nil {
+		return nil, err
 	}
-	for _, ep := range p.BypassEndpoints {
-		if !ep.IP.IsValid() {
-			return nil, fmt.Errorf("invalid bypass_endpoints IP")
-		}
-		ep.IP = ep.IP.Unmap()
-		proto := strings.ToLower(strings.TrimSpace(ep.Proto))
-		if proto != "" && proto != "tcp" && proto != "udp" {
-			return nil, fmt.Errorf("invalid bypass_endpoints proto %q", profiles.SanitizeText(ep.Proto))
-		}
-		ep.Proto = proto
-		cfg.BypassEndpoints = append(cfg.BypassEndpoints, ep)
+	cfg.BypassIPs = bypassIPs
+	endpoints, err := parseHelperBypassEndpoints(p.BypassEndpoints)
+	if err != nil {
+		return nil, err
 	}
+	cfg.BypassEndpoints = endpoints
 	for _, s := range p.BypassCIDRs {
 		if strings.TrimSpace(s) == "" {
 			continue
@@ -769,43 +810,48 @@ func (h *tunHelperState) tunUpdateBypass(rawParams json.RawMessage) (any, error)
 		}
 	}
 
-	ips := make([]netip.Addr, 0, len(p.BypassIPs))
-	for _, s := range p.BypassIPs {
-		ip, err := netip.ParseAddr(strings.TrimSpace(s))
-		if err != nil {
-			return nil, fmt.Errorf("invalid bypass_ips entry %q", profiles.SanitizeText(s))
-		}
-		ips = append(ips, ip.Unmap())
+	ips, err := parseHelperBypassIPs(p.BypassIPs)
+	if err != nil {
+		return nil, err
 	}
-	endpoints := make([]platform.BypassEndpoint, 0, len(p.BypassEndpoints))
-	for _, ep := range p.BypassEndpoints {
-		if !ep.IP.IsValid() {
-			return nil, fmt.Errorf("invalid bypass_endpoints IP")
-		}
-		ep.IP = ep.IP.Unmap()
-		endpoints = append(endpoints, ep)
+	endpoints, err := parseHelperBypassEndpoints(p.BypassEndpoints)
+	if err != nil {
+		return nil, err
 	}
 
 	h.mu.Lock()
+	h.waitClosingLocked()
+	if h.closingServer {
+		h.mu.Unlock()
+		return nil, errors.New("TUN helper is shutting down")
+	}
 	dev := h.dev
+	if dev == nil {
+		h.mu.Unlock()
+		return nil, errors.New("helper TUN device is not active")
+	}
+	updDone := make(chan struct{})
+	h.updating = updDone
 	ks := h.killSwitch
-	tunName := ""
+	tunName := dev.Name()
 	bypassCIDRs := slices.Clone(h.bypassCIDRs)
 	allowDirect := h.cfg.AllowDirectBypass
-	if dev != nil {
-		tunName = dev.Name()
-		h.bypassIPs = slices.Clone(ips)
-		if len(endpoints) > 0 {
-			h.bypassEndpoints = slices.Clone(endpoints)
-		}
-		h.saveHostCacheLocked(p.HostIPs)
+	h.bypassIPs = slices.Clone(ips)
+	if len(endpoints) > 0 {
+		h.bypassEndpoints = slices.Clone(endpoints)
 	}
+	h.saveHostCacheLocked(p.HostIPs)
 	curEndpoints := slices.Clone(h.bypassEndpoints)
 	h.mu.Unlock()
 
-	if dev == nil {
-		return nil, errors.New("helper TUN device is not active")
-	}
+	defer func() {
+		h.mu.Lock()
+		if h.updating == updDone {
+			h.updating = nil
+		}
+		h.mu.Unlock()
+		close(updDone)
+	}()
 	if updEp, ok := dev.(interface {
 		UpdateBypassEndpoints([]netip.Addr, []platform.BypassEndpoint) error
 	}); ok && len(curEndpoints) > 0 {
@@ -909,22 +955,14 @@ func (h *tunHelperState) tunKillSwitch(rawParams json.RawMessage) (any, error) {
 		return nil, errors.New("unexpected trailing JSON in tun.kill_switch parameters")
 	}
 
-	ips := make([]netip.Addr, 0, len(p.BypassIPs))
-	for _, s := range p.BypassIPs {
-		ip, err := netip.ParseAddr(strings.TrimSpace(s))
-		if err != nil {
-			return nil, fmt.Errorf("invalid bypass_ips entry %q", profiles.SanitizeText(s))
-		}
-		ips = append(ips, ip.Unmap())
+	ips, err := parseHelperBypassIPs(p.BypassIPs)
+	if err != nil {
+		return nil, err
 	}
 
-	endpoints := make([]platform.BypassEndpoint, 0, len(p.BypassEndpoints))
-	for _, ep := range p.BypassEndpoints {
-		if !ep.IP.IsValid() {
-			return nil, fmt.Errorf("invalid bypass_endpoints IP")
-		}
-		ep.IP = ep.IP.Unmap()
-		endpoints = append(endpoints, ep)
+	endpoints, err := parseHelperBypassEndpoints(p.BypassEndpoints)
+	if err != nil {
+		return nil, err
 	}
 
 	h.mu.Lock()
@@ -937,6 +975,9 @@ func (h *tunHelperState) tunKillSwitch(rawParams json.RawMessage) (any, error) {
 
 	switch strings.ToLower(strings.TrimSpace(p.Action)) {
 	case "engage":
+		if h.closingServer {
+			return nil, errors.New("TUN helper is shutting down")
+		}
 		if len(endpoints) == 0 {
 			endpoints = slices.Clone(h.bypassEndpoints)
 		}
@@ -955,7 +996,13 @@ func (h *tunHelperState) tunKillSwitch(rawParams json.RawMessage) (any, error) {
 			return nil, err
 		}
 	case "update_bypass":
-		if err := ks.UpdateBypassIPs(ips); err != nil {
+		if updEp, ok := ks.(interface {
+			UpdateBypassEndpoints([]netip.Addr, []platform.BypassEndpoint, string, []netip.Prefix, string) error
+		}); ok && len(endpoints) > 0 {
+			if err := updEp.UpdateBypassEndpoints(ips, endpoints, "", nil, ""); err != nil {
+				return nil, err
+			}
+		} else if err := ks.UpdateBypassIPs(ips); err != nil {
 			return nil, err
 		}
 		if ks.Active() {

@@ -321,8 +321,11 @@ func parseJSONProfileEntry(raw json.RawMessage) (ParsedProfile, error) {
 
 	// If wrapped config omitted socks5, supply default so ImportRaw validates cleanly.
 	if rawCfg, ok := obj["config"]; ok {
+		if len(cfgBytes) == 0 || cfgBytes[0] != '{' {
+			return ParsedProfile{}, errors.New("config field must be a JSON object")
+		}
 		var cfgMap map[string]json.RawMessage
-		if err := json.Unmarshal(rawCfg, &cfgMap); err == nil {
+		if err := json.Unmarshal(rawCfg, &cfgMap); err == nil && cfgMap != nil {
 			if _, hasSOCKS := cfgMap["socks5"]; !hasSOCKS {
 				defaultSOCKS, _ := json.Marshal(profiles.DefaultSOCKS5Listen)
 				cfgMap["socks5"] = defaultSOCKS

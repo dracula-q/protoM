@@ -128,6 +128,7 @@ func Dial(cfg ClientConfig) (*Assoc, error) {
 	a := &Assoc{cfg: cfg, t: newTable(), sizeReplies: make(chan sizeReply, 4), gotPong: make(chan struct{}), pongs: make(chan struct{}, 1), ctx: ctx, cancel: cancel, done: make(chan struct{}), lost: make(chan struct{})}
 	if cfg.Host == "" {
 		if err := a.useTunnel(); err != nil {
+			cancel()
 			return nil, err
 		}
 		return a, nil
@@ -167,6 +168,8 @@ func Dial(cfg ClientConfig) (*Assoc, error) {
 	if !a.probe() {
 		a.closeSockets()
 		if err := a.useTunnel(); err != nil {
+			cancel()
+			a.wg.Wait()
 			return nil, err
 		}
 		return a, nil
@@ -320,6 +323,7 @@ func (a *Assoc) maintain() {
 		defer t.Stop()
 		check = t.C
 	}
+	hopFailures := 0
 	for {
 		select {
 		case <-a.done:
@@ -332,8 +336,18 @@ func (a *Assoc) maintain() {
 		case <-hop.C:
 			old := a.sock.Load()
 			if err := a.newSocket(); err != nil {
-				return
+				if errors.Is(err, ErrClosed) {
+					return
+				}
+				hopFailures++
+				if hopFailures >= 3 {
+					a.loseUDP()
+					return
+				}
+				hop.Reset(next())
+				continue
 			}
+			hopFailures = 0
 			a.pickPort()
 			// Say something at once: the server learns the new port from
 			// the next authenticated packet, and replies follow it.
@@ -523,11 +537,26 @@ func (a *Assoc) Ping(n int, wait time.Duration) (answered int, rtt time.Duration
 		if err := a.write(a.send.seal(typePing, nil)); err != nil {
 			return answered, 0, err
 		}
+		timer := time.NewTimer(wait)
 		select {
 		case <-a.pongs:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
 			answered++
 			total += time.Since(start)
-		case <-time.After(wait):
+		case <-a.done:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			return answered, 0, ErrClosed
+		case <-timer.C:
 		}
 	}
 	if answered > 0 {

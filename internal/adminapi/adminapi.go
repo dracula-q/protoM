@@ -14,9 +14,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"slices"
 	"strconv"
@@ -121,6 +123,11 @@ func ValidateStaticConfig(cfg Config) error {
 		if !IsLoopbackAddr(cfg.AdminListen) && cfg.TLSCert == "" {
 			return errors.New("adminapi: refusing to listen on non-loopback address without TLS (set admin_tls_cert and admin_tls_key, or bind to 127.0.0.1)")
 		}
+		if cfg.TLSCert != "" {
+			if _, err := buildTLSConfig(cfg.TLSCert, cfg.TLSKey, cfg.TLSClientCA); err != nil {
+				return err
+			}
+		}
 	}
 	if cfg.SubPublicAddr != "" {
 		if _, _, _, err := config.LinkAddress(cfg.SubPublicAddr, cfg.ServerListen); err != nil {
@@ -177,8 +184,9 @@ func AccountsFromUsers(users []config.NamedUser) []transport.UserAccount {
 	return out
 }
 
-// ReloadFromDisk reloads users from cfg.UsersFile (e.g. on SIGHUP) and updates
-// the service's in-memory user list.
+// ReloadFromDisk reloads users from cfg.UsersFile (e.g. on SIGHUP), updates
+// the service's in-memory user list, and applies them to the live backend
+// while holding s.mu so concurrent Admin API mutations cannot be overwritten.
 func (s *Service) ReloadFromDisk() ([]transport.UserAccount, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -186,19 +194,28 @@ func (s *Service) ReloadFromDisk() ([]transport.UserAccount, error) {
 	if err != nil {
 		return nil, err
 	}
+	accounts := AccountsFromUsers(users)
 	s.users = users
-	return AccountsFromUsers(users), nil
+	s.cfg.Backend.ReplaceAccounts(accounts)
+	return accounts, nil
 }
 
 // FlushTraffic persists live upload/download counters to cfg.UsersFile if any
-// user's traffic increased since the last save.
+// user's traffic increased since the last save. Uses locked read-modify-write
+// so external CLI edits are preserved and failed writes are retried later.
 func (s *Service) FlushTraffic() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.mergeLiveTrafficLocked() {
-		return nil
+	snap := s.cfg.Backend.MetricsSnapshot()
+	saved, err := config.UpdateNamedUsers(s.cfg.UsersFile, func(disk []config.NamedUser) ([]config.NamedUser, bool, error) {
+		merged, changed := mergeLiveTraffic(disk, snap)
+		return merged, changed, nil
+	})
+	if err != nil {
+		return err
 	}
-	return config.SaveNamedUsers(s.cfg.UsersFile, s.users)
+	s.users = saved
+	return nil
 }
 
 // AdminHandler returns the HTTP handler for the Admin API (and /sub/{token}
@@ -257,6 +274,9 @@ func (s *Service) Start() error {
 	}
 
 	if s.cfg.SubListen != "" {
+		if !IsLoopbackAddr(s.cfg.SubListen) {
+			log.Printf("WARNING: sub_listen (%s) serves subscription links containing PSKs over plaintext HTTP on a non-loopback address; put it behind a TLS reverse proxy or bind to 127.0.0.1", s.cfg.SubListen)
+		}
 		ln, err := net.Listen("tcp", s.cfg.SubListen)
 		if err != nil {
 			if s.adminSrv != nil {
@@ -406,6 +426,17 @@ func decodeBody(w http.ResponseWriter, r *http.Request, dst any) error {
 	return nil
 }
 
+func parseAdminUserSegment(raw string) (string, bool) {
+	if raw == "" || strings.Contains(raw, "/") {
+		return "", false
+	}
+	name, err := url.PathUnescape(raw)
+	if err != nil || name == "" {
+		return "", false
+	}
+	return name, true
+}
+
 func (s *Service) routeAdmin(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
 	switch {
@@ -427,10 +458,10 @@ func (s *Service) routeAdmin(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 		}
 	case strings.HasPrefix(path, "/api/v1/users/"):
-		rest := strings.TrimPrefix(path, "/api/v1/users/")
-		if strings.HasSuffix(rest, "/rotate-sub") {
-			name := strings.TrimSuffix(rest, "/rotate-sub")
-			if name == "" || strings.Contains(name, "/") {
+		rawRest := strings.TrimPrefix(r.URL.EscapedPath(), "/api/v1/users/")
+		if strings.HasSuffix(rawRest, "/rotate-sub") {
+			name, ok := parseAdminUserSegment(strings.TrimSuffix(rawRest, "/rotate-sub"))
+			if !ok {
 				http.NotFound(w, r)
 				return
 			}
@@ -442,15 +473,16 @@ func (s *Service) routeAdmin(w http.ResponseWriter, r *http.Request) {
 			s.handleRotateSub(w, r, name)
 			return
 		}
-		if rest == "" || strings.Contains(rest, "/") {
+		name, ok := parseAdminUserSegment(rawRest)
+		if !ok {
 			http.NotFound(w, r)
 			return
 		}
 		switch r.Method {
 		case http.MethodPatch:
-			s.handlePatchUser(w, r, rest)
+			s.handlePatchUser(w, r, name)
 		case http.MethodDelete:
-			s.handleDeleteUser(w, r, rest)
+			s.handleDeleteUser(w, r, name)
 		default:
 			w.Header().Set("Allow", "PATCH, DELETE")
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
@@ -597,29 +629,44 @@ func (s *Service) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	_, _ = rand.Read(keys.PSK[:])
-	subTok, err := s.generateUniqueSubTokenLocked()
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to generate subscription token"})
-		return
-	}
-
+	snap := s.cfg.Backend.MetricsSnapshot()
+	var newUser config.NamedUser
 	disabled := req.Enabled != nil && !*req.Enabled
-	newUser := config.NamedUser{
-		Name:       req.Name,
-		Keys:       keys,
-		Disabled:   disabled,
-		QuotaBytes: req.QuotaBytes,
-		ExpireUnix: req.ExpireUnix,
-		SubToken:   subTok,
-	}
-
-	s.mergeLiveTrafficLocked()
-	updated := append(slices.Clone(s.users), newUser)
-	if err := config.SaveNamedUsers(s.cfg.UsersFile, updated); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to persist users file"})
+	saved, err := config.UpdateNamedUsers(s.cfg.UsersFile, func(disk []config.NamedUser) ([]config.NamedUser, bool, error) {
+		if slices.ContainsFunc(disk, func(u config.NamedUser) bool { return u.Name == req.Name }) {
+			return nil, false, errUserExists
+		}
+		if slices.ContainsFunc(disk, func(u config.NamedUser) bool { return u.Keys.ID == keys.ID }) {
+			return nil, false, errDupUserID
+		}
+		tok, terr := generateUniqueSubToken(disk)
+		if terr != nil {
+			return nil, false, terr
+		}
+		merged, _ := mergeLiveTraffic(disk, snap)
+		newUser = config.NamedUser{
+			Name:       req.Name,
+			Keys:       keys,
+			Disabled:   disabled,
+			QuotaBytes: req.QuotaBytes,
+			ExpireUnix: req.ExpireUnix,
+			SubToken:   tok,
+		}
+		return append(merged, newUser), true, nil
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, errUserExists):
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "user already exists"})
+		case errors.Is(err, errDupUserID):
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "duplicate user id generated, retry"})
+		default:
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to persist users file"})
+		}
 		return
 	}
-	s.users = updated
+	subTok := newUser.SubToken
+	s.users = saved
 	s.cfg.Backend.ReplaceAccounts(AccountsFromUsers(s.users))
 
 	linkStr := ""
@@ -666,35 +713,40 @@ func (s *Service) handlePatchUser(w http.ResponseWriter, r *http.Request, name s
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	idx := slices.IndexFunc(s.users, func(u config.NamedUser) bool { return u.Name == name })
-	if idx < 0 {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "user not found"})
-		return
-	}
-
-	s.mergeLiveTrafficLocked()
-	updated := slices.Clone(s.users)
-	u := updated[idx]
-	if req.Enabled != nil {
-		u.Disabled = !*req.Enabled
-	}
-	if req.QuotaBytes != nil {
-		u.QuotaBytes = *req.QuotaBytes
-	}
-	if req.ExpireUnix != nil {
-		u.ExpireUnix = *req.ExpireUnix
-	}
-	if req.ResetTraffic {
-		u.UploadBytes = 0
-		u.DownloadBytes = 0
-	}
-	updated[idx] = u
-
-	if err := config.SaveNamedUsers(s.cfg.UsersFile, updated); err != nil {
+	snapBefore := s.cfg.Backend.MetricsSnapshot()
+	var u config.NamedUser
+	saved, err := config.UpdateNamedUsers(s.cfg.UsersFile, func(disk []config.NamedUser) ([]config.NamedUser, bool, error) {
+		idx := slices.IndexFunc(disk, func(cur config.NamedUser) bool { return cur.Name == name })
+		if idx < 0 {
+			return nil, false, errUserNotFound
+		}
+		updated, _ := mergeLiveTraffic(disk, snapBefore)
+		u = updated[idx]
+		if req.Enabled != nil {
+			u.Disabled = !*req.Enabled
+		}
+		if req.QuotaBytes != nil {
+			u.QuotaBytes = *req.QuotaBytes
+		}
+		if req.ExpireUnix != nil {
+			u.ExpireUnix = *req.ExpireUnix
+		}
+		if req.ResetTraffic {
+			u.UploadBytes = 0
+			u.DownloadBytes = 0
+		}
+		updated[idx] = u
+		return updated, true, nil
+	})
+	if err != nil {
+		if errors.Is(err, errUserNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "user not found"})
+			return
+		}
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to persist users file"})
 		return
 	}
-	s.users = updated
+	s.users = saved
 	if req.ResetTraffic {
 		s.cfg.Backend.ResetUserTraffic(u.Keys.ID)
 	}
@@ -718,19 +770,27 @@ func (s *Service) handleDeleteUser(w http.ResponseWriter, _ *http.Request, name 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	idx := slices.IndexFunc(s.users, func(u config.NamedUser) bool { return u.Name == name })
-	if idx < 0 {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "user not found"})
-		return
-	}
-	targetID := s.users[idx].Keys.ID
-	s.mergeLiveTrafficLocked()
-	updated := slices.Delete(slices.Clone(s.users), idx, idx+1)
-	if err := config.SaveNamedUsers(s.cfg.UsersFile, updated); err != nil {
+	snapBefore := s.cfg.Backend.MetricsSnapshot()
+	var targetID [8]byte
+	saved, err := config.UpdateNamedUsers(s.cfg.UsersFile, func(disk []config.NamedUser) ([]config.NamedUser, bool, error) {
+		idx := slices.IndexFunc(disk, func(u config.NamedUser) bool { return u.Name == name })
+		if idx < 0 {
+			return nil, false, errUserNotFound
+		}
+		targetID = disk[idx].Keys.ID
+		updated, _ := mergeLiveTraffic(disk, snapBefore)
+		updated = slices.Delete(updated, idx, idx+1)
+		return updated, true, nil
+	})
+	if err != nil {
+		if errors.Is(err, errUserNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "user not found"})
+			return
+		}
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to persist users file"})
 		return
 	}
-	s.users = updated
+	s.users = saved
 	s.cfg.Backend.ReplaceAccounts(AccountsFromUsers(s.users))
 	s.cfg.Backend.KickUserID(targetID)
 
@@ -741,25 +801,31 @@ func (s *Service) handleRotateSub(w http.ResponseWriter, _ *http.Request, name s
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	idx := slices.IndexFunc(s.users, func(u config.NamedUser) bool { return u.Name == name })
-	if idx < 0 {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "user not found"})
-		return
-	}
-	newTok, err := s.generateUniqueSubTokenLocked()
+	snapBefore := s.cfg.Backend.MetricsSnapshot()
+	var newTok string
+	saved, err := config.UpdateNamedUsers(s.cfg.UsersFile, func(disk []config.NamedUser) ([]config.NamedUser, bool, error) {
+		idx := slices.IndexFunc(disk, func(u config.NamedUser) bool { return u.Name == name })
+		if idx < 0 {
+			return nil, false, errUserNotFound
+		}
+		tok, terr := generateUniqueSubToken(disk)
+		if terr != nil {
+			return nil, false, terr
+		}
+		newTok = tok
+		updated, _ := mergeLiveTraffic(disk, snapBefore)
+		updated[idx].SubToken = newTok
+		return updated, true, nil
+	})
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to generate subscription token"})
-		return
-	}
-
-	s.mergeLiveTrafficLocked()
-	updated := slices.Clone(s.users)
-	updated[idx].SubToken = newTok
-	if err := config.SaveNamedUsers(s.cfg.UsersFile, updated); err != nil {
+		if errors.Is(err, errUserNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "user not found"})
+			return
+		}
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to persist users file"})
 		return
 	}
-	s.users = updated
+	s.users = saved
 	subPath := "/sub/" + newTok
 	writeJSON(w, http.StatusOK, map[string]string{
 		"name":             name,
@@ -896,23 +962,43 @@ func (s *Service) generateUniqueSubTokenLocked() (string, error) {
 	return "", errors.New("failed to generate unique sub_token")
 }
 
-// mergeLiveTrafficLocked copies live server counters into s.users and reports
-// whether any user's stored traffic changed. Caller holds s.mu.
-func (s *Service) mergeLiveTrafficLocked() bool {
-	snap := s.cfg.Backend.MetricsSnapshot()
+var (
+	errUserNotFound = errors.New("adminapi: user not found")
+	errUserExists   = errors.New("adminapi: user already exists")
+	errDupUserID    = errors.New("adminapi: duplicate user id")
+)
+
+func generateUniqueSubToken(users []config.NamedUser) (string, error) {
+	for range 8 {
+		var raw [24]byte
+		if _, err := rand.Read(raw[:]); err != nil {
+			return "", err
+		}
+		tok := hex.EncodeToString(raw[:])
+		if !slices.ContainsFunc(users, func(u config.NamedUser) bool { return u.SubToken == tok }) {
+			return tok, nil
+		}
+	}
+	return "", errors.New("failed to generate unique sub_token")
+}
+
+// mergeLiveTraffic returns a cloned user slice with live server counters merged
+// in, without mutating the input slice.
+func mergeLiveTraffic(users []config.NamedUser, snap transport.ServerMetricsSnapshot) ([]config.NamedUser, bool) {
 	liveByID := make(map[[8]byte]transport.UserMetricsSnapshot, len(snap.Users))
 	for _, lu := range snap.Users {
 		liveByID[lu.ID] = lu
 	}
+	out := slices.Clone(users)
 	changed := false
-	for i := range s.users {
-		if lu, ok := liveByID[s.users[i].Keys.ID]; ok {
-			if s.users[i].UploadBytes != lu.UploadBytes || s.users[i].DownloadBytes != lu.DownloadBytes {
-				s.users[i].UploadBytes = lu.UploadBytes
-				s.users[i].DownloadBytes = lu.DownloadBytes
+	for i := range out {
+		if lu, ok := liveByID[out[i].Keys.ID]; ok {
+			if out[i].UploadBytes != lu.UploadBytes || out[i].DownloadBytes != lu.DownloadBytes {
+				out[i].UploadBytes = lu.UploadBytes
+				out[i].DownloadBytes = lu.DownloadBytes
 				changed = true
 			}
 		}
 	}
-	return changed
+	return out, changed
 }

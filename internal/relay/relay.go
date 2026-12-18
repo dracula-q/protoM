@@ -8,6 +8,7 @@ package relay
 
 import (
 	"container/list"
+	"context"
 	"errors"
 	"net"
 	"net/netip"
@@ -61,6 +62,8 @@ type Relay struct {
 	udpConn   *net.UDPConn
 	udpTo     *net.UDPAddr
 	startedAt time.Time
+	ctx       context.Context
+	cancel    context.CancelFunc
 
 	mu       sync.Mutex
 	closed   bool
@@ -100,6 +103,8 @@ type tcpSession struct {
 	client     net.Conn
 	clientIP   netip.Addr
 	hasIP      bool
+	dialCtx    context.Context
+	dialCancel context.CancelFunc
 	upstream   atomic.Pointer[net.Conn]
 	el         *list.Element
 	lastActive atomic.Int64 // Unix nanoseconds
@@ -107,6 +112,9 @@ type tcpSession struct {
 }
 
 func (s *tcpSession) closeBoth() {
+	if s.dialCancel != nil {
+		s.dialCancel()
+	}
 	s.client.Close()
 	if u := s.upstream.Load(); u != nil {
 		(*u).Close()
@@ -146,10 +154,13 @@ func New(cfg Config) (*Relay, error) {
 	if err != nil {
 		return nil, err
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	r := &Relay{
 		cfg:         cfg,
 		ln:          ln,
 		startedAt:   time.Now(),
+		ctx:         ctx,
+		cancel:      cancel,
 		done:        make(chan struct{}),
 		sessions:    make(map[*tcpSession]struct{}),
 		perIP:       make(map[netip.Addr]int),
@@ -219,12 +230,18 @@ func (r *Relay) Stats() Stats {
 
 // Serve forwards connections until Close.
 func (r *Relay) Serve() error {
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return nil
+	}
 	go r.reapIdleTCP()
 	if r.udpConn != nil {
 		r.udpWG.Add(2)
 		go r.serveUDP()
 		go r.reapIdleUDP()
 	}
+	r.mu.Unlock()
 	for {
 		c, err := netx.Accept(r.ln)
 		if err != nil {
@@ -234,6 +251,7 @@ func (r *Relay) Serve() error {
 			if closed {
 				return nil
 			}
+			_ = r.Close()
 			return err
 		}
 		s := r.track(c)
@@ -314,7 +332,14 @@ func (r *Relay) track(c net.Conn) *tcpSession {
 		r.removeLocked(victim)
 		go victim.closeBoth()
 	}
-	s := &tcpSession{client: c, clientIP: ip, hasIP: hasIP}
+	dialCtx, dialCancel := context.WithCancel(r.ctx)
+	s := &tcpSession{
+		client:     c,
+		clientIP:   ip,
+		hasIP:      hasIP,
+		dialCtx:    dialCtx,
+		dialCancel: dialCancel,
+	}
 	s.lastActive.Store(now)
 	s.el = r.order.PushBack(s)
 	r.sessions[s] = struct{}{}
@@ -380,7 +405,8 @@ func (r *Relay) forward(s *tcpSession) {
 	defer r.untrack(s)
 	defer s.closeBoth()
 
-	u, err := net.DialTimeout("tcp", r.cfg.To, r.cfg.DialTimeout)
+	dialer := net.Dialer{Timeout: r.cfg.DialTimeout}
+	u, err := dialer.DialContext(s.dialCtx, "tcp", r.cfg.To)
 	if err != nil {
 		r.connsError.Add(1)
 		return
@@ -433,7 +459,15 @@ func (r *Relay) serveUDP() {
 	for {
 		n, from, err := r.udpConn.ReadFromUDP(buf)
 		if err != nil {
-			return
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			select {
+			case <-r.done:
+				return
+			case <-time.After(10 * time.Millisecond):
+				continue
+			}
 		}
 		r.udpPacketsRX.Add(1)
 		key := from.AddrPort()
@@ -563,6 +597,7 @@ func (r *Relay) Close() error {
 		return nil
 	}
 	r.closed = true
+	r.cancel()
 	close(r.done)
 	sessions := make([]*tcpSession, 0, len(r.sessions))
 	for s := range r.sessions {

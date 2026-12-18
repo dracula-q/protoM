@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"gioui.org/io/clipboard"
+	"gioui.org/io/event"
+	"gioui.org/io/pointer"
 	"gioui.org/layout"
 	"gioui.org/op"
 	"gioui.org/op/clip"
@@ -97,6 +99,20 @@ func (u *UI) layoutSheetOverlay(gtx layout.Context, snap core.Snapshot) (animati
 
 	hairline := max(1, gtx.Dp(theme.BorderHairline))
 	drawSheetSurface(sg.Ops, image.Rect(0, 0, w, sheetH), sg.Dp(theme.SheetTopRadius), hairline)
+
+	// Absorb all pointer events over the sheet surface so hover/clicks never leak
+	// through to underlying main-column controls.
+	surfArea := clip.Rect(image.Rect(0, 0, w, sheetH)).Push(sg.Ops)
+	event.Op(sg.Ops, &u.sheetSurfaceTag)
+	surfArea.Pop()
+	for {
+		if _, ok := sg.Event(pointer.Filter{
+			Target: &u.sheetSurfaceTag,
+			Kinds:  pointer.Press | pointer.Release | pointer.Move | pointer.Enter | pointer.Leave | pointer.Scroll,
+		}); !ok {
+			break
+		}
+	}
 
 	switch sheetID {
 	case SheetProfiles:
@@ -518,6 +534,7 @@ func (u *UI) selectActiveProfile(id string, snap core.Snapshot) {
 	} else {
 		u.reconnectNeeded = false
 	}
+	u.persistSelection()
 }
 
 func (u *UI) processImportPanelClicks(gtx layout.Context, snap core.Snapshot) {

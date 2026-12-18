@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -128,6 +129,11 @@ func (r *appRunner) cmdSub(ctx context.Context, args []string) int {
 		return 2
 	}
 
+	subSetFlags := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) {
+		subSetFlags[f.Name] = true
+	})
+
 	settingsStore, _, err := r.openSettingsStore(*stateDir, *memoryOnly)
 	if err != nil {
 		r.logf("error: open settings: %s", profiles.RedactError(err))
@@ -162,9 +168,12 @@ func (r *appRunner) cmdSub(ctx context.Context, args []string) int {
 			r.logf("error: %s", profiles.RedactError(err))
 			return 1
 		}
-		intHours := *interval
-		if intHours <= 0 {
-			intHours = subscriptions.DefaultIntervalHours
+		intHours := 0
+		if subSetFlags["interval"] {
+			intHours = *interval
+			if intHours <= 0 {
+				intHours = subscriptions.DefaultIntervalHours
+			}
 		}
 		meta := settings.SubscriptionMeta{
 			ID:            newCLISubscriptionID(),
@@ -178,6 +187,9 @@ func (r *appRunner) cmdSub(ctx context.Context, args []string) int {
 			r.logf("error: sync subscription %s: %s", subscriptions.RedactURL(u), profiles.RedactError(err))
 			return 1
 		}
+		if updated.IntervalHours <= 0 {
+			updated.IntervalHours = subscriptions.DefaultIntervalHours
+		}
 		if updated.LastUpdated.IsZero() {
 			updated.LastUpdated = time.Now().UTC()
 		}
@@ -185,6 +197,9 @@ func (r *appRunner) cmdSub(ctx context.Context, args []string) int {
 			s.Subscriptions = append(s.Subscriptions, updated)
 			return nil
 		}); err != nil {
+			for _, pid := range res.ProfileIDs {
+				_ = store.Delete(pid)
+			}
 			r.logf("error: save subscription metadata: %s", profiles.RedactError(err))
 			return 1
 		}
@@ -205,6 +220,31 @@ func (r *appRunner) cmdSub(ctx context.Context, args []string) int {
 		}
 		targetID := strings.TrimSpace(*id)
 		subs := settingsStore.Get().Subscriptions
+		syncAndMergeSub := func(sub settings.SubscriptionMeta) (subscriptions.SyncResult, settings.SubscriptionMeta, error) {
+			parsed, fetchErr := subscriptions.FetchAndParseSubscription(ctx, sub, r.subFetcher)
+			var (
+				res     subscriptions.SyncResult
+				updated = sub
+				syncErr = fetchErr
+			)
+			if fetchErr != nil {
+				updated.LastError = profiles.RedactError(fetchErr)
+			} else {
+				res, updated, syncErr = subscriptions.ApplyParsedSubscription(store, sub, parsed)
+			}
+			_, _ = settingsStore.Update(func(s *settings.Settings) error {
+				for i := range s.Subscriptions {
+					if s.Subscriptions[i].ID == sub.ID {
+						cur := &s.Subscriptions[i]
+						subscriptions.MergeSyncMeta(cur, updated, parsed, syncErr)
+						updated = *cur
+						break
+					}
+				}
+				return nil
+			})
+			return res, updated, syncErr
+		}
 		if targetID != "" {
 			var found *settings.SubscriptionMeta
 			for i := range subs {
@@ -218,16 +258,7 @@ func (r *appRunner) cmdSub(ctx context.Context, args []string) int {
 				r.logf("error: subscription %q not found", profiles.SanitizeText(targetID))
 				return 1
 			}
-			res, updated, syncErr := subscriptions.SyncSubscription(ctx, store, *found, r.subFetcher)
-			_, _ = settingsStore.Update(func(s *settings.Settings) error {
-				for i := range s.Subscriptions {
-					if s.Subscriptions[i].ID == targetID {
-						s.Subscriptions[i] = updated
-						break
-					}
-				}
-				return nil
-			})
+			res, updated, syncErr := syncAndMergeSub(*found)
 			if syncErr != nil {
 				r.logf("error: update subscription %q: %s", profiles.SanitizeText(targetID), profiles.RedactError(syncErr))
 				return 1
@@ -247,16 +278,7 @@ func (r *appRunner) cmdSub(ctx context.Context, args []string) int {
 		results := make([]subUpdateEntry, 0, len(subs))
 		hadErr := false
 		for _, sub := range subs {
-			res, updated, syncErr := subscriptions.SyncSubscription(ctx, store, sub, r.subFetcher)
-			_, _ = settingsStore.Update(func(s *settings.Settings) error {
-				for i := range s.Subscriptions {
-					if s.Subscriptions[i].ID == sub.ID {
-						s.Subscriptions[i] = updated
-						break
-					}
-				}
-				return nil
-			})
+			res, updated, syncErr := syncAndMergeSub(sub)
 			entry := subUpdateEntry{
 				Subscription: redactSubscriptionMeta(updated),
 				Sync:         res,
@@ -300,6 +322,7 @@ func (r *appRunner) cmdSub(ctx context.Context, args []string) int {
 		}
 
 		deletedProfiles := 0
+		deleteErrors := 0
 		if *deleteProfiles {
 			store, _, serr := r.openStore(*stateDir, *memoryOnly)
 			if serr != nil {
@@ -310,14 +333,24 @@ func (r *appRunner) cmdSub(ctx context.Context, args []string) int {
 				if m.SubscriptionID == targetID {
 					if derr := store.Delete(m.ID); derr == nil {
 						deletedProfiles++
+					} else if !errors.Is(derr, profiles.ErrProfileNotFound) {
+						deleteErrors++
+						r.logf("error: delete subscription profile %q: %s", profiles.SanitizeText(m.ID), profiles.RedactError(derr))
 					}
 				}
 			}
 		}
-		_ = r.writeJSON(map[string]any{
+		out := map[string]any{
 			"removed":          targetID,
 			"deleted_profiles": deletedProfiles,
-		})
+		}
+		if deleteErrors > 0 {
+			out["delete_errors"] = deleteErrors
+		}
+		_ = r.writeJSON(out)
+		if deleteErrors > 0 {
+			return 1
+		}
 		return 0
 
 	default:
@@ -479,44 +512,12 @@ func (r *appRunner) cmdSettings(args []string) int {
 		return 0
 
 	case "set":
-		// Validate split-tunnel changes before mutating anything.
-		if setFlags["split-mode"] || setFlags["split-domain"] || setFlags["split-cidr"] {
-			candidate := settingsStore.Get().SplitTunnel.Clone()
-			if setFlags["split-mode"] {
-				candidate.Mode = strings.TrimSpace(*splitMode)
-			}
-			if setFlags["split-domain"] {
-				candidate.Domains = parseCSVList(*splitDomain)
-			}
-			if setFlags["split-cidr"] {
-				candidate.CIDRs = parseCSVList(*splitCIDR)
-			}
-			if err := core.ValidateSplitTunnel(settingsToCoreSplitTunnel(candidate)); err != nil {
-				r.logf("error: invalid split-tunnel settings: %s", profiles.RedactError(err))
-				return 2
-			}
+		if *memoryOnly && setFlags["autostart"] && r.setAutostartFn == nil {
+			r.logf("error: --autostart cannot be modified in --memory-only mode")
+			return 2
 		}
 
-		if setFlags["autostart"] {
-			setFn := r.setAutostartFn
-			if setFn == nil {
-				setFn = platform.SetAutostart
-			}
-			exePath, _ := r.effectiveExecutablePath()
-			targetPath, targetArgs := resolveAutostartTarget(exePath)
-			if err := setFn(platform.AutostartOptions{
-				AppID:    "protom",
-				Name:     "protoM",
-				ExecPath: targetPath,
-				Args:     targetArgs,
-				Comment:  "protoM VPN client",
-			}, *autostart); err != nil {
-				r.logf("error: configure OS autostart: %s", profiles.RedactError(err))
-				return 1
-			}
-		}
-
-		updated, err := settingsStore.Update(func(s *settings.Settings) error {
+		applyFlags := func(s *settings.Settings) {
 			if setFlags["autostart"] {
 				s.Autostart = *autostart
 			}
@@ -556,9 +557,55 @@ func (r *appRunner) cmdSettings(args []string) int {
 			if setFlags["split-cidr"] {
 				s.SplitTunnel.CIDRs = parseCSVList(*splitCIDR)
 			}
+		}
+
+		// Validate ALL candidate settings before mutating OS autostart or disk state.
+		prevSettings := settingsStore.Get()
+		candidate := prevSettings.Clone()
+		applyFlags(&candidate)
+		if err := candidate.NormalizeAndValidate(); err != nil {
+			r.logf("error: update settings: %s", profiles.RedactError(err))
+			return 2
+		}
+		if setFlags["split-mode"] || setFlags["split-domain"] || setFlags["split-cidr"] {
+			if err := core.ValidateSplitTunnel(settingsToCoreSplitTunnel(candidate.SplitTunnel)); err != nil {
+				r.logf("error: invalid split-tunnel settings: %s", profiles.RedactError(err))
+				return 2
+			}
+		}
+
+		var (
+			autostartOpts platform.AutostartOptions
+			autostartFn   func(platform.AutostartOptions, bool) error
+		)
+		if setFlags["autostart"] {
+			autostartFn = r.setAutostartFn
+			if autostartFn == nil {
+				autostartFn = platform.SetAutostart
+			}
+			exePath, _ := r.effectiveExecutablePath()
+			targetPath, targetArgs := resolveAutostartTarget(exePath)
+			autostartOpts = platform.AutostartOptions{
+				AppID:    "protom",
+				Name:     "protoM",
+				ExecPath: targetPath,
+				Args:     targetArgs,
+				Comment:  "protoM VPN client",
+			}
+			if err := autostartFn(autostartOpts, *autostart); err != nil {
+				r.logf("error: configure OS autostart: %s", profiles.RedactError(err))
+				return 1
+			}
+		}
+
+		updated, err := settingsStore.Update(func(s *settings.Settings) error {
+			applyFlags(s)
 			return nil
 		})
 		if err != nil {
+			if setFlags["autostart"] && autostartFn != nil {
+				_ = autostartFn(autostartOpts, prevSettings.Autostart)
+			}
 			r.logf("error: update settings: %s", profiles.RedactError(err))
 			return 2
 		}

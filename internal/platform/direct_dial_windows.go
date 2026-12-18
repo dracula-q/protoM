@@ -100,6 +100,29 @@ func NewDynamicPhysicalDirectDialer(provider func() PhysicalEgressInfo) (
 }
 
 func bindWindowsSocketToPhysicalIf(egress PhysicalEgressInfo, network, addr string, raw syscall.RawConn) error {
+	if network == "udp" && addr == "" {
+		// Dual-stack wildcard UDP socket: pin both families when available so
+		// neither IPv4 nor IPv6 packets loop back into Wintun.
+		var sockErr error
+		if cerr := raw.Control(func(fd uintptr) {
+			if egress.IPv4IfIndex > 0 {
+				if err := windows.SetsockoptInt(windows.Handle(fd), windows.IPPROTO_IP, winIPUnicastIf, ipv4UnicastIfValue(egress.IPv4IfIndex)); err != nil {
+					sockErr = fmt.Errorf("platform: IP_UNICAST_IF(%d): %w", egress.IPv4IfIndex, err)
+					return
+				}
+			}
+			if egress.IPv6IfIndex > 0 {
+				if err := windows.SetsockoptInt(windows.Handle(fd), windows.IPPROTO_IPV6, winIPv6UnicastIf, egress.IPv6IfIndex); err != nil {
+					sockErr = fmt.Errorf("platform: IPV6_UNICAST_IF(%d): %w", egress.IPv6IfIndex, err)
+					return
+				}
+			}
+		}); cerr != nil {
+			return cerr
+		}
+		return sockErr
+	}
+
 	ifIdx, isV6 := selectPhysicalIfIndex(egress, network, addr)
 	if ifIdx <= 0 {
 		return nil

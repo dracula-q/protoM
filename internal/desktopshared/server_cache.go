@@ -540,9 +540,11 @@ func (c *ServerAddrCache) Refresh(ctx context.Context) error {
 		}
 	}
 
-	// Step 3: If the bypass set changed (or was previously empty), push the
-	// updated bypass routes/endpoints BEFORE exposing new IPs to Resolve().
-	if len(nextBypass) > 0 && !slices.Equal(prevBypass, nextBypass) {
+	// Step 3: If the bypass set changed, was previously empty, or fresh DNS
+	// answers arrived (so helper host-cache TTL stays fresh across >24h
+	// sessions), push the updated bypass routes/endpoints/host-cache BEFORE
+	// exposing new IPs to Resolve().
+	if len(nextBypass) > 0 && (!slices.Equal(prevBypass, nextBypass) || (detailsUpdater != nil && len(nextFreshByHost) > 0)) {
 		if err := pushUpdate(nextBypass, nextByHost, nextFreshByHost); err != nil {
 			return fmt.Errorf("update bypass routes: %w", err)
 		}

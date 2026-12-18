@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -87,6 +88,9 @@ type Checker struct {
 	MaxChecksumsBytes int64
 	MaxAssetBytes     int64
 	UserAgent         string
+	// AllowInsecureHTTP allows plaintext http:// URLs for non-loopback hosts
+	// (false by default; production endpoints must use HTTPS).
+	AllowInsecureHTTP bool
 }
 
 // NewChecker creates a Checker configured for the current OS/arch with safe defaults.
@@ -200,6 +204,19 @@ func (c *Checker) Check(ctx context.Context, currentVersion string) (*ReleaseInf
 		ChecksumsURL:    strings.TrimSpace(m.ChecksumsURL),
 		HTMLURL:         strings.TrimSpace(m.HTMLURL),
 	}
+	if info.AssetURL != "" {
+		candidateName := strings.ToLower(strings.TrimSpace(info.AssetName))
+		if candidateName == "" {
+			if u, perr := url.Parse(info.AssetURL); perr == nil {
+				candidateName = strings.ToLower(filepath.Base(u.Path))
+			}
+		}
+		if candidateName != "" && !isCompatibleAsset(candidateName, splitAssetTokens(candidateName), targetOS, targetArch, c.AssetKind) {
+			info.AssetName = ""
+			info.AssetURL = ""
+			info.AssetSize = 0
+		}
+	}
 
 	if len(bytes.TrimSpace(m.Assets)) > 0 {
 		assets, byPlatform, err := decodeManifestAssets(m.Assets)
@@ -266,10 +283,10 @@ func (c *Checker) DownloadAndVerify(ctx context.Context, info *ReleaseInfo, dest
 	if err != nil {
 		return "", err
 	}
-	if err := validateHTTPURL(info.AssetURL); err != nil {
+	if err := c.validateURL(info.AssetURL); err != nil {
 		return "", err
 	}
-	if err := validateHTTPURL(info.ChecksumsURL); err != nil {
+	if err := c.validateURL(info.ChecksumsURL); err != nil {
 		return "", err
 	}
 
@@ -426,7 +443,7 @@ func ParseSHA256Sums(data []byte) map[string]string {
 func (c *Checker) resolveEndpoint() (string, error) {
 	if c != nil && strings.TrimSpace(c.Endpoint) != "" {
 		ep := strings.TrimSpace(c.Endpoint)
-		if err := validateHTTPURL(ep); err != nil {
+		if err := c.validateURL(ep); err != nil {
 			return "", err
 		}
 		return ep, nil
@@ -512,8 +529,14 @@ func (c *Checker) httpClient(timeout time.Duration) http.Client {
 		if len(via) >= maxRedirects {
 			return errors.New("too many redirects")
 		}
-		if err := validateHTTPURL(req.URL.String()); err != nil {
+		if err := c.validateURL(req.URL.String()); err != nil {
 			return err
+		}
+		if len(via) > 0 && strings.EqualFold(via[0].URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+			return fmt.Errorf("%w: refusing https to %s redirect downgrade", ErrInvalidURL, req.URL.Scheme)
+		}
+		if len(via) > 0 && !isLoopbackHost(via[0].URL.Hostname()) && isPrivateOrLocalHost(req.URL.Hostname()) {
+			return fmt.Errorf("%w: refusing redirect to private or local address", ErrInvalidURL)
 		}
 		if prevRedirect != nil {
 			return prevRedirect(req, via)
@@ -524,7 +547,7 @@ func (c *Checker) httpClient(timeout time.Duration) http.Client {
 }
 
 func (c *Checker) fetchBounded(ctx context.Context, rawURL string, timeout time.Duration, maxBytes int64, accept string) ([]byte, error) {
-	if err := validateHTTPURL(rawURL); err != nil {
+	if err := c.validateURL(rawURL); err != nil {
 		return nil, err
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
@@ -560,16 +583,63 @@ func (c *Checker) fetchBounded(ctx context.Context, rawURL string, timeout time.
 	return body, nil
 }
 
+func (c *Checker) validateURL(rawURL string) error {
+	allowHTTP := c != nil && c.AllowInsecureHTTP
+	return validateHTTPURLWithPolicy(rawURL, allowHTTP)
+}
+
 func validateHTTPURL(rawURL string) error {
+	return validateHTTPURLWithPolicy(rawURL, false)
+}
+
+func validateHTTPURLWithPolicy(rawURL string, allowInsecureHTTP bool) error {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil || u.Host == "" {
 		return fmt.Errorf("%w: malformed URL", ErrInvalidURL)
 	}
 	scheme := strings.ToLower(u.Scheme)
-	if scheme != "http" && scheme != "https" {
+	switch scheme {
+	case "https":
+		return nil
+	case "http":
+		if allowInsecureHTTP || isLoopbackHost(u.Hostname()) {
+			return nil
+		}
+		return fmt.Errorf("%w: plaintext http scheme is only allowed for loopback hosts", ErrInvalidURL)
+	default:
 		return fmt.Errorf("%w: scheme %q not allowed", ErrInvalidURL, u.Scheme)
 	}
-	return nil
+}
+
+func normalizeHost(host string) string {
+	h := strings.ToLower(strings.TrimSpace(host))
+	return strings.TrimSuffix(strings.TrimPrefix(h, "["), "]")
+}
+
+func isLoopbackHost(host string) bool {
+	h := normalizeHost(host)
+	if h == "localhost" {
+		return true
+	}
+	if ip, err := netip.ParseAddr(h); err == nil {
+		return ip.Unmap().IsLoopback()
+	}
+	return false
+}
+
+func isPrivateOrLocalHost(host string) bool {
+	if isLoopbackHost(host) {
+		return true
+	}
+	h := normalizeHost(host)
+	if h == "" || strings.HasSuffix(h, ".localhost") {
+		return true
+	}
+	if ip, err := netip.ParseAddr(h); err == nil {
+		ip = ip.Unmap()
+		return ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast()
+	}
+	return false
 }
 
 func sanitizeAssetFileName(assetName, assetURL string) (string, error) {

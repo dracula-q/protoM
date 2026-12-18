@@ -57,7 +57,7 @@ func (b *linuxSecretService) probe() error {
 		return nil
 	}
 	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) && strings.TrimSpace(stderr.String()) == "" {
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 && strings.TrimSpace(stderr.String()) == "" {
 		// Exit code 1 with empty stderr indicates Secret Service responded "not found".
 		return nil
 	}
@@ -84,7 +84,7 @@ func (b *linuxSecretService) Get(ref string) ([]byte, error) {
 	}
 	if err != nil {
 		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) && strings.TrimSpace(stderr.String()) == "" {
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 && strings.TrimSpace(stderr.String()) == "" {
 			return nil, ErrSecretNotFound
 		}
 		return nil, fmt.Errorf("%w: secret-tool lookup failed", ErrSecretStoreUnavailable)
@@ -128,8 +128,11 @@ func (b *linuxSecretService) Delete(ref string) error {
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("%w: secret-tool clear timed out", ErrSecretStoreUnavailable)
+		}
 		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) && strings.TrimSpace(stderr.String()) == "" {
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 && strings.TrimSpace(stderr.String()) == "" {
 			return nil
 		}
 		return fmt.Errorf("%w: secret-tool clear failed", ErrSecretStoreUnavailable)

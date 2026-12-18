@@ -15,6 +15,7 @@ source "$ROOT/scripts/versions.env"
 
 OUT="${1:-$ROOT/dist/clients}"
 mkdir -p "$OUT"
+OUT=$(cd "$OUT" && pwd)
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/protom-clients-build.XXXXXXXX")
 trap 'rm -rf -- "$WORK"' EXIT
 

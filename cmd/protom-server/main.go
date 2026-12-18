@@ -110,6 +110,9 @@ func main() {
 		}
 		cfg.AdminListen = *adminListenFlag
 	}
+	if err := cfg.ValidateListenConflicts(); err != nil {
+		log.Fatalf("loading config: %v", err)
+	}
 	if *add != "" || *remove != "" {
 		if err := editUsers(cfg.UsersFile, *add, *remove); err != nil {
 			log.Fatal(err)
@@ -325,16 +328,19 @@ func main() {
 						ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 						_ = adminSvc.Shutdown(ctx)
 						cancel()
-						if err := adminSvc.FlushTraffic(); err != nil {
-							log.Printf("flushing user traffic: %v", err)
-						}
 					}
 					if metricsSrv != nil {
 						ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 						_ = metricsSrv.Shutdown(ctx)
 						cancel()
 					}
+					// Drain active sessions BEFORE flushing final user traffic counters.
 					srv.Shutdown(5 * time.Second)
+					if adminSvc != nil {
+						if err := adminSvc.FlushTraffic(); err != nil {
+							log.Printf("flushing user traffic: %v", err)
+						}
+					}
 				}()
 				select {
 				case <-shutdownDone:
@@ -360,19 +366,21 @@ func main() {
 			var accounts []transport.UserAccount
 			var reloadErr error
 			if adminSvc != nil {
+				// ReloadFromDisk applies accounts to srv while holding adminSvc.mu
+				// so concurrent Admin API mutations cannot be overwritten.
 				accounts, reloadErr = adminSvc.ReloadFromDisk()
 			} else {
 				var loaded []config.NamedUser
 				loaded, reloadErr = config.LoadNamedUsers(cfg.UsersFile)
 				if reloadErr == nil {
 					accounts = adminapi.AccountsFromUsers(loaded)
+					srv.ReplaceAccounts(accounts)
 				}
 			}
 			if reloadErr != nil {
 				log.Printf("users reload failed, keeping previous list: %v", reloadErr)
 				continue
 			}
-			srv.ReplaceAccounts(accounts)
 			log.Printf("reloaded %d users", len(accounts))
 		}
 	}()
@@ -560,6 +568,20 @@ func serviceUnit(cfgPath string) (string, error) {
 				sys.Uid, filepath.Dir(cfgAbs))
 		}
 	}
+	dir := filepath.Dir(cfgAbs)
+	for _, v := range []struct {
+		label string
+		val   string
+	}{
+		{"executable path", exe},
+		{"config path", cfgAbs},
+		{"config directory", dir},
+		{"user name", user},
+	} {
+		if strings.ContainsAny(v.val, "\r\n\x00") {
+			return "", fmt.Errorf("refusing to generate systemd unit: %s contains newline or NUL byte", v.label)
+		}
+	}
 	return unitText(exe, cfgAbs, user), nil
 }
 
@@ -568,27 +590,42 @@ func serviceUnit(cfgPath string) (string, error) {
 // ports below 1024. The service may write only its own folder. A folder under
 // /home or /root keeps those read-only rather than hidden, or the service could
 // not reach its own files.
+func systemdEscapeSpecifiers(s string) string {
+	s = strings.ReplaceAll(s, "\r", "")
+	s = strings.ReplaceAll(s, "\n", "")
+	s = strings.ReplaceAll(s, "\x00", "")
+	return strings.ReplaceAll(s, "%", "%%")
+}
+
 func systemdQuote(s string) string {
-	if !strings.ContainsAny(s, " \t\n\"'\\") {
+	s = systemdEscapeSpecifiers(s)
+	if !strings.ContainsAny(s, " \t\"'\\") {
 		return s
 	}
 	r := strings.NewReplacer(`\`, `\\`, `"`, `\"`)
 	return `"` + r.Replace(s) + `"`
 }
 
+func systemdExecArg(s string) string {
+	return systemdQuote(strings.ReplaceAll(s, "$", "$$"))
+}
+
 func unitText(exe, cfgAbs, user string) string {
 	who := "# Runs as root, but with no root powers except binding ports below 1024.\n"
 	if user != "" {
-		who = "User=" + user + "\nAmbientCapabilities=CAP_NET_BIND_SERVICE\n"
+		who = "User=" + systemdEscapeSpecifiers(user) + "\nAmbientCapabilities=CAP_NET_BIND_SERVICE\n"
 	}
 	dir := filepath.Dir(cfgAbs)
 	protectHome := "true"
 	if dir == "/root" || strings.HasPrefix(dir, "/root/") || strings.HasPrefix(dir, "/home/") {
 		protectHome = "read-only"
 	}
+	// WorkingDirectory= in systemd takes a single unquoted absolute path;
+	// ExecStart= and ReadWritePaths= take space-separated lists and use quoting.
+	wdDir := systemdEscapeSpecifiers(dir)
 	qDir := systemdQuote(dir)
-	qExe := systemdQuote(exe)
-	qCfg := systemdQuote(cfgAbs)
+	qExe := systemdExecArg(exe)
+	qCfg := systemdExecArg(cfgAbs)
 	return fmt.Sprintf(`# protoM server. Save as /etc/systemd/system/protom-server.service, then:
 #   systemctl daemon-reload && systemctl enable --now protom-server
 [Unit]
@@ -612,5 +649,5 @@ PrivateTmp=true
 
 [Install]
 WantedBy=multi-user.target
-`, who, qDir, qExe, qCfg, protectHome, qDir)
+`, who, wdDir, qExe, qCfg, protectHome, qDir)
 }

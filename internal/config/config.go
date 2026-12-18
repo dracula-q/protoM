@@ -241,7 +241,7 @@ func checkJSONValue(dec *json.Decoder) error {
 	}
 	switch delim {
 	case '{':
-		seen := make(map[string]bool)
+		var seen []string
 		for dec.More() {
 			keyTok, err := dec.Token()
 			if err != nil {
@@ -251,11 +251,12 @@ func checkJSONValue(dec *json.Decoder) error {
 			if !ok {
 				return fmt.Errorf("expected object key, got %v", keyTok)
 			}
-			norm := strings.ToLower(key)
-			if seen[norm] {
-				return fmt.Errorf("duplicate JSON key %q", key)
+			for _, prev := range seen {
+				if strings.EqualFold(prev, key) {
+					return fmt.Errorf("duplicate JSON key %q", key)
+				}
 			}
-			seen[norm] = true
+			seen = append(seen, key)
 			if err := checkJSONValue(dec); err != nil {
 				return err
 			}
@@ -270,6 +271,22 @@ func checkJSONValue(dec *json.Decoder) error {
 		}
 		_, err := dec.Token()
 		return err
+	}
+	return nil
+}
+
+// ValidateListenConflicts ensures metrics_listen, admin_listen, and sub_listen
+// do not bind conflicting addresses (called both during LoadServer and after
+// applying CLI flag overrides).
+func (c *Server) ValidateListenConflicts() error {
+	if c.MetricsListen != "" && c.AdminListen != "" && listenAddrsConflict(c.MetricsListen, c.AdminListen) {
+		return fmt.Errorf("config: metrics_listen (%s) and admin_listen (%s) conflict on the same listen address", c.MetricsListen, c.AdminListen)
+	}
+	if c.MetricsListen != "" && c.SubListen != "" && listenAddrsConflict(c.MetricsListen, c.SubListen) {
+		return fmt.Errorf("config: metrics_listen (%s) and sub_listen (%s) conflict on the same listen address", c.MetricsListen, c.SubListen)
+	}
+	if c.AdminListen != "" && c.SubListen != "" && listenAddrsConflict(c.AdminListen, c.SubListen) {
+		return fmt.Errorf("config: admin_listen (%s) and sub_listen (%s) conflict on the same listen address", c.AdminListen, c.SubListen)
 	}
 	return nil
 }
@@ -334,14 +351,8 @@ func LoadServer(path string) (*Server, error) {
 			return nil, fmt.Errorf("config: sub_listen: %w", err)
 		}
 	}
-	if c.MetricsListen != "" && c.AdminListen != "" && listenAddrsConflict(c.MetricsListen, c.AdminListen) {
-		return nil, fmt.Errorf("config: metrics_listen (%s) and admin_listen (%s) conflict on the same listen address", c.MetricsListen, c.AdminListen)
-	}
-	if c.MetricsListen != "" && c.SubListen != "" && listenAddrsConflict(c.MetricsListen, c.SubListen) {
-		return nil, fmt.Errorf("config: metrics_listen (%s) and sub_listen (%s) conflict on the same listen address", c.MetricsListen, c.SubListen)
-	}
-	if c.AdminListen != "" && c.SubListen != "" && listenAddrsConflict(c.AdminListen, c.SubListen) {
-		return nil, fmt.Errorf("config: admin_listen (%s) and sub_listen (%s) conflict on the same listen address", c.AdminListen, c.SubListen)
+	if err := c.ValidateListenConflicts(); err != nil {
+		return nil, err
 	}
 	if c.AdminToken != "" && c.AdminTokenFile != "" {
 		return nil, errors.New("config: set only one of admin_token or admin_token_file")

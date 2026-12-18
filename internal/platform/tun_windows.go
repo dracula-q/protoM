@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/netip"
 	"os"
@@ -892,8 +893,25 @@ type wintunDevice struct {
 	ctrl       *windowsTunController
 
 	closed    atomic.Bool
+	ioMu      sync.Mutex
+	ioWG      sync.WaitGroup
 	closeOnce sync.Once
 	closeErr  error
+}
+
+func (d *wintunDevice) beginIO() bool {
+	d.ioMu.Lock()
+	if d.closed.Load() {
+		d.ioMu.Unlock()
+		return false
+	}
+	d.ioWG.Add(1)
+	d.ioMu.Unlock()
+	return true
+}
+
+func (d *wintunDevice) endIO() {
+	d.ioWG.Done()
 }
 
 func openPlatformTun(cfg TunConfig) (TunDevice, error) {
@@ -984,6 +1002,11 @@ func (d *wintunDevice) PhysicalEgress() PhysicalEgressInfo {
 }
 
 func (d *wintunDevice) ReadPacket(buf []byte) (int, error) {
+	if !d.beginIO() {
+		return 0, os.ErrClosed
+	}
+	defer d.endIO()
+
 	for {
 		if d.closed.Load() {
 			return 0, os.ErrClosed
@@ -1015,9 +1038,11 @@ func (d *wintunDevice) ReadPacket(buf []byte) (int, error) {
 }
 
 func (d *wintunDevice) WritePacket(pkt []byte) (int, error) {
-	if d.closed.Load() {
+	if !d.beginIO() {
 		return 0, os.ErrClosed
 	}
+	defer d.endIO()
+
 	if len(pkt) == 0 {
 		return 0, nil
 	}
@@ -1037,8 +1062,15 @@ func (d *wintunDevice) Name() string { return d.name }
 
 func (d *wintunDevice) Close() error {
 	d.closeOnce.Do(func() {
+		// Prevent any new ReadPacket/WritePacket from starting and wake blocked
+		// readers, then wait for all in-flight Wintun C-heap/handle calls to
+		// finish before tearing down the session, adapter, and closeEvent.
+		d.ioMu.Lock()
 		d.closed.Store(true)
 		_ = windows.SetEvent(d.closeEvent)
+		d.ioMu.Unlock()
+		d.ioWG.Wait()
+
 		var errs []error
 		if d.ctrl != nil {
 			if err := d.ctrl.Close(); err != nil {
@@ -1061,8 +1093,24 @@ func ipv4PrefixMaskString(bits int) string {
 	return fmt.Sprintf("%d.%d.%d.%d", byte(mask>>24), byte(mask>>16), byte(mask>>8), byte(mask))
 }
 
+func parseRouteMetric(field string) int {
+	if m, err := strconv.Atoi(field); err == nil && m >= 0 {
+		return m
+	}
+	return math.MaxInt
+}
+
 func parseWindowsDefaultRouteV4(output string) (windowsDefaultRouteV4, error) {
+	var best windowsDefaultRouteV4
+	bestMetric := math.MaxInt
+	found := false
 	for _, line := range strings.Split(output, "\n") {
+		lower := strings.ToLower(strings.TrimSpace(line))
+		// Stop before the Persistent Routes section so inactive persistent
+		// entries cannot shadow the active routing table.
+		if strings.HasPrefix(lower, "persistent routes") || strings.HasPrefix(lower, "постоянные маршруты") {
+			break
+		}
 		fields := strings.Fields(line)
 		if len(fields) >= 4 && fields[0] == "0.0.0.0" && fields[1] == "0.0.0.0" {
 			if addr, aerr := netip.ParseAddr(fields[2]); aerr == nil && addr.Is4() {
@@ -1070,12 +1118,23 @@ func parseWindowsDefaultRouteV4(output string) (windowsDefaultRouteV4, error) {
 				if lip, lerr := netip.ParseAddr(fields[3]); lerr == nil && lip.Is4() {
 					localIP = lip.String()
 				}
-				return windowsDefaultRouteV4{
-					Gateway: addr.String(),
-					LocalIP: localIP,
-				}, nil
+				metric := math.MaxInt
+				if len(fields) >= 5 {
+					metric = parseRouteMetric(fields[4])
+				}
+				if !found || metric < bestMetric {
+					best = windowsDefaultRouteV4{
+						Gateway: addr.String(),
+						LocalIP: localIP,
+					}
+					bestMetric = metric
+					found = true
+				}
 			}
 		}
+	}
+	if found {
+		return best, nil
 	}
 	return windowsDefaultRouteV4{}, errors.New("no default IPv4 gateway found")
 }
@@ -1089,6 +1148,9 @@ func parseWindowsDefaultGatewayV4(output string) (string, error) {
 }
 
 func parseWindowsDefaultIfIdxV4(output string) (int, bool) {
+	bestIdx := 0
+	bestMetric := math.MaxInt
+	found := false
 	for _, line := range strings.Split(output, "\n") {
 		fields := strings.Fields(line)
 		for i, f := range fields {
@@ -1102,13 +1164,24 @@ func parseWindowsDefaultIfIdxV4(output string) (int, bool) {
 			if err != nil || idx <= 0 {
 				continue
 			}
-			return idx, true
+			metric := math.MaxInt
+			if i > 0 {
+				metric = parseRouteMetric(fields[i-1])
+			}
+			if !found || metric < bestMetric {
+				bestIdx = idx
+				bestMetric = metric
+				found = true
+			}
 		}
 	}
-	return 0, false
+	return bestIdx, found
 }
 
 func parseWindowsDefaultRouteV6(output string) (windowsDefaultRouteV6, bool) {
+	var best windowsDefaultRouteV6
+	bestMetric := math.MaxInt
+	found := false
 	for _, line := range strings.Split(output, "\n") {
 		fields := strings.Fields(line)
 		for i, f := range fields {
@@ -1124,19 +1197,27 @@ func parseWindowsDefaultRouteV6(output string) (windowsDefaultRouteV6, bool) {
 			if _, err := strconv.Atoi(idx); err != nil {
 				continue
 			}
+			metric := math.MaxInt
+			if i > 0 {
+				metric = parseRouteMetric(fields[i-1])
+			}
 			gw := ""
 			if i+2 < len(fields) {
 				if addr, err := netip.ParseAddr(fields[i+2]); err == nil && addr.Is6() && !addr.IsUnspecified() {
 					gw = addr.String()
 				}
 			}
-			return windowsDefaultRouteV6{
-				InterfaceIdx: idx,
-				Gateway:      gw,
-			}, true
+			if !found || metric < bestMetric {
+				best = windowsDefaultRouteV6{
+					InterfaceIdx: idx,
+					Gateway:      gw,
+				}
+				bestMetric = metric
+				found = true
+			}
 		}
 	}
-	return windowsDefaultRouteV6{}, false
+	return best, found
 }
 
 func runWinNetCmd(name string, args ...string) error {

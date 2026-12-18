@@ -15,8 +15,9 @@ import (
 )
 
 const (
-	defaultMaxSessions = 256
-	defaultIdle        = 3 * time.Minute
+	defaultMaxSessions        = 256
+	defaultMaxSessionsPerUser = 32
+	defaultIdle               = 3 * time.Minute
 )
 
 // ErrTooManySessions is returned by Bind at the session limit.
@@ -24,11 +25,15 @@ var ErrTooManySessions = errors.New("udp: too many sessions")
 
 // ServerConfig configures the UDP port.
 type ServerConfig struct {
-	Listen      string             // host:port or host:low-high
-	Policy      *exitpolicy.Policy // required: which targets the exit may reach
-	Resolve     Resolver           // default: the system resolver
-	MaxSessions int                // default 256
-	Idle        time.Duration      // a session is dropped after this silence, default 3 min
+	Listen             string             // host:port or host:low-high
+	Policy             *exitpolicy.Policy // required: which targets the exit may reach
+	Resolve            Resolver           // default: the system resolver
+	MaxSessions        int                // default 256
+	MaxSessionsPerUser int                // default 32 (capped at MaxSessions)
+	Idle               time.Duration      // a session is dropped after this silence, default 3 min
+	// OnTraffic, if set, is called on authenticated UDP packets with wire byte
+	// and data-packet deltas. Returning false immediately drops the session.
+	OnTraffic func(owner [8]byte, uploadBytes, downloadBytes, rxPackets, txPackets int64) bool
 }
 
 // Server is the UDP port of a protoM server. It answers only packets that
@@ -69,6 +74,12 @@ type peer struct {
 func NewServer(cfg ServerConfig) (*Server, error) {
 	if cfg.MaxSessions <= 0 {
 		cfg.MaxSessions = defaultMaxSessions
+	}
+	if cfg.MaxSessionsPerUser <= 0 {
+		cfg.MaxSessionsPerUser = defaultMaxSessionsPerUser
+	}
+	if cfg.MaxSessionsPerUser > cfg.MaxSessions {
+		cfg.MaxSessionsPerUser = cfg.MaxSessions
 	}
 	if cfg.Idle <= 0 {
 		cfg.Idle = defaultIdle
@@ -115,10 +126,20 @@ func (s *Server) Sessions() int {
 	return len(s.sessions)
 }
 
+func (s *Server) ownerSessionsLocked(owner [8]byte) int {
+	n := 0
+	for _, sess := range s.sessions {
+		if sess.owner == owner {
+			n++
+		}
+	}
+	return n
+}
+
 // Bind registers a session whose keys were agreed over TCP.
 func (s *Server) Bind(owner, id [8]byte, d *dialect.Dialect, keys handshake.UDPKeys) error {
 	s.mu.Lock()
-	if s.closed || len(s.sessions) >= s.cfg.MaxSessions {
+	if s.closed || len(s.sessions) >= s.cfg.MaxSessions || s.ownerSessionsLocked(owner) >= s.cfg.MaxSessionsPerUser {
 		s.mu.Unlock()
 		return ErrTooManySessions
 	}
@@ -138,7 +159,7 @@ func (s *Server) Bind(owner, id [8]byte, d *dialect.Dialect, keys handshake.UDPK
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed || len(s.sessions) >= s.cfg.MaxSessions {
+	if s.closed || len(s.sessions) >= s.cfg.MaxSessions || s.ownerSessionsLocked(owner) >= s.cfg.MaxSessionsPerUser {
 		go sess.exit.close()
 		return ErrTooManySessions
 	}
@@ -154,6 +175,16 @@ func (s *Server) Bind(owner, id [8]byte, d *dialect.Dialect, keys handshake.UDPK
 	return nil
 }
 
+// Unbind removes a single session by ID if still registered.
+func (s *Server) Unbind(id [8]byte) {
+	s.mu.Lock()
+	sess := s.sessions[id]
+	s.mu.Unlock()
+	if sess != nil {
+		s.remove(sess)
+	}
+}
+
 // deliver sends a target's reply to the client's current address.
 func (s *Server) deliver(sess *session, src mux.Addr, payload []byte) {
 	p := sess.peer.Load()
@@ -164,7 +195,12 @@ func (s *Server) deliver(sess *session, src mux.Addr, payload []byte) {
 	if err != nil {
 		return
 	}
-	p.conn.WriteToUDP(sess.send.seal(typeData, append(b, payload...)), p.addr)
+	pkt := sess.send.seal(typeData, append(b, payload...))
+	if s.cfg.OnTraffic != nil && !s.cfg.OnTraffic(sess.owner, 0, int64(len(pkt)), 0, 1) {
+		go s.remove(sess)
+		return
+	}
+	p.conn.WriteToUDP(pkt, p.addr)
 }
 
 func (s *Server) readLoop(conn *net.UDPConn) {
@@ -181,6 +217,16 @@ func (s *Server) readLoop(conn *net.UDPConn) {
 			continue // stranger, garbage or replay: silence
 		}
 		sess := r.owner.(*session)
+		if s.cfg.OnTraffic != nil {
+			var rxPkts int64
+			if typ == typeData {
+				rxPkts = 1
+			}
+			if !s.cfg.OnTraffic(sess.owner, int64(n), 0, rxPkts, 0) {
+				s.remove(sess)
+				continue
+			}
+		}
 		// An authenticated packet moves the session to its source address and
 		// to this port, which is what lets the client change ports on both
 		// ends without a reconnect.
@@ -193,10 +239,19 @@ func (s *Server) readLoop(conn *net.UDPConn) {
 			}
 		case typeSizeProbe:
 			if reply := sess.sizeReply(payload, from.AddrPort()); reply != nil {
+				if s.cfg.OnTraffic != nil && !s.cfg.OnTraffic(sess.owner, 0, int64(len(reply)), 0, 0) {
+					s.remove(sess)
+					continue
+				}
 				conn.WriteToUDP(reply, from)
 			}
 		case typePing:
-			conn.WriteToUDP(sess.send.seal(typePong, nil), from)
+			pong := sess.send.seal(typePong, nil)
+			if s.cfg.OnTraffic != nil && !s.cfg.OnTraffic(sess.owner, 0, int64(len(pong)), 0, 0) {
+				s.remove(sess)
+				continue
+			}
+			conn.WriteToUDP(pong, from)
 		case typeClose:
 			s.remove(sess)
 		}

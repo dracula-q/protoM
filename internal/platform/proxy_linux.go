@@ -436,7 +436,7 @@ func (d *linuxProxyDriver) readKDE(t linuxProxyTools) (ProxyState, error) {
 
 func (d *linuxProxyDriver) writeKDE(t linuxProxyTools, state ProxyState) error {
 	writeKey := func(key, value string) error {
-		_, err := d.run(t.kwrite, "--file", t.kioslaverc, "--group", "Proxy Settings", "--key", key, value)
+		_, err := d.run(t.kwrite, "--file", t.kioslaverc, "--group", "Proxy Settings", "--key", key, "--", value)
 		return err
 	}
 
@@ -474,7 +474,7 @@ func (d *linuxProxyDriver) writeKDE(t linuxProxyTools, state ProxyState) error {
 	}
 
 	if t.dbusSend != "" {
-		if _, err := d.run(t.dbusSend, "--type=signal", "/KIO/Scheduler", "org.kde.KIO.Scheduler.reparseSlaveConfiguration", "string:''"); err != nil {
+		if _, err := d.run(t.dbusSend, "--type=signal", "/KIO/Scheduler", "org.kde.KIO.Scheduler.reparseSlaveConfiguration", "string:"); err != nil {
 			errs = append(errs, err)
 		}
 	}

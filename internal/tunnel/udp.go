@@ -58,8 +58,9 @@ func (f *udpFlow) close() {
 // IP:port so all outbound UDP packets from one client socket share a single
 // stable NAT mapping on the protoM exit server.
 type udpClientAssoc struct {
-	client netip.AddrPort
-	dgram  balance.Datagrams
+	client   netip.AddrPort
+	dgram    balance.Datagrams
+	closedCh chan struct{}
 
 	mu         sync.Mutex
 	flows      map[netip.AddrPort]*udpFlow // keyed by original dst IP:port
@@ -75,6 +76,9 @@ func (a *udpClientAssoc) close() {
 		return
 	}
 	a.closed = true
+	if a.closedCh != nil {
+		close(a.closedCh)
+	}
 	d := a.dgram
 	flows := make([]*udpFlow, 0, len(a.flows))
 	for _, f := range a.flows {
@@ -193,6 +197,7 @@ func (t *udpTable) getOrCreateAssoc(client netip.AddrPort) (*udpClientAssoc, err
 
 	assoc := &udpClientAssoc{
 		client:     client,
+		closedCh:   make(chan struct{}),
 		flows:      make(map[netip.AddrPort]*udpFlow),
 		pendingDNS: make(map[uint16]*udpFlow),
 	}
@@ -217,7 +222,37 @@ func (t *udpTable) getOrCreateAssoc(client netip.AddrPort) (*udpClientAssoc, err
 	}
 	t.assocs[client] = assoc
 	t.mu.Unlock()
+
+	if lostCh := dgram.Lost(); lostCh != nil {
+		go func(a *udpClientAssoc, lost <-chan struct{}) {
+			select {
+			case <-lost:
+				t.invalidateAssoc(a)
+			case <-a.closedCh:
+			case <-t.st.ctx.Done():
+			}
+		}(assoc, lostCh)
+	}
 	return assoc, nil
+}
+
+func (t *udpTable) invalidateAssoc(a *udpClientAssoc) {
+	if a == nil {
+		return
+	}
+	t.mu.Lock()
+	if cur, ok := t.assocs[a.client]; ok && cur == a {
+		delete(t.assocs, a.client)
+	}
+	t.mu.Unlock()
+	a.close()
+}
+
+func (t *udpTable) isClosed() bool {
+	t.mu.Lock()
+	c := t.closed
+	t.mu.Unlock()
+	return c
 }
 
 func (t *udpTable) registerFlow(flow *udpFlow, assoc *udpClientAssoc) bool {
@@ -332,11 +367,22 @@ func (t *udpTable) serveFlow(flow *udpFlow) {
 	defer t.st.wg.Done()
 	defer flow.close()
 
-	assoc, err := t.getOrCreateAssoc(flow.key.client)
-	if err != nil {
-		return
+	var assoc *udpClientAssoc
+	for attempt := 0; attempt < 2; attempt++ {
+		var err error
+		assoc, err = t.getOrCreateAssoc(flow.key.client)
+		if err != nil {
+			return
+		}
+		if t.registerFlow(flow, assoc) {
+			break
+		}
+		assoc = nil
+		if t.isClosed() {
+			return
+		}
 	}
-	if !t.registerFlow(flow, assoc) {
+	if assoc == nil {
 		return
 	}
 	defer t.removeFlow(flow)
@@ -367,6 +413,7 @@ func (t *udpTable) serveFlow(flow *udpFlow) {
 			assoc.mu.Unlock()
 		}
 		if err := assoc.dgram.Send(flow.forwardDst, buf[:n]); err != nil {
+			t.invalidateAssoc(assoc)
 			return
 		}
 	}

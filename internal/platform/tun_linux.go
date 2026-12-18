@@ -280,6 +280,7 @@ type linuxTunController struct {
 	routeDNSRollbks []func() error
 	ownedBypass     map[string]linuxBypassRoute
 	ownedRules      map[string]linuxPolicyRule
+	bypassEndpoints []BypassEndpoint
 	policyTableUsed bool
 	policyTableV6   bool
 	bypassJournal   string
@@ -423,9 +424,13 @@ func (c *linuxTunController) Close() error {
 }
 
 // UpdateBypassIPs dynamically updates host bypass routes (or scoped policy
-// rules) for the provided server IPs without clobbering pre-existing foreign routes.
+// rules) for the provided server IPs without clobbering pre-existing foreign
+// routes or downgrading previously configured endpoint port/proto scoping.
 func (c *linuxTunController) UpdateBypassIPs(ips []netip.Addr) error {
-	return c.UpdateBypassEndpoints(ips, nil)
+	c.mu.Lock()
+	projected := projectEndpointsForIPs(c.bypassEndpoints, ips)
+	c.mu.Unlock()
+	return c.UpdateBypassEndpoints(ips, projected)
 }
 
 // UpdateBypassEndpoints dynamically updates host bypass routes or scoped policy
@@ -436,6 +441,9 @@ func (c *linuxTunController) UpdateBypassEndpoints(ips []netip.Addr, endpoints [
 
 	if c.closed {
 		return os.ErrClosed
+	}
+	if len(endpoints) > 0 {
+		c.bypassEndpoints = slices.Clone(endpoints)
 	}
 	if !c.routeDefault {
 		return nil
@@ -727,6 +735,7 @@ func setupLinuxTunNet(actualName string, cfg TunConfig, ops linuxTunOps) (*linux
 		allowDirectBypass: cfg.AllowDirectBypass,
 		ops:               ops,
 		bypassCIDRs:       normCIDRs,
+		bypassEndpoints:   slices.Clone(cfg.BypassEndpoints),
 		ownedBypass:       make(map[string]linuxBypassRoute),
 		ownedRules:        make(map[string]linuxPolicyRule),
 		bypassJournal:     ops.bypassJournalPath,
@@ -1083,23 +1092,44 @@ func queryLinuxDefaultRoute() (linuxDefaultRoute, error) {
 }
 
 func parseLinuxDefaultRoute(output string) (linuxDefaultRoute, error) {
+	var fallback linuxDefaultRoute
+	hasFallback := false
 	for _, line := range strings.Split(output, "\n") {
 		fields := strings.Fields(line)
 		if len(fields) < 3 || fields[0] != "default" {
 			continue
 		}
 		var r linuxDefaultRoute
-		for i := 1; i+1 < len(fields); i++ {
+		linkDown := false
+		for i := 1; i < len(fields); i++ {
 			switch fields[i] {
 			case "via":
-				r.Gateway = fields[i+1]
+				if i+1 < len(fields) {
+					r.Gateway = fields[i+1]
+					i++
+				}
 			case "dev":
-				r.Dev = fields[i+1]
+				if i+1 < len(fields) {
+					r.Dev = fields[i+1]
+					i++
+				}
+			case "linkdown":
+				linkDown = true
 			}
 		}
-		if r.Gateway != "" || r.Dev != "" {
+		if r.Gateway == "" && r.Dev == "" {
+			continue
+		}
+		if !linkDown {
 			return r, nil
 		}
+		if !hasFallback {
+			fallback = r
+			hasFallback = true
+		}
+	}
+	if hasFallback {
+		return fallback, nil
 	}
 	return linuxDefaultRoute{}, errors.New("no default route found")
 }

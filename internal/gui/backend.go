@@ -179,6 +179,7 @@ type LiveBackend struct {
 	engine            *core.Engine
 	extraCache        map[string]profileCachedConfig
 	addrCache         *serverAddrCache
+	starting          bool
 	logs              *logbuf.Ring
 	throughput        *logbuf.ThroughputHistory
 
@@ -1717,9 +1718,23 @@ func (b *LiveBackend) selectKillSwitchHook(opts LiveBackendOptions) core.KillSwi
 
 func (b *LiveBackend) StartSession(ctx context.Context, profileID string, mode core.Mode) (uint64, error) {
 	b.mu.Lock()
+	if b.starting {
+		b.mu.Unlock()
+		return 0, core.ErrBusy
+	}
+	if snap := b.engine.Snapshot(); snap.State == core.StateStarting || snap.State == core.StateRunning || snap.State == core.StateStopping {
+		b.mu.Unlock()
+		return 0, core.ErrBusy
+	}
+	b.starting = true
 	st := b.store
 	opts := b.opts
 	b.mu.Unlock()
+	defer func() {
+		b.mu.Lock()
+		b.starting = false
+		b.mu.Unlock()
+	}()
 
 	if st == nil {
 		return 0, profiles.ErrProfileNotFound
@@ -1780,11 +1795,10 @@ func (b *LiveBackend) StartSession(ctx context.Context, profileID string, mode c
 	}
 
 	b.mu.Lock()
+	prevAddrCache := b.addrCache
 	b.addrCache = addrCache
-
 	b.mu.Unlock()
 
-	b.throughput.Reset()
 	b.logs.Addf(logbuf.LevelInfo, "session", "starting %s session for profile %q (kill_switch=%t)", mode, loaded.Meta.Name, curSettings.KillSwitch)
 
 	sid, err := b.engine.Start(ctx, core.StartRequest{
@@ -1804,12 +1818,13 @@ func (b *LiveBackend) StartSession(ctx context.Context, profileID string, mode c
 	if err != nil {
 		b.mu.Lock()
 		if b.addrCache == addrCache {
-			b.addrCache = nil
+			b.addrCache = prevAddrCache
 		}
 		b.mu.Unlock()
 		b.logs.AddError("session", "start failed", err)
 		return 0, err
 	}
+	b.throughput.Reset()
 	if mode == core.ModeTUN {
 		// tun.up has already installed the new routes and released the old block.
 		b.helperMu.Lock()

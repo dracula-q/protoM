@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -49,13 +51,35 @@ func SanitizeSnapshot(snap core.Snapshot) core.Snapshot {
 	if len(snap.Servers) > 0 {
 		out.Servers = make([]core.ServerSnapshot, len(snap.Servers))
 		for i, s := range snap.Servers {
-			s.Name = Sanitize(s.Name)
+			rawAddr := strings.TrimSpace(s.Address)
+			name := strings.TrimSpace(Sanitize(s.Name))
+			if looksLikeServerAddr(name, rawAddr) {
+				name = fmt.Sprintf("server-%d", s.Index+1)
+			}
+			s.Name = name
 			// Never include raw server IP/host:port in exported diagnostics.
 			s.Address = ""
 			out.Servers[i] = s
 		}
 	}
 	return out
+}
+
+func looksLikeServerAddr(name, rawAddr string) bool {
+	if name == "" {
+		return false
+	}
+	if rawAddr != "" && strings.Contains(name, rawAddr) {
+		return true
+	}
+	if _, _, err := net.SplitHostPort(name); err == nil {
+		return true
+	}
+	trimmed := strings.TrimSuffix(strings.TrimPrefix(name, "["), "]")
+	if _, err := netip.ParseAddr(trimmed); err == nil {
+		return true
+	}
+	return false
 }
 
 // BuildBundle constructs a formatted, strictly redacted JSON diagnostic bundle

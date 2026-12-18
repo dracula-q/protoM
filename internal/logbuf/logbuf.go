@@ -35,8 +35,8 @@ type Entry struct {
 }
 
 var (
-	reSubPathToken = regexp.MustCompile(`(?i)(/sub(?:scription)?s?/)([^/\s?#"'<>)\]}]+)`)
-	reQuerySecret  = regexp.MustCompile(`(?i)([?&](?:token|key|secret|password|passwd|auth|access_token|sub_token)=)([^&\s"'<>)\]}]+)`)
+	reSubPathToken = regexp.MustCompile(`(?i)(/sub(?:scription)?s?/)(\[REDACTED(?:_[A-Z]+)?\]|[^/\s?#"'<>)\]}]+)`)
+	reQuerySecret  = regexp.MustCompile(`(?i)([?&](?:token|key|secret|password|passwd|auth|access_token|sub_token)=)("\[REDACTED(?:_[A-Z]+)?\]"|\[REDACTED(?:_[A-Z]+)?\]|[^&\s"'<>)\]}]+)`)
 )
 
 // Sanitize scrubs protoM links, hex keys/IDs, credentials, auth headers,

@@ -97,19 +97,42 @@ func Diagnose(ctx context.Context, cfg *config.Client, serverIndex int, hooks So
 	return out, nil
 }
 
-// Probe runs a lightweight server probe and updates the active session's server
-// health snapshot if the session ID remains current.
-func (e *Engine) Probe(ctx context.Context, cfg *config.Client, serverIndex int, hooks SocketHooks) (ProbeResult, error) {
-	e.mu.Lock()
-	var sessID uint64
-	if e.active != nil {
-		sessID = e.active.id
-		if cfg == nil && e.active.published && e.active.runtime != nil {
-			cfg = e.active.runtime.Config
-		}
+func sameServerConfig(a, b *config.Client, serverIndex int) bool {
+	if a == nil || b == nil {
+		return false
 	}
-	e.mu.Unlock()
+	if a == b {
+		return true
+	}
+	sa, errA := a.Servers()
+	sb, errB := b.Servers()
+	if errA != nil || errB != nil || serverIndex < 0 || serverIndex >= len(sa) || len(sa) != len(sb) {
+		return false
+	}
+	return sa[serverIndex].Server == sb[serverIndex].Server &&
+		sa[serverIndex].Epoch == sb[serverIndex].Epoch &&
+		sa[serverIndex].UserID == sb[serverIndex].UserID
+}
 
+func (e *Engine) resolveDiagTarget(cfg *config.Client, serverIndex int) (*config.Client, uint64) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.active == nil || !e.active.published || e.active.runtime == nil {
+		return cfg, 0
+	}
+	if cfg == nil {
+		return e.active.runtime.Config, e.active.id
+	}
+	if sameServerConfig(cfg, e.active.runtime.Config, serverIndex) {
+		return cfg, e.active.id
+	}
+	return cfg, 0
+}
+
+// Probe runs a lightweight server probe and updates the active session's server
+// health snapshot if probing the active session's own config.
+func (e *Engine) Probe(ctx context.Context, cfg *config.Client, serverIndex int, hooks SocketHooks) (ProbeResult, error) {
+	cfg, sessID := e.resolveDiagTarget(cfg, serverIndex)
 	res, err := Probe(ctx, cfg, serverIndex, hooks)
 	if sessID != 0 {
 		e.recordServerProbe(sessID, serverIndex, res.Reachable, res.LatencyMs)
@@ -118,18 +141,9 @@ func (e *Engine) Probe(ctx context.Context, cfg *config.Client, serverIndex int,
 }
 
 // Diagnose runs an explicit full diagnostic check and updates the active
-// session's server health snapshot if the session ID remains current.
+// session's server health snapshot if diagnosing the active session's own config.
 func (e *Engine) Diagnose(ctx context.Context, cfg *config.Client, serverIndex int, hooks SocketHooks, progress func(string)) (DiagnoseResult, error) {
-	e.mu.Lock()
-	var sessID uint64
-	if e.active != nil {
-		sessID = e.active.id
-		if cfg == nil && e.active.published && e.active.runtime != nil {
-			cfg = e.active.runtime.Config
-		}
-	}
-	e.mu.Unlock()
-
+	cfg, sessID := e.resolveDiagTarget(cfg, serverIndex)
 	res, err := Diagnose(ctx, cfg, serverIndex, hooks, progress)
 	if sessID != 0 && ctx.Err() == nil {
 		e.recordServerProbe(sessID, serverIndex, res.Connected, res.HandshakeMs)

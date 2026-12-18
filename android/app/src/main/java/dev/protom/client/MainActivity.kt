@@ -7,7 +7,6 @@ import android.app.PendingIntent
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ComponentName
-import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
@@ -18,10 +17,8 @@ import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
-import android.os.Environment
 import android.os.IBinder
 import android.os.LocaleList
-import android.provider.MediaStore
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -37,15 +34,20 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import androidx.lifecycle.viewModelScope
 import dev.protom.client.state.ActiveSheet
 import dev.protom.client.state.BootPreferences
 import dev.protom.client.state.ClientStateController
+import dev.protom.client.state.Formatters
 import dev.protom.client.state.InstalledAppInfo
 import dev.protom.client.state.LocaleHelper
 import dev.protom.client.state.MobileControllerGateway
 import dev.protom.client.state.SettingsTab
+import dev.protom.client.state.SettingsUi
 import dev.protom.client.state.ToastStrings
 import dev.protom.client.ui.DiagnosticsSheet
 import dev.protom.client.ui.MainScreen
@@ -64,6 +66,102 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
 
+class MainActivityViewModel : ViewModel() {
+
+    interface HostBridge {
+        fun currentService(): ProtomVpnService?
+        fun startVpn(profileId: String)
+        fun stopVpn()
+        fun clearClipboard()
+        fun applyLanguage(language: String)
+        suspend fun loadInstalledApps(): List<InstalledAppInfo>
+        fun disengageKillSwitch()
+        fun openSystemVpnSettings()
+        fun installApk(apkPath: String)
+        fun updateDownloadDir(): String
+        fun syncBootPreferences(settings: SettingsUi, activeProfileName: String)
+        fun isVpnPermissionGranted(): Boolean
+        fun copyLogsText(text: String)
+        fun shareDiagnosticBundle(bundleJson: String)
+        fun toastStrings(): ToastStrings
+    }
+
+    @Volatile
+    private var host: HostBridge? = null
+
+    private val dynamicToasts = object : ToastStrings {
+        private fun cur(): ToastStrings = host?.toastStrings() ?: ToastStrings.Default
+        override fun alreadyStarting(): String = cur().alreadyStarting()
+        override fun imported(name: String): String = cur().imported(name)
+        override fun importedClipboardCleared(name: String): String = cur().importedClipboardCleared(name)
+        override fun renameFailed(): String = cur().renameFailed()
+        override fun disconnectToDelete(): String = cur().disconnectToDelete()
+        override fun profileDeleted(): String = cur().profileDeleted()
+        override fun deleteFailed(): String = cur().deleteFailed()
+        override fun storageActive(): String = cur().storageActive()
+        override fun storageStillUnavailable(): String = cur().storageStillUnavailable()
+        override fun subscriptionAdded(): String = cur().subscriptionAdded()
+        override fun subscriptionUpdated(): String = cur().subscriptionUpdated()
+        override fun subscriptionRemoved(): String = cur().subscriptionRemoved()
+        override fun subscriptionUpdateFailed(): String = cur().subscriptionUpdateFailed()
+        override fun killSwitchDisengaged(): String = cur().killSwitchDisengaged()
+        override fun settingsSaved(): String = cur().settingsSaved()
+        override fun splitTunnelSaved(): String = cur().splitTunnelSaved()
+        override fun upToDate(): String = cur().upToDate()
+        override fun updateDownloaded(): String = cur().updateDownloaded()
+        override fun updateCheckFailed(reason: String): String = cur().updateCheckFailed(reason)
+        override fun updateDownloadFailed(reason: String): String = cur().updateDownloadFailed(reason)
+        override fun logsCopied(): String = cur().logsCopied()
+        override fun logsCleared(): String = cur().logsCleared()
+        override fun bundleExportFailed(): String = cur().bundleExportFailed()
+    }
+
+    private val gateway = MobileControllerGateway(
+        controllerProvider = { host?.currentService()?.getController() },
+        retryStorageFn = { host?.currentService()?.retrySecureStorage() ?: false },
+    )
+
+    val stateController: ClientStateController = ClientStateController(
+        gateway = gateway,
+        scope = viewModelScope,
+        ioDispatcher = Dispatchers.IO,
+        onStartVpnRequested = { profileId -> host?.startVpn(profileId) },
+        onStopVpnRequested = { host?.stopVpn() },
+        onClearClipboard = { host?.clearClipboard() },
+        onLanguageChanged = { language -> host?.applyLanguage(language) },
+        onLoadInstalledApps = { host?.loadInstalledApps() ?: emptyList() },
+        onDisengageKillSwitchVpn = { host?.disengageKillSwitch() },
+        onOpenSystemVpnSettings = { host?.openSystemVpnSettings() },
+        onInstallApk = { apkPath -> host?.installApk(apkPath) },
+        updateDownloadDirProvider = { host?.updateDownloadDir().orEmpty() },
+        onSyncBootPreferences = { settings ->
+            val activeName = stateController.state.value.activeProfile?.name.orEmpty()
+            host?.syncBootPreferences(settings, activeName)
+        },
+        isVpnPermissionGranted = { host?.isVpnPermissionGranted() ?: false },
+        onCopyLogsText = { text -> host?.copyLogsText(text) },
+        onShareDiagnosticBundle = { bundleJson -> host?.shareDiagnosticBundle(bundleJson) },
+        toastStrings = dynamicToasts,
+        abiLabel = Build.SUPPORTED_ABIS.firstOrNull() ?: "arm64-v8a",
+    )
+
+    fun attachHost(bridge: HostBridge) {
+        host = bridge
+    }
+
+    fun detachHost(bridge: HostBridge) {
+        if (host === bridge) {
+            host = null
+        }
+    }
+
+    override fun onCleared() {
+        host = null
+        stateController.clearSensitiveBuffers()
+        super.onCleared()
+    }
+}
+
 class MainActivity : ComponentActivity() {
 
     private var vpnService: ProtomVpnService? = null
@@ -73,7 +171,9 @@ class MainActivity : ComponentActivity() {
     private var serviceErrorsJob: Job? = null
     private var serviceKillSwitchJob: Job? = null
 
+    private lateinit var viewModel: MainActivityViewModel
     private lateinit var stateController: ClientStateController
+    private lateinit var hostBridge: MainActivityViewModel.HostBridge
 
     private val vpnConsentLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -147,11 +247,6 @@ class MainActivity : ComponentActivity() {
         )
         super.onCreate(savedInstanceState)
 
-        val gateway = MobileControllerGateway(
-            controllerProvider = { vpnService?.getController() },
-            retryStorageFn = { vpnService?.retrySecureStorage() ?: false },
-        )
-
         val localizedToasts = object : ToastStrings {
             override fun alreadyStarting(): String = getString(R.string.toast_already_starting)
             override fun imported(name: String): String = getString(R.string.toast_imported, name)
@@ -178,31 +273,32 @@ class MainActivity : ComponentActivity() {
             override fun bundleExportFailed(): String = getString(R.string.toast_bundle_export_failed)
         }
 
-        val primaryAbi = Build.SUPPORTED_ABIS.firstOrNull() ?: "arm64-v8a"
-        stateController = ClientStateController(
-            gateway = gateway,
-            scope = lifecycleScope,
-            ioDispatcher = Dispatchers.IO,
-            onStartVpnRequested = { profileId -> requestVpnStart(profileId) },
-            onStopVpnRequested = { stopVpnSession() },
-            onClearClipboard = { clearClipboardSafely() },
-            onLanguageChanged = { language -> applyAppLanguage(language) },
-            onLoadInstalledApps = { queryInstalledApps() },
-            onDisengageKillSwitchVpn = { disengageKillSwitchVpn() },
-            onOpenSystemVpnSettings = { openSystemVpnSettings() },
-            onInstallApk = { apkPath -> installDownloadedApk(apkPath) },
-            updateDownloadDirProvider = { getUpdateStagingDir().absolutePath },
-            onSyncBootPreferences = { settings ->
-                val activeName = stateController.state.value.activeProfile?.name.orEmpty()
-                BootPreferences.syncFromSettings(this, settings, activeName)
-                ProtomTileService.requestRefresh(this)
-            },
-            isVpnPermissionGranted = { runCatching { VpnService.prepare(this) == null }.getOrDefault(false) },
-            onCopyLogsText = { text -> copySanitizedLogs(text) },
-            onShareDiagnosticBundle = { bundleJson -> shareDiagnosticBundle(bundleJson) },
-            toastStrings = localizedToasts,
-            abiLabel = primaryAbi,
-        )
+        hostBridge = object : MainActivityViewModel.HostBridge {
+            override fun currentService(): ProtomVpnService? = this@MainActivity.vpnService
+            override fun startVpn(profileId: String) = this@MainActivity.requestVpnStart(profileId)
+            override fun stopVpn() = this@MainActivity.stopVpnSession()
+            override fun clearClipboard() = this@MainActivity.clearClipboardSafely()
+            override fun applyLanguage(language: String) = this@MainActivity.applyAppLanguage(language)
+            override suspend fun loadInstalledApps(): List<InstalledAppInfo> = this@MainActivity.queryInstalledApps()
+            override fun disengageKillSwitch() = this@MainActivity.disengageKillSwitchVpn()
+            override fun openSystemVpnSettings() = this@MainActivity.openSystemVpnSettings()
+            override fun installApk(apkPath: String) = this@MainActivity.installDownloadedApk(apkPath)
+            override fun updateDownloadDir(): String = this@MainActivity.getUpdateStagingDir().absolutePath
+            override fun syncBootPreferences(settings: SettingsUi, activeProfileName: String) {
+                BootPreferences.syncFromSettings(this@MainActivity, settings, activeProfileName)
+                ProtomTileService.requestRefresh(this@MainActivity)
+            }
+            override fun isVpnPermissionGranted(): Boolean =
+                runCatching { VpnService.prepare(this@MainActivity) == null }.getOrDefault(false)
+            override fun copyLogsText(text: String) = this@MainActivity.copySanitizedLogs(text)
+            override fun shareDiagnosticBundle(bundleJson: String) = this@MainActivity.shareDiagnosticBundle(bundleJson)
+            override fun toastStrings(): ToastStrings = localizedToasts
+        }
+
+        viewModel = ViewModelProvider(this)[MainActivityViewModel::class.java]
+        viewModel.attachHost(hostBridge)
+        stateController = viewModel.stateController
+        handlePackageInstallerIntent(intent)
 
         // 1 Hz telemetry snapshot tick ONLY while foregrounded and session is active.
         lifecycleScope.launch {
@@ -300,8 +396,17 @@ class MainActivity : ComponentActivity() {
         serviceKillSwitchJob?.cancel()
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handlePackageInstallerIntent(intent)
+    }
+
     override fun onDestroy() {
-        if (::stateController.isInitialized) {
+        if (::viewModel.isInitialized && ::hostBridge.isInitialized) {
+            viewModel.detachHost(hostBridge)
+        }
+        if (!isChangingConfigurations && ::stateController.isInitialized) {
             stateController.clearSensitiveBuffers()
         }
         super.onDestroy()
@@ -404,8 +509,9 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun getUpdateStagingDir(): File {
-        val base = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: cacheDir
-        return File(base, "updates").apply { mkdirs() }
+        // Keep verified update APKs strictly inside app-private internal storage
+        // rather than shared external storage to prevent cross-app tampering.
+        return File(filesDir, "updates").apply { mkdirs() }
     }
 
     private fun installDownloadedApk(apkPath: String) {
@@ -425,44 +531,12 @@ class MainActivity : ComponentActivity() {
 
         lifecycleScope.launch {
             val started = withContext(Dispatchers.IO) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    launchApkViaMediaStore(apkFile)
-                } else {
-                    installApkViaPackageInstaller(apkFile)
-                }
+                installApkViaPackageInstaller(apkFile)
             }
             if (!started) {
                 stateController.showToast(getString(R.string.update_download_failed, "installer unavailable"))
             }
         }
-    }
-
-    private fun launchApkViaMediaStore(apkFile: File): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
-        return runCatching {
-            val values = ContentValues().apply {
-                put(MediaStore.Downloads.DISPLAY_NAME, apkFile.name)
-                put(MediaStore.Downloads.MIME_TYPE, "application/vnd.android.package-archive")
-                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/protoM")
-                put(MediaStore.Downloads.IS_PENDING, 1)
-            }
-            val resolver = contentResolver
-            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return false
-            resolver.openOutputStream(uri)?.use { out ->
-                apkFile.inputStream().use { input -> input.copyTo(out) }
-            } ?: return false
-            val doneValues = ContentValues().apply {
-                put(MediaStore.Downloads.IS_PENDING, 0)
-            }
-            resolver.update(uri, doneValues, null, null)
-
-            val installIntent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(uri, "application/vnd.android.package-archive")
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            startActivity(installIntent)
-            true
-        }.getOrDefault(false)
     }
 
     private fun installApkViaPackageInstaller(apkFile: File): Boolean {
@@ -475,7 +549,10 @@ class MainActivity : ComponentActivity() {
                     apkFile.inputStream().use { input -> input.copyTo(out) }
                     session.fsync(out)
                 }
-                val callbackIntent = Intent(this, MainActivity::class.java)
+                val callbackIntent = Intent(this, MainActivity::class.java).apply {
+                    action = ACTION_INSTALL_RESULT
+                    addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                }
                 val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
                 } else {
@@ -486,6 +563,36 @@ class MainActivity : ComponentActivity() {
             }
             true
         }.getOrDefault(false)
+    }
+
+    private fun handlePackageInstallerIntent(intent: Intent?) {
+        if (intent?.action != ACTION_INSTALL_RESULT) return
+        val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
+        when (status) {
+            PackageInstaller.STATUS_PENDING_USER_ACTION -> {
+                val confirmIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(Intent.EXTRA_INTENT)
+                }
+                if (confirmIntent != null) {
+                    runCatching { startActivity(confirmIntent) }.onFailure {
+                        stateController.showToast(getString(R.string.update_download_failed, "installer prompt failed"))
+                    }
+                }
+            }
+            PackageInstaller.STATUS_SUCCESS, PackageInstaller.STATUS_FAILURE_ABORTED -> Unit
+            else -> {
+                val rawMsg = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)
+                val reason = Formatters.sanitizeText(rawMsg).ifEmpty { "status $status" }
+                stateController.showToast(getString(R.string.update_download_failed, reason))
+            }
+        }
+    }
+
+    companion object {
+        private const val ACTION_INSTALL_RESULT = "dev.protom.client.action.INSTALL_RESULT"
     }
 
     private fun maybeRequestNotificationPermission() {

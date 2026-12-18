@@ -632,16 +632,41 @@ func (r *appRunner) cmdStart(ctx context.Context, args []string) int {
 	extraSecrets := collectProfileSecrets(loaded.Config)
 
 	engine := core.NewEngine()
+	sigCtx, sigStop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer sigStop()
+
+	runCtx, runCancel := context.WithCancel(sigCtx)
+	defer runCancel()
+
 	var (
-		stopOnce sync.Once
-		stopErr  error
-		exitOnce sync.Once
-		exitCh   = make(chan struct{})
+		lifeMu        sync.Mutex
+		stopRequested bool
+		engineStarted bool
+		startupOnce   sync.Once
+		startupDone   = make(chan struct{})
+		stopOnce      sync.Once
+		stopErr       error
+		exitOnce      sync.Once
+		exitCh        = make(chan struct{})
 	)
+	finishStartup := func(started bool) {
+		startupOnce.Do(func() {
+			lifeMu.Lock()
+			engineStarted = started
+			lifeMu.Unlock()
+			close(startupDone)
+		})
+	}
 	triggerExit := func() {
 		exitOnce.Do(func() { close(exitCh) })
 	}
 	stopEngine := func() error {
+		lifeMu.Lock()
+		started := engineStarted
+		lifeMu.Unlock()
+		if !started {
+			return nil
+		}
 		stopOnce.Do(func() {
 			sctx, cancel := context.WithTimeout(context.Background(), stopTimeoutDefault)
 			defer cancel()
@@ -651,13 +676,22 @@ func (r *appRunner) cmdStart(ctx context.Context, args []string) int {
 	}
 
 	// Bind local control IPC BEFORE mutating OS proxy/routes so duplicate owners fail fast.
-	ipcSrv, err := platform.NewIPCServer(*ipcPath, func(_ context.Context, _ platform.IPCPeer, req platform.IPCRequest) (any, error) {
+	ipcSrv, err := platform.NewIPCServer(*ipcPath, func(reqCtx context.Context, _ platform.IPCPeer, req platform.IPCRequest) (any, error) {
 		switch req.Op {
 		case platform.IPCOpPing:
 			return map[string]any{"pong": true, "pid": os.Getpid()}, nil
 		case platform.IPCOpStatus:
 			return redactSnapshot(engine.Snapshot(), extraSecrets...), nil
 		case platform.IPCOpStop:
+			lifeMu.Lock()
+			stopRequested = true
+			lifeMu.Unlock()
+			runCancel()
+			select {
+			case <-startupDone:
+			case <-reqCtx.Done():
+				return nil, reqCtx.Err()
+			}
 			err := stopEngine()
 			// Schedule exit slightly after handler returns so IPCServer writes the
 			// clean JSON acknowledgement before closing the socket.
@@ -675,6 +709,20 @@ func (r *appRunner) cmdStart(ctx context.Context, args []string) int {
 		return 1
 	}
 	defer ipcSrv.Close()
+	// Ensure any waiting IPCOpStop handler unblocks and finishes sending its JSON
+	// response BEFORE ipcSrv.Close() tears down the socket.
+	defer func() {
+		finishStartup(false)
+		lifeMu.Lock()
+		stoppedViaIPC := stopRequested
+		lifeMu.Unlock()
+		if stoppedViaIPC {
+			select {
+			case <-exitCh:
+			case <-time.After(2 * time.Second):
+			}
+		}
+	}()
 
 	ipcServeErr := make(chan error, 1)
 	go func() {
@@ -695,7 +743,7 @@ func (r *appRunner) cmdStart(ctx context.Context, args []string) int {
 	}
 
 	if mode == core.ModeTUN && r.openTun == nil {
-		ep, err := desktopshared.EnsureTunHelper(ctx, *helperIPC)
+		ep, err := desktopshared.EnsureTunHelper(runCtx, *helperIPC)
 		if err != nil {
 			r.logf("error: prepare TUN helper: %s", profiles.RedactError(err))
 			return 1
@@ -717,7 +765,7 @@ func (r *appRunner) cmdStart(ctx context.Context, args []string) int {
 		// touching OS routes.
 		addrCache = newServerAddrCache(loaded.Servers, r.resolveHost)
 		addrCache.SetFallbackLookup(desktopshared.BuildFallbackHostLookup(stateDir, *memoryOnly, *helperIPC))
-		if _, err := addrCache.PrimeAndValidate(ctx); err != nil {
+		if _, err := addrCache.PrimeAndValidate(runCtx); err != nil {
 			r.logf("error: start session: %s", profiles.SanitizeWithSecrets(err.Error(), extraSecrets...))
 			return 1
 		}
@@ -745,8 +793,10 @@ func (r *appRunner) cmdStart(ctx context.Context, args []string) int {
 		}
 	}
 
-	sigCtx, sigStop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
-	defer sigStop()
+	if runCtx.Err() != nil {
+		r.logf("session start cancelled before launch")
+		return 0
+	}
 
 	startReq := core.StartRequest{
 		Mode:                mode,
@@ -764,10 +814,26 @@ func (r *appRunner) cmdStart(ctx context.Context, args []string) int {
 		KillSwitchHook:      ksHook,
 	}
 
-	sid, err := engine.Start(sigCtx, startReq)
+	sid, err := engine.Start(runCtx, startReq)
 	if err != nil {
 		r.logf("error: start session: %s", profiles.SanitizeWithSecrets(err.Error(), extraSecrets...))
 		return 1
+	}
+	finishStartup(true)
+
+	lifeMu.Lock()
+	alreadyStopped := stopRequested
+	lifeMu.Unlock()
+	if alreadyStopped {
+		finalErr := stopEngine()
+		finalSnap := redactSnapshot(engine.Snapshot(), extraSecrets...)
+		if finalErr != nil {
+			r.logf("session %d stopped with error (state=%s): %s",
+				sid, finalSnap.State, profiles.SanitizeWithSecrets(finalErr.Error(), extraSecrets...))
+			return 1
+		}
+		r.logf("session %d stopped cleanly (state=%s)", sid, finalSnap.State)
+		return 0
 	}
 
 	// Monitor host sleep/wake transitions while session is active so transport

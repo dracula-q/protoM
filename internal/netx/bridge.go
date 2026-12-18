@@ -50,12 +50,16 @@ func Bridge(local net.Conn, localR io.Reader, stream TunnelStream, remoteR io.Re
 	}
 	var wg sync.WaitGroup
 	wg.Add(2)
+	fail := func() {
+		stream.Reset()
+		local.Close()
+	}
 
 	// stream -> local
 	go func() {
 		defer wg.Done()
 		if _, err := io.Copy(local, remoteR); err != nil {
-			local.Close()
+			fail()
 			return
 		}
 		if cw, ok := local.(interface{ CloseWrite() error }); ok {
@@ -67,7 +71,7 @@ func Bridge(local net.Conn, localR io.Reader, stream TunnelStream, remoteR io.Re
 	go func() {
 		defer wg.Done()
 		if _, err := io.Copy(stream, localR); err != nil {
-			stream.Reset()
+			fail()
 			return
 		}
 		stream.Close()

@@ -148,6 +148,7 @@ type UI struct {
 
 	// Profiles sheet widgets & write-only import buffer (§5.5, §6.1-6.4).
 	sheetScrimBtn    widget.Clickable
+	sheetSurfaceTag  int
 	sheetCloseBtn    widget.Clickable
 	profilesList     widget.List
 	profileRowClicks []profileRowWidgets
@@ -822,24 +823,25 @@ func (u *UI) layoutMainColumn(gtx layout.Context, snap core.Snapshot) (animating
 			u.OpenSheet(SheetSettings, gtx.Now)
 		}
 	}
-	if u.footerUpdateBtn.Clicked(gtx) && u.activeSheet == SheetNone {
+	sheetClosed := u.activeSheet == SheetNone && u.closingSheet == SheetNone
+	if u.footerUpdateBtn.Clicked(gtx) && sheetClosed {
 		u.set.tab = settingsTabUpdates
 		u.OpenSheet(SheetSettings, gtx.Now)
 	}
-	if u.profileTitleBtn.Clicked(gtx) && u.activeSheet == SheetNone {
+	if u.profileTitleBtn.Clicked(gtx) && sheetClosed {
 		u.OpenSheet(SheetProfiles, gtx.Now)
 	}
-	if u.serverRowNavBtn.Clicked(gtx) && u.activeSheet == SheetNone {
+	if u.serverRowNavBtn.Clicked(gtx) && sheetClosed {
 		u.diagTab = diagTabDiagnostics
 		u.OpenSheet(SheetDiagnostics, gtx.Now)
 	}
 	modes := [3]core.Mode{core.ModeLocal, core.ModeSystemProxy, core.ModeTUN}
 	for i := 0; i < 3; i++ {
-		if u.modeSegmentBtns[i].Clicked(gtx) && u.activeSheet == SheetNone {
+		if u.modeSegmentBtns[i].Clicked(gtx) && sheetClosed {
 			u.SelectMode(modes[i])
 		}
 	}
-	if u.connectBtn.Clicked(gtx) && u.activeSheet == SheetNone {
+	if u.connectBtn.Clicked(gtx) && sheetClosed {
 		u.triggerConnectAction(gtx.Now)
 	}
 

@@ -8,6 +8,25 @@ import (
 	"path/filepath"
 )
 
+// UpdateNamedUsers performs a read-modify-write of path.
+func UpdateNamedUsers(path string, fn func(users []NamedUser) ([]NamedUser, bool, error)) ([]NamedUser, error) {
+	cur, err := LoadNamedUsers(path)
+	if err != nil {
+		return nil, err
+	}
+	updated, changed, err := fn(cur)
+	if err != nil {
+		return nil, err
+	}
+	if !changed {
+		return cur, nil
+	}
+	if err := SaveNamedUsers(path, updated); err != nil {
+		return nil, err
+	}
+	return updated, nil
+}
+
 // SaveNamedUsers atomically writes users to path.
 func SaveNamedUsers(path string, users []NamedUser) error {
 	entries := make([]UserEntry, len(users))

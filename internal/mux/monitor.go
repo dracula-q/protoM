@@ -46,10 +46,6 @@ func (c *Conn) checkStall(now time.Time) bool {
 // connection, which destroys whatever the peer has not read yet. So: stop
 // writing, send a FIN, and keep reading until the peer's FIN, for a bounded time.
 func (c *Conn) closeGracefully() {
-	cw, ok := c.rwc.(interface{ CloseWrite() error })
-	if !ok {
-		return
-	}
 	close(c.stopWrite)
 	timer := time.NewTimer(gracefulCloseWait)
 	defer timer.Stop()
@@ -58,6 +54,10 @@ func (c *Conn) closeGracefully() {
 	case <-c.dying:
 		return
 	case <-timer.C:
+		return
+	}
+	cw, ok := c.rwc.(interface{ CloseWrite() error })
+	if !ok {
 		return
 	}
 	if cw.CloseWrite() != nil {

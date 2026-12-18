@@ -1,6 +1,8 @@
 package profiles
 
 import (
+	"errors"
+	"os"
 	"path/filepath"
 	"sync"
 )
@@ -43,6 +45,9 @@ func (s *Store) lockShared() (func(), error) {
 	}
 	mu := getDirMutex(s.dir)
 	mu.RLock()
+	if _, err := os.Stat(s.dir); errors.Is(err, os.ErrNotExist) {
+		return func() { mu.RUnlock() }, nil
+	}
 	fl, err := acquireStoreFileLock(filepath.Join(s.dir, storeLockFileName), false)
 	if err != nil {
 		mu.RUnlock()

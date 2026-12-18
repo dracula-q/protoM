@@ -3,7 +3,6 @@ package transport
 import (
 	"encoding/binary"
 	"io"
-	"net"
 
 	"protom/internal/mux"
 )
@@ -30,28 +29,43 @@ func CheckRequest(download, upload int) []byte {
 	return b
 }
 
+type halfClosePipe struct {
+	r *io.PipeReader
+	w *io.PipeWriter
+}
+
+func (p *halfClosePipe) Read(b []byte) (int, error)  { return p.r.Read(b) }
+func (p *halfClosePipe) Write(b []byte) (int, error) { return p.w.Write(b) }
+func (p *halfClosePipe) CloseWrite() error           { return p.w.Close() }
+func (p *halfClosePipe) Close() error {
+	_ = p.w.Close()
+	return p.r.Close()
+}
+
 func serveCheck() io.ReadWriteCloser {
-	inner, outer := net.Pipe()
+	c2sR, c2sW := io.Pipe()
+	s2cR, s2cW := io.Pipe()
 	go func() {
-		defer inner.Close()
+		defer s2cW.Close()
+		defer c2sR.Close()
 		var hdr [8]byte
-		if _, err := io.ReadFull(inner, hdr[:]); err != nil {
+		if _, err := io.ReadFull(c2sR, hdr[:]); err != nil {
 			return
 		}
 		download := min(binary.BigEndian.Uint32(hdr[:4]), checkMax)
 		upload := min(binary.BigEndian.Uint32(hdr[4:]), checkMax)
-		if _, err := io.CopyN(io.Discard, inner, int64(upload)); err != nil {
+		if _, err := io.CopyN(io.Discard, c2sR, int64(upload)); err != nil {
 			return
 		}
 		// Zeros: the tunnel encrypts them, so the wire sees noise anyway.
 		chunk := make([]byte, 32<<10)
 		for left := int(download); left > 0; {
 			n := min(left, len(chunk))
-			if _, err := inner.Write(chunk[:n]); err != nil {
+			if _, err := s2cW.Write(chunk[:n]); err != nil {
 				return
 			}
 			left -= n
 		}
 	}()
-	return outer
+	return &halfClosePipe{r: s2cR, w: c2sW}
 }

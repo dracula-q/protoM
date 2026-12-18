@@ -123,6 +123,8 @@ type Engine struct {
 	lastStopErr      error
 	killSwitchActive bool
 	killSwitchHook   KillSwitchHook
+	ksDisengaging    bool
+	ksDisengageDone  chan struct{}
 
 	subNext uint64
 	subs    map[uint64]chan Event
@@ -191,7 +193,7 @@ func (e *Engine) Start(ctx context.Context, req StartRequest) (uint64, error) {
 	}
 
 	e.mu.Lock()
-	if e.state != StateIdle && e.state != StateFailed {
+	if (e.state != StateIdle && e.state != StateFailed) || e.ksDisengaging {
 		e.mu.Unlock()
 		return 0, ErrBusy
 	}
@@ -320,14 +322,16 @@ func (e *Engine) Start(ctx context.Context, req StartRequest) (uint64, error) {
 	if err := cfgCopy.ValidateWithOptions(!allowEmptySOCKS5); err != nil {
 		return failStart(&CodedError{Code: "invalid_config", Message: profiles.RedactError(err), Err: err})
 	}
+	needSOCKS := !req.SkipLocalListeners && cfgCopy.SOCKS5 != ""
+	needHTTP := (!req.SkipLocalListeners && cfgCopy.HTTP != "") || req.Mode == ModeSystemProxy
 	if !req.AllowExternalListen {
-		if !req.SkipLocalListeners && cfgCopy.SOCKS5 != "" && !netx.IsLoopbackListen(cfgCopy.SOCKS5) {
+		if needSOCKS && !netx.IsLoopbackListen(cfgCopy.SOCKS5) {
 			return failStart(&CodedError{
 				Code:    string(profiles.CodeExternalListen),
 				Message: fmt.Sprintf("socks5 listen address %q is not loopback; explicit approval required", cfgCopy.SOCKS5),
 			})
 		}
-		if !req.SkipLocalListeners && cfgCopy.HTTP != "" && !netx.IsLoopbackListen(cfgCopy.HTTP) {
+		if needHTTP && cfgCopy.HTTP != "" && !netx.IsLoopbackListen(cfgCopy.HTTP) {
 			return failStart(&CodedError{
 				Code:    string(profiles.CodeExternalListen),
 				Message: fmt.Sprintf("http listen address %q is not loopback; explicit approval required", cfgCopy.HTTP),
@@ -440,7 +444,6 @@ func (e *Engine) Start(ctx context.Context, req StartRequest) (uint64, error) {
 	}
 
 	// 3. Open HTTP listener if configured (always bound in ModeSystemProxy).
-	needHTTP := (!req.SkipLocalListeners && cfgCopy.HTTP != "") || req.Mode == ModeSystemProxy
 	if needHTTP {
 		httpListen := cfgCopy.HTTP
 		if httpListen == "" {
@@ -660,42 +663,93 @@ func (e *Engine) Stop(ctx context.Context) error {
 		e.mu.Lock()
 		switch e.state {
 		case StateIdle:
+			if e.ksDisengaging {
+				done := e.ksDisengageDone
+				e.mu.Unlock()
+				select {
+				case <-done:
+					continue
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
 			if !e.killSwitchActive {
 				e.mu.Unlock()
 				return nil
 			}
 			hook := e.killSwitchHook
+			sid := e.sessionID
+			done := make(chan struct{})
+			e.ksDisengaging = true
+			e.ksDisengageDone = done
 			e.mu.Unlock()
-			if err := e.disengageKillSwitchHook(hook); err != nil {
+			err := e.disengageKillSwitchHook(hook)
+			e.mu.Lock()
+			e.ksDisengaging = false
+			e.ksDisengageDone = nil
+			close(done)
+			if err != nil {
+				e.mu.Unlock()
 				return err
 			}
-			e.mu.Lock()
-			e.emitLocked(Event{
-				SessionID:   e.sessionID,
-				State:       e.state,
-				ServerState: ServerUnknown,
-			})
+			if e.sessionID == sid {
+				e.emitLocked(Event{
+					SessionID:   sid,
+					State:       e.state,
+					ServerState: ServerUnknown,
+				})
+			}
 			e.mu.Unlock()
 			return nil
 		case StateFailed:
+			if e.ksDisengaging {
+				done := e.ksDisengageDone
+				e.mu.Unlock()
+				select {
+				case <-done:
+					continue
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
 			var hook KillSwitchHook
 			if e.killSwitchActive {
 				hook = e.killSwitchHook
 			}
+			sid := e.sessionID
+			if hook == nil {
+				e.state = StateIdle
+				e.active = nil
+				e.emitLocked(Event{
+					SessionID:   sid,
+					State:       StateIdle,
+					ServerState: ServerUnknown,
+				})
+				e.mu.Unlock()
+				return nil
+			}
+			done := make(chan struct{})
+			e.ksDisengaging = true
+			e.ksDisengageDone = done
+			e.mu.Unlock()
+			err := e.disengageKillSwitchHook(hook)
+			e.mu.Lock()
+			e.ksDisengaging = false
+			e.ksDisengageDone = nil
+			close(done)
+			if err != nil {
+				e.mu.Unlock()
+				return err
+			}
 			e.state = StateIdle
 			e.active = nil
-			e.mu.Unlock()
-			if hook != nil {
-				if err := e.disengageKillSwitchHook(hook); err != nil {
-					return err
-				}
+			if e.sessionID == sid {
+				e.emitLocked(Event{
+					SessionID:   sid,
+					State:       StateIdle,
+					ServerState: ServerUnknown,
+				})
 			}
-			e.mu.Lock()
-			e.emitLocked(Event{
-				SessionID:   e.sessionID,
-				State:       e.state,
-				ServerState: ServerUnknown,
-			})
 			e.mu.Unlock()
 			return nil
 		case StateStopping:
@@ -1233,7 +1287,6 @@ func (e *Engine) recordServerActivity(sid uint64, idx int, ok bool) {
 		e.mu.Unlock()
 		return // discard stale activity from an old session
 	}
-	state := e.state
 	e.mu.Unlock()
 
 	sess.obsMu.Lock()
@@ -1255,7 +1308,7 @@ func (e *Engine) recordServerActivity(sid uint64, idx int, ok bool) {
 		if e.active == sess && e.sessionID == sid {
 			e.emitLocked(Event{
 				SessionID:   sid,
-				State:       state,
+				State:       e.state,
 				ServerState: nextAgg,
 			})
 		}
@@ -1270,7 +1323,6 @@ func (e *Engine) recordServerProbe(sid uint64, idx int, reachable bool, latencyM
 		e.mu.Unlock()
 		return
 	}
-	state := e.state
 	e.mu.Unlock()
 
 	sess.obsMu.Lock()
@@ -1293,7 +1345,7 @@ func (e *Engine) recordServerProbe(sid uint64, idx int, reachable bool, latencyM
 		if e.active == sess && e.sessionID == sid {
 			e.emitLocked(Event{
 				SessionID:   sid,
-				State:       state,
+				State:       e.state,
 				ServerState: nextAgg,
 			})
 		}

@@ -50,9 +50,7 @@ func NewThroughputHistory(capacity int) *ThroughputHistory {
 // If counters decrease (for example, across a session restart), deltas are clamped to 0.
 func (h *ThroughputHistory) Record(now time.Time, txBytes, rxBytes int64) (TrafficSample, bool) {
 	if now.IsZero() {
-		now = time.Now().UTC()
-	} else {
-		now = now.UTC()
+		now = time.Now()
 	}
 	if txBytes < 0 {
 		txBytes = 0
@@ -60,6 +58,7 @@ func (h *ThroughputHistory) Record(now time.Time, txBytes, rxBytes int64) (Traff
 	if rxBytes < 0 {
 		rxBytes = 0
 	}
+	sampleTime := now.UTC()
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -69,13 +68,21 @@ func (h *ThroughputHistory) Record(now time.Time, txBytes, rxBytes int64) (Traff
 		h.prevTime = now
 		h.prevTx = txBytes
 		h.prevRx = rxBytes
-		s := TrafficSample{Time: now, TxBps: 0, RxBps: 0}
+		s := TrafficSample{Time: sampleTime, TxBps: 0, RxBps: 0}
 		h.pushLocked(s)
 		return s, true
 	}
 
 	dt := now.Sub(h.prevTime).Seconds()
-	if dt <= 0 {
+	if dt < 0 {
+		// Backward wall-clock jump (when caller passed a monotonic-stripped
+		// timestamp): reset baseline so subsequent samples are not frozen.
+		h.prevTime = now
+		h.prevTx = txBytes
+		h.prevRx = rxBytes
+		return TrafficSample{}, false
+	}
+	if dt == 0 {
 		return TrafficSample{}, false
 	}
 
@@ -92,7 +99,7 @@ func (h *ThroughputHistory) Record(now time.Time, txBytes, rxBytes int64) (Traff
 	h.prevRx = rxBytes
 
 	s := TrafficSample{
-		Time:  now,
+		Time:  sampleTime,
 		TxBps: float64(dTx) / dt,
 		RxBps: float64(dRx) / dt,
 	}

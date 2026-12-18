@@ -52,11 +52,32 @@ func (t *socketTracker) untrackTCP(tc *trackedConn) {
 	t.mu.Unlock()
 }
 
+func isUDPConnClosed(c *net.UDPConn) bool {
+	if c == nil {
+		return true
+	}
+	raw, err := c.SyscallConn()
+	if err != nil {
+		return true
+	}
+	if err := raw.Control(func(uintptr) {}); err != nil {
+		return true
+	}
+	return false
+}
+
 func (t *socketTracker) trackUDP(c *net.UDPConn) {
 	if t == nil || c == nil {
 		return
 	}
 	t.mu.Lock()
+	if len(t.udpConns) >= 32 {
+		for uc := range t.udpConns {
+			if isUDPConnClosed(uc) {
+				delete(t.udpConns, uc)
+			}
+		}
+	}
 	t.udpConns[c] = struct{}{}
 	t.mu.Unlock()
 }

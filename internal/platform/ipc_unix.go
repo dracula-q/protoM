@@ -79,7 +79,6 @@ func defaultUnixIPCPathEnv() unixIPCPathEnv {
 		tmpDir:      os.TempDir(),
 		xdgRuntime:  strings.TrimSpace(os.Getenv("XDG_RUNTIME_DIR")),
 		euid:        os.Geteuid(),
-		chown:       os.Chown,
 	}
 }
 
@@ -110,46 +109,66 @@ func isRealDirOwnedByEnv(path string, expectedUID int, env unixIPCPathEnv) bool 
 	return ownerUID == expectedUID
 }
 
+func openDirNoFollow(dir string) (int, unix.Stat_t, error) {
+	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) {
+			return -1, unix.Stat_t{}, fmt.Errorf("platform: refusing unsafe IPC directory %s (symlink or non-directory)", dir)
+		}
+		return -1, unix.Stat_t{}, err
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		_ = unix.Close(fd)
+		return -1, unix.Stat_t{}, err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
+		_ = unix.Close(fd)
+		return -1, unix.Stat_t{}, fmt.Errorf("platform: refusing unsafe IPC directory %s (symlink or non-directory)", dir)
+	}
+	return fd, st, nil
+}
+
 func ensureSafeHelperSocketDir(dir string, targetUID int, env unixIPCPathEnv) error {
-	if fi, err := os.Lstat(dir); err == nil {
-		if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
-			return fmt.Errorf("platform: refusing unsafe IPC directory %s (symlink or non-directory)", dir)
-		}
-		if ownerUID, ok := fileOwnerUID(fi, env); ok {
-			if ownerUID != targetUID && ownerUID != 0 {
-				return fmt.Errorf("platform: refusing IPC directory %s owned by unexpected uid %d", dir, ownerUID)
+	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
+		if merr := os.Mkdir(dir, 0o700); merr != nil && !errors.Is(merr, os.ErrExist) {
+			if merr := os.MkdirAll(dir, 0o700); merr != nil {
+				return merr
 			}
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
+	} else if err != nil {
 		return err
-	} else {
-		if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
-			if err := os.MkdirAll(dir, 0o700); err != nil {
-				return err
-			}
-		}
 	}
 
-	fi, err := os.Lstat(dir)
+	fd, st, err := openDirNoFollow(dir)
 	if err != nil {
 		return err
 	}
-	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
-		return fmt.Errorf("platform: refusing unsafe IPC directory %s (symlink or non-directory)", dir)
-	}
-	if ownerUID, ok := fileOwnerUID(fi, env); ok {
-		if ownerUID != targetUID && ownerUID != 0 {
-			return fmt.Errorf("platform: refusing IPC directory %s owned by unexpected uid %d", dir, ownerUID)
+	defer unix.Close(fd)
+
+	ownerUID := int(st.Uid)
+	if env.statUID != nil {
+		if fi, lerr := os.Lstat(dir); lerr == nil {
+			if u, ok := env.statUID(fi); ok {
+				ownerUID = u
+			}
 		}
 	}
-	if err := os.Chmod(dir, 0o700); err != nil {
+	if ownerUID != targetUID && ownerUID != 0 {
+		return fmt.Errorf("platform: refusing IPC directory %s owned by unexpected uid %d", dir, ownerUID)
+	}
+	if err := unix.Fchmod(fd, 0o700); err != nil {
 		return err
 	}
-	if env.euid == 0 && targetUID > 0 && env.chown != nil {
-		if err := env.chown(dir, targetUID, -1); err != nil {
+	if env.euid == 0 && targetUID > 0 {
+		if env.chown != nil {
+			if err := env.chown(dir, targetUID, -1); err != nil {
+				return err
+			}
+		} else if err := unix.Fchown(fd, targetUID, -1); err != nil {
 			return err
 		}
-		if err := os.Chmod(dir, 0o700); err != nil {
+		if err := unix.Fchmod(fd, 0o700); err != nil {
 			return err
 		}
 	}
@@ -255,33 +274,49 @@ func ensureAllowedSocketParentDir(dir string, allowedUID int, myUID uint32, chow
 	if base != "protom" && base != fmt.Sprintf("protom-%d", allowedUID) {
 		return nil
 	}
-	fi, err := os.Lstat(dir)
+	fd, st, err := openDirNoFollow(dir)
 	if err != nil {
-		return err
+		return fmt.Errorf("platform: refusing unsafe IPC parent directory %s (symlink or non-directory): %w", dir, err)
 	}
-	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
-		return fmt.Errorf("platform: refusing unsafe IPC parent directory %s (symlink or non-directory)", dir)
-	}
-	st, ok := fi.Sys().(*syscall.Stat_t)
-	if !ok {
-		return nil
-	}
+	defer unix.Close(fd)
+
 	// Only chown directories owned by root (never touch directories owned by
-	// arbitrary other users).
+	// arbitrary other users), operating strictly on the O_NOFOLLOW FD.
 	if st.Uid == 0 {
-		if err := os.Chmod(dir, 0o700); err != nil {
+		if err := unix.Fchmod(fd, 0o700); err != nil {
 			return err
 		}
 		if chown != nil {
 			if err := chown(dir, allowedUID, -1); err != nil {
 				return err
 			}
+		} else if err := unix.Fchown(fd, allowedUID, -1); err != nil {
+			return err
 		}
-		if err := os.Chmod(dir, 0o700); err != nil {
+		if err := unix.Fchmod(fd, 0o700); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func chmodSocketNoFollow(dirFD int, base string, wantDev uint64, wantIno uint64, mode uint32) error {
+	// Prefer kernel AT_SYMLINK_NOFOLLOW fchmodat (Linux 6.6+ / BSDs).
+	if err := unix.Fchmodat(dirFD, base, mode, unix.AT_SYMLINK_NOFOLLOW); err == nil {
+		return nil
+	} else if !errors.Is(err, syscall.EOPNOTSUPP) && !errors.Is(err, syscall.ENOSYS) && !errors.Is(err, syscall.EINVAL) {
+		return err
+	}
+	// Fallback on older Linux kernels: pin the socket entry via O_PATH|O_NOFOLLOW,
+	// verify it is still the exact same socket inode, then chmod via fchmodat.
+	var st unix.Stat_t
+	if err := unix.Fstatat(dirFD, base, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFSOCK || uint64(st.Dev) != wantDev || uint64(st.Ino) != wantIno {
+		return fmt.Errorf("platform: refusing to chmod modified IPC socket %s", base)
+	}
+	return unix.Fchmodat(dirFD, base, mode, 0)
 }
 
 type unixIPCListener struct {
@@ -307,13 +342,21 @@ func listenIPCWithOptions(endpoint string, opts IPCServerOptions) (ipcListener, 
 	}
 	myUID := uint32(os.Geteuid())
 	if opts.AllowedUID != nil && *opts.AllowedUID > 0 {
-		if err := ensureAllowedSocketParentDir(dir, *opts.AllowedUID, myUID, os.Chown); err != nil {
+		if err := ensureAllowedSocketParentDir(dir, *opts.AllowedUID, myUID, nil); err != nil {
 			return nil, err
 		}
 	}
+	dirFD, _, err := openDirNoFollow(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer unix.Close(dirFD)
+
+	base := filepath.Base(endpoint)
 	// If a stale socket file exists, probe whether a live listener owns it.
-	if fi, err := os.Lstat(endpoint); err == nil {
-		if fi.Mode()&os.ModeSocket == 0 {
+	var staleSt unix.Stat_t
+	if err := unix.Fstatat(dirFD, base, &staleSt, unix.AT_SYMLINK_NOFOLLOW); err == nil {
+		if staleSt.Mode&unix.S_IFMT != unix.S_IFSOCK {
 			return nil, fmt.Errorf("platform: IPC path %s exists and is not a socket", endpoint)
 		}
 		probe, derr := net.DialTimeout("unix", endpoint, 250*time.Millisecond)
@@ -321,7 +364,7 @@ func listenIPCWithOptions(endpoint string, opts IPCServerOptions) (ipcListener, 
 			_ = probe.Close()
 			return nil, fmt.Errorf("platform: IPC socket %s is already in use", endpoint)
 		}
-		if rerr := os.Remove(endpoint); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+		if rerr := unix.Unlinkat(dirFD, base, 0); rerr != nil && !errors.Is(rerr, syscall.ENOENT) {
 			return nil, rerr
 		}
 	}
@@ -332,7 +375,13 @@ func listenIPCWithOptions(endpoint string, opts IPCServerOptions) (ipcListener, 
 		return nil, err
 	}
 	ln.SetUnlinkOnClose(true)
-	if err := os.Chmod(endpoint, 0o600); err != nil {
+
+	var sockSt unix.Stat_t
+	if err := unix.Fstatat(dirFD, base, &sockSt, unix.AT_SYMLINK_NOFOLLOW); err != nil || sockSt.Mode&unix.S_IFMT != unix.S_IFSOCK {
+		_ = ln.Close()
+		return nil, fmt.Errorf("platform: IPC socket %s was replaced during bind", endpoint)
+	}
+	if err := chmodSocketNoFollow(dirFD, base, uint64(sockSt.Dev), uint64(sockSt.Ino), 0o600); err != nil {
 		_ = ln.Close()
 		return nil, err
 	}
@@ -341,11 +390,20 @@ func listenIPCWithOptions(endpoint string, opts IPCServerOptions) (ipcListener, 
 		u := uint32(*opts.AllowedUID)
 		extraUID = &u
 		if myUID == 0 && u != 0 {
-			if err := os.Chown(endpoint, int(u), -1); err != nil {
+			// AT_SYMLINK_NOFOLLOW guarantees root can never be tricked into
+			// chowning a symlink target if the socket is swapped concurrently.
+			if err := unix.Fchownat(dirFD, base, int(u), -1, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 				_ = ln.Close()
 				return nil, err
 			}
-			if err := os.Chmod(endpoint, 0o600); err != nil {
+			var verifySt unix.Stat_t
+			if err := unix.Fstatat(dirFD, base, &verifySt, unix.AT_SYMLINK_NOFOLLOW); err != nil ||
+				verifySt.Mode&unix.S_IFMT != unix.S_IFSOCK ||
+				verifySt.Dev != sockSt.Dev || verifySt.Ino != sockSt.Ino {
+				_ = ln.Close()
+				return nil, fmt.Errorf("platform: IPC socket %s was replaced during ownership update", endpoint)
+			}
+			if err := chmodSocketNoFollow(dirFD, base, uint64(sockSt.Dev), uint64(sockSt.Ino), 0o600); err != nil {
 				_ = ln.Close()
 				return nil, err
 			}

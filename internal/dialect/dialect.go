@@ -41,6 +41,7 @@ package dialect
 
 import (
 	"io"
+	"math"
 	"math/bits"
 	"strconv"
 	"time"
@@ -496,7 +497,11 @@ func EffectiveEpoch(base string, days int, t time.Time) string {
 	if days <= 0 {
 		return base
 	}
-	return base + "@" + strconv.FormatInt(t.Unix()/int64(days*86400), 10)
+	const secsPerDay = 86400
+	if int64(days) > math.MaxInt64/secsPerDay {
+		return base + "@0"
+	}
+	return base + "@" + strconv.FormatInt(t.Unix()/(int64(days)*secsPerDay), 10)
 }
 
 // drawSize draws one mixture component whose lower bound is in [lo, hi].

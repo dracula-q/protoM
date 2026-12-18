@@ -540,6 +540,62 @@ func (k *KillSwitch) UpdateBypassEndpoints(ips []netip.Addr, endpoints []BypassE
 	return err
 }
 
+// projectEndpointsForIPs preserves port/proto endpoint scoping when only a new
+// IP list is provided (e.g. via UpdateBypassIPs after DNS rotation or Kill
+// Switch handoff), avoiding both downgrading scoped endpoints to IP-wide rules
+// and blocking newly rotated server IPs in nftables.
+func projectEndpointsForIPs(existing []BypassEndpoint, ips []netip.Addr) []BypassEndpoint {
+	if len(existing) == 0 || len(ips) == 0 {
+		return nil
+	}
+	wantIPs := make([]netip.Addr, 0, len(ips))
+	wantSet := make(map[netip.Addr]bool, len(ips))
+	for _, raw := range ips {
+		ip := raw.Unmap()
+		if !ip.IsValid() || wantSet[ip] {
+			continue
+		}
+		wantSet[ip] = true
+		wantIPs = append(wantIPs, ip)
+	}
+	if len(wantIPs) == 0 {
+		return nil
+	}
+	type portProto struct {
+		portLow  uint16
+		portHigh uint16
+		proto    string
+	}
+	var out []BypassEndpoint
+	covered := make(map[netip.Addr]bool, len(wantIPs))
+	var templates []portProto
+	seenTpl := make(map[portProto]bool)
+	for _, ep := range existing {
+		ip := ep.IP.Unmap()
+		if ep.PortLow > 0 {
+			tpl := portProto{portLow: ep.PortLow, portHigh: ep.PortHigh, proto: ep.Proto}
+			if !seenTpl[tpl] {
+				seenTpl[tpl] = true
+				templates = append(templates, tpl)
+			}
+		}
+		if wantSet[ip] {
+			ep.IP = ip
+			out = append(out, ep)
+			covered[ip] = true
+		}
+	}
+	for _, ip := range wantIPs {
+		if covered[ip] {
+			continue
+		}
+		for _, tpl := range templates {
+			out = append(out, BypassEndpoint{IP: ip, PortLow: tpl.portLow, PortHigh: tpl.portHigh, Proto: tpl.proto})
+		}
+	}
+	return out
+}
+
 // UpdateBypassIPs dynamically updates host bypass routes while the Kill Switch
 // is engaged without dropping the blocking rules or clobbering foreign routes.
 // If the Kill Switch is not active, UpdateBypassIPs is a no-op.
@@ -554,8 +610,12 @@ func (k *KillSwitch) UpdateBypassIPs(ips []netip.Addr) error {
 		return ErrUnsupported
 	}
 	k.fallbackIPs = slices.Clone(ips)
-	if fw := k.fwBackend(); fw != nil && len(k.bypassEndpoints) == 0 {
-		if err := fw.applyFirewall("", nil, ips, nil, ""); err != nil {
+	if fw := k.fwBackend(); fw != nil {
+		projected := projectEndpointsForIPs(k.bypassEndpoints, ips)
+		if len(projected) > 0 {
+			k.bypassEndpoints = projected
+		}
+		if err := fw.applyFirewall("", projected, ips, nil, ""); err != nil {
 			return err
 		}
 		k.firewallActive = true

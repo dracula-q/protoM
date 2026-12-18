@@ -30,7 +30,7 @@ func (s *Stream) takePrefix() []byte {
 func (s *Stream) grabInto(dst []byte, target int) grabResult {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.reset || s.dead != nil || (!s.flushed && s.pending.Len() > 0) {
+	if s.reset || s.dead != nil || s.awaitingOpen || (!s.flushed && s.pending.Len() > 0) {
 		return grabResult{}
 	}
 	var res grabResult
@@ -76,6 +76,15 @@ func (c *Conn) writeLoop() {
 	var finished []*Stream
 	var credits [][]byte // small credits, sent by this goroutine directly
 
+	drainControl := func() {
+		var derr error
+		out, derr = c.appendControl(out[:0], credits)
+		credits = nil
+		if derr == nil && len(out) > 0 {
+			_ = c.flush(out, nil)
+		}
+	}
+
 	for {
 		clear(finished)
 		finished = finished[:0]
@@ -115,6 +124,7 @@ func (c *Conn) writeLoop() {
 				c.sweepHeld()
 				credits = c.smallCredits()
 			case <-c.stopWrite:
+				drainControl()
 				return
 			case <-c.dying:
 				return
@@ -147,6 +157,7 @@ func (c *Conn) writeLoop() {
 			c.bytesSent.Add(int64(len(out)))
 			idle.Reset(jitterInterval(c.idleJunkSec))
 		case <-c.stopWrite:
+			drainControl()
 			return
 		case <-c.dying:
 			return
@@ -182,7 +193,7 @@ func (c *Conn) appendControl(out []byte, extra [][]byte) ([]byte, error) {
 	return out, nil
 }
 
-// releaseFirstData lets the writer send an OpenWith stream's data, now that its
+// releaseFirstData lets the writer send a stream's data/FIN now that its
 // OPEN is ahead of it in the batch.
 func (c *Conn) releaseFirstData(id uint32) {
 	st := c.lookupStream(id)
@@ -192,7 +203,9 @@ func (c *Conn) releaseFirstData(id uint32) {
 	st.mu.Lock()
 	if st.awaitingOpen {
 		st.awaitingOpen = false
-		st.flushed = true
+		if st.skipHold || st.finQueued {
+			st.flushed = true
+		}
 	}
 	st.mu.Unlock()
 }
