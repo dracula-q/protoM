@@ -14,7 +14,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net"
 	"net/http"
 	"net/netip"
@@ -129,6 +128,14 @@ func ValidateStaticConfig(cfg Config) error {
 			}
 		}
 	}
+	if cfg.SubListen != "" && !IsLoopbackAddr(cfg.SubListen) {
+		if cfg.TLSCert == "" || cfg.TLSKey == "" {
+			return errors.New("adminapi: non-loopback sub_listen requires admin_tls_cert and admin_tls_key; use loopback behind a TLS proxy")
+		}
+		if _, err := buildTLSConfig(cfg.TLSCert, cfg.TLSKey, ""); err != nil {
+			return err
+		}
+	}
 	if cfg.SubPublicAddr != "" {
 		if _, _, _, err := config.LinkAddress(cfg.SubPublicAddr, cfg.ServerListen); err != nil {
 			return fmt.Errorf("adminapi: sub_public_addr: %w", err)
@@ -206,16 +213,17 @@ func (s *Service) ReloadFromDisk() ([]transport.UserAccount, error) {
 func (s *Service) FlushTraffic() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	snap := s.cfg.Backend.MetricsSnapshot()
-	saved, err := config.UpdateNamedUsers(s.cfg.UsersFile, func(disk []config.NamedUser) ([]config.NamedUser, bool, error) {
+	return PersistTraffic(s.cfg.UsersFile, s.cfg.Backend.MetricsSnapshot())
+}
+
+// PersistTraffic merges counters into the latest disk contents without
+// implicitly reloading external account edits before SIGHUP.
+func PersistTraffic(path string, snap transport.ServerMetricsSnapshot) error {
+	_, err := config.UpdateNamedUsers(path, func(disk []config.NamedUser) ([]config.NamedUser, bool, error) {
 		merged, changed := mergeLiveTraffic(disk, snap)
 		return merged, changed, nil
 	})
-	if err != nil {
-		return err
-	}
-	s.users = saved
-	return nil
+	return err
 }
 
 // AdminHandler returns the HTTP handler for the Admin API (and /sub/{token}
@@ -274,8 +282,15 @@ func (s *Service) Start() error {
 	}
 
 	if s.cfg.SubListen != "" {
+		// The separate subscription listener uses server TLS without admin mTLS.
+		var subTLS *tls.Config
 		if !IsLoopbackAddr(s.cfg.SubListen) {
-			log.Printf("WARNING: sub_listen (%s) serves subscription links containing PSKs over plaintext HTTP on a non-loopback address; put it behind a TLS reverse proxy or bind to 127.0.0.1", s.cfg.SubListen)
+			var err error
+			subTLS, err = buildTLSConfig(s.cfg.TLSCert, s.cfg.TLSKey, "")
+			if err != nil {
+				_ = s.Close()
+				return err
+			}
 		}
 		ln, err := net.Listen("tcp", s.cfg.SubListen)
 		if err != nil {
@@ -285,6 +300,10 @@ func (s *Service) Start() error {
 			return fmt.Errorf("adminapi: sub listen %s: %w", s.cfg.SubListen, err)
 		}
 		srv := newHTTPServer(ln.Addr().String(), s.SubHandler())
+		if subTLS != nil {
+			ln = tls.NewListener(ln, subTLS)
+			srv.TLSConfig = subTLS
+		}
 		s.subLn = ln
 		s.subSrv = srv
 		go func() { _ = srv.Serve(ln) }()

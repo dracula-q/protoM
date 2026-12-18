@@ -30,7 +30,6 @@ type SplitTunnelConfig struct {
 
 const (
 	defaultSplitIPCacheCap = 4096
-	minSplitDNSTTL         = 30 * time.Second
 	maxSplitDNSTTL         = 1 * time.Hour
 )
 
@@ -211,7 +210,7 @@ type SplitMatcher struct {
 	cidrs   []netip.Prefix
 
 	cacheMu  sync.RWMutex
-	ipCache  map[netip.Addr]time.Time
+	ipCache  map[netip.Addr]dnsRoute
 	maxCache int
 	now      func() time.Time
 }
@@ -233,7 +232,7 @@ func NewSplitMatcher(cfg SplitTunnelConfig) (*SplitMatcher, error) {
 		mode:     rules.mode,
 		domains:  rules.domains,
 		cidrs:    rules.cidrs,
-		ipCache:  make(map[netip.Addr]time.Time),
+		ipCache:  make(map[netip.Addr]dnsRoute),
 		maxCache: defaultSplitIPCacheCap,
 		now:      time.Now,
 	}, nil
@@ -312,18 +311,20 @@ func (m *SplitMatcher) MatchesIP(ip netip.Addr) bool {
 	return false
 }
 
-// RecordDNS records IP addresses resolved for domain in the bounded TTL cache
-// when domain matches the configured domain rule set. In exclude mode, cached
-// IPs route directly; in include mode, cached IPs route through the VPN.
+type dnsRoute struct {
+	expiry time.Time
+	match  bool
+}
+
+// RecordDNS gives VPN destinations precedence when two observed domains
+// share an IP. An excluded name cannot overwrite a live VPN decision.
 func (m *SplitMatcher) RecordDNS(domain string, ips []netip.Addr, ttl time.Duration) {
 	if m == nil || !m.Active() || len(ips) == 0 {
 		return
 	}
-	if !m.MatchesDomain(domain) {
+	match := m.MatchesDomain(domain)
+	if len(m.domains) == 0 || (!match && m.mode != SplitTunnelExclude) || ttl <= 0 {
 		return
-	}
-	if ttl < minSplitDNSTTL {
-		ttl = minSplitDNSTTL
 	}
 	if ttl > maxSplitDNSTTL {
 		ttl = maxSplitDNSTTL
@@ -334,7 +335,7 @@ func (m *SplitMatcher) RecordDNS(domain string, ips []netip.Addr, ttl time.Durat
 	m.cacheMu.Lock()
 	defer m.cacheMu.Unlock()
 	if m.ipCache == nil {
-		m.ipCache = make(map[netip.Addr]time.Time)
+		m.ipCache = make(map[netip.Addr]dnsRoute)
 	}
 	capLimit := m.maxCache
 	if capLimit <= 0 {
@@ -349,15 +350,18 @@ func (m *SplitMatcher) RecordDNS(domain string, ips []netip.Addr, ttl time.Durat
 		if _, exists := m.ipCache[ip]; !exists && len(m.ipCache) >= capLimit {
 			m.evictCacheLocked(now, capLimit)
 		}
-		if cur, exists := m.ipCache[ip]; !exists || exp.After(cur) {
-			m.ipCache[ip] = exp
+		if cur, exists := m.ipCache[ip]; exists && cur.expiry.After(now) {
+			if !cur.match && match || (cur.match == match && !exp.After(cur.expiry)) {
+				continue
+			}
 		}
+		m.ipCache[ip] = dnsRoute{expiry: exp, match: match}
 	}
 }
 
 func (m *SplitMatcher) evictCacheLocked(now time.Time, capLimit int) {
 	for k, exp := range m.ipCache {
-		if !exp.After(now) {
+		if !exp.expiry.After(now) {
 			delete(m.ipCache, k)
 		}
 	}
@@ -369,9 +373,9 @@ func (m *SplitMatcher) evictCacheLocked(now time.Time, capLimit int) {
 	var oldestExp time.Time
 	first := true
 	for k, exp := range m.ipCache {
-		if first || exp.Before(oldestExp) {
+		if first || exp.expiry.Before(oldestExp) {
 			oldestKey = k
-			oldestExp = exp
+			oldestExp = exp.expiry
 			first = false
 		}
 	}
@@ -391,7 +395,7 @@ func (m *SplitMatcher) HasCachedIP(ip netip.Addr) bool {
 	m.cacheMu.RLock()
 	exp, ok := m.ipCache[uip]
 	m.cacheMu.RUnlock()
-	return ok && exp.After(now)
+	return ok && exp.match && exp.expiry.After(now)
 }
 
 // ShouldDirect reports whether traffic to (host, ip) should bypass the VPN and

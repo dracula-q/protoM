@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"protom/internal/mux"
@@ -87,87 +88,131 @@ func (d dnsInterceptor) matchesUpstream(from mux.Addr) bool {
 	return strings.EqualFold(strings.TrimSpace(from.Host), strings.TrimSpace(d.upstream.Host))
 }
 
-// parseDNSResponse extracts the queried domain name, any A/AAAA answer IP
-// addresses, and the minimum answer TTL from a wire-format RFC 1035 DNS
-// response message. Malformed or non-response packets return ok=false safely.
-func parseDNSResponse(msg []byte) (qname string, ips []netip.Addr, minTTL time.Duration, ok bool) {
-	if len(msg) < 12 {
-		return "", nil, 0, false
+type dnsQuestion struct {
+	id, typ uint16
+	name    string
+}
+
+func parseQuestion(msg []byte, response bool) (dnsQuestion, int, bool) {
+	if len(msg) < 12 || binary.BigEndian.Uint16(msg[4:6]) != 1 {
+		return dnsQuestion{}, 0, false
 	}
 	flags := binary.BigEndian.Uint16(msg[2:4])
-	if flags&0x8000 == 0 { // not a response (QR == 0)
-		return "", nil, 0, false
+	if (flags&0x8000 != 0) != response || flags&0x7a0f != 0 { // standard, complete, successful
+		return dnsQuestion{}, 0, false
 	}
-	if flags&0x000F != 0 { // non-zero RCODE (NXDOMAIN, SERVFAIL, etc.)
-		return "", nil, 0, false
+	name, off, err := readDNSName(msg, 12)
+	if err != nil || name == "" || off+4 > len(msg) || binary.BigEndian.Uint16(msg[off+2:]) != 1 {
+		return dnsQuestion{}, 0, false
 	}
-	qdCount := int(binary.BigEndian.Uint16(msg[4:6]))
-	anCount := int(binary.BigEndian.Uint16(msg[6:8]))
-	if qdCount == 0 || anCount == 0 {
-		return "", nil, 0, false
-	}
+	q := dnsQuestion{binary.BigEndian.Uint16(msg), binary.BigEndian.Uint16(msg[off:]), name}
+	return q, off + 4, q.typ == 1 || q.typ == 28
+}
 
-	off := 12
-	for i := 0; i < qdCount; i++ {
-		name, next, err := readDNSName(msg, off)
-		if err != nil {
+// Track only bounded, short-lived questions on the actual flow. Delivering
+// a response to an application is separate from trusting it for routing.
+type dnsQueries struct {
+	mu      sync.Mutex
+	pending map[dnsQuestion]time.Time
+}
+
+func (d *dnsQueries) sent(msg []byte) {
+	q, _, ok := parseQuestion(msg, false)
+	if !ok {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.pending == nil {
+		d.pending = make(map[dnsQuestion]time.Time)
+	}
+	if len(d.pending) >= maxPendingDNSPerAssoc {
+		clear(d.pending)
+	}
+	d.pending[q] = time.Now().Add(30 * time.Second)
+}
+
+func (d *dnsQueries) receive(st *Stack, msg []byte) {
+	q, _, ok := parseQuestion(msg, true)
+	if !ok {
+		return
+	}
+	d.mu.Lock()
+	until := d.pending[q]
+	delete(d.pending, q)
+	d.mu.Unlock()
+	if time.Now().Before(until) {
+		st.inspectDNSResponse(msg)
+	}
+}
+
+// Only cache addresses owned by the question or its CNAME chain, independent
+// of record order. Reject malformed answers instead of caching a partial set.
+func parseDNSResponse(msg []byte) (string, []netip.Addr, time.Duration, bool) {
+	q, off, ok := parseQuestion(msg, true)
+	if !ok {
+		return "", nil, 0, false
+	}
+	type records struct {
+		alias string
+		ips   []netip.Addr
+		ttl   time.Duration
+	}
+	answers := make(map[string]*records)
+	for range int(binary.BigEndian.Uint16(msg[6:8])) {
+		owner, next, err := readDNSName(msg, off)
+		if err != nil || next+10 > len(msg) {
 			return "", nil, 0, false
 		}
-		if i == 0 {
-			qname = name
-		}
-		off = next + 4 // QTYPE + QCLASS
+		typ := binary.BigEndian.Uint16(msg[next:])
+		class := binary.BigEndian.Uint16(msg[next+2:])
+		ttl := time.Duration(binary.BigEndian.Uint32(msg[next+4:])) * time.Second
+		size := int(binary.BigEndian.Uint16(msg[next+8:]))
+		start := next + 10
+		off = start + size
 		if off > len(msg) {
 			return "", nil, 0, false
 		}
-	}
-	if qname == "" {
-		return "", nil, 0, false
-	}
-
-	haveTTL := false
-	for i := 0; i < anCount; i++ {
-		_, next, err := readDNSName(msg, off)
-		if err != nil {
-			break
+		if class != 1 || (typ != q.typ && typ != 5) {
+			continue
 		}
-		off = next
-		if off+10 > len(msg) {
-			break
+		r := answers[owner]
+		if r == nil {
+			r = &records{ttl: ttl}
+			answers[owner] = r
 		}
-		rrType := binary.BigEndian.Uint16(msg[off : off+2])
-		rrClass := binary.BigEndian.Uint16(msg[off+2 : off+4])
-		rrTTL := binary.BigEndian.Uint32(msg[off+4 : off+8])
-		rdLen := int(binary.BigEndian.Uint16(msg[off+8 : off+10]))
-		off += 10
-		if off+rdLen > len(msg) {
-			break
-		}
-		if rrClass == 1 { // IN
-			switch {
-			case rrType == 1 && rdLen == 4:
-				var b [4]byte
-				copy(b[:], msg[off:off+4])
-				ips = append(ips, netip.AddrFrom4(b))
-				ttl := time.Duration(rrTTL) * time.Second
-				if !haveTTL || ttl < minTTL {
-					minTTL = ttl
-					haveTTL = true
-				}
-			case rrType == 28 && rdLen == 16:
-				var b [16]byte
-				copy(b[:], msg[off:off+16])
-				ips = append(ips, netip.AddrFrom16(b))
-				ttl := time.Duration(rrTTL) * time.Second
-				if !haveTTL || ttl < minTTL {
-					minTTL = ttl
-					haveTTL = true
-				}
+		r.ttl = min(r.ttl, ttl)
+		if typ == 5 {
+			alias, end, err := readDNSName(msg, start)
+			if err != nil || end != off || alias == "" || r.alias != "" {
+				return "", nil, 0, false
 			}
+			r.alias = alias
+		} else {
+			ip, valid := netip.AddrFromSlice(msg[start:off])
+			if !valid || ip.Is4() != (typ == 1) {
+				return "", nil, 0, false
+			}
+			r.ips = append(r.ips, ip)
 		}
-		off += rdLen
 	}
-	return qname, ips, minTTL, len(ips) > 0
+	ttl := time.Duration(1<<63 - 1)
+	name := q.name
+	for range 17 {
+		r := answers[name]
+		if r == nil {
+			break
+		}
+		ttl = min(ttl, r.ttl)
+		if r.alias == "" {
+			return q.name, r.ips, ttl, len(r.ips) > 0
+		}
+		if len(r.ips) > 0 {
+			break
+		}
+		name = r.alias
+	}
+	return "", nil, 0, false
 }
 
 func readDNSName(msg []byte, off int) (string, int, error) {
@@ -211,7 +256,7 @@ func readDNSName(msg []byte, off int) (string, int, error) {
 			return "", 0, fmt.Errorf("unsupported dns label type")
 		}
 		cur++
-		if cur+l > len(msg) {
+		if cur+l > len(msg) || strings.ContainsAny(string(msg[cur:cur+l]), ".\x00") {
 			return "", 0, fmt.Errorf("truncated dns label")
 		}
 		if b.Len() > 0 {

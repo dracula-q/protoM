@@ -64,6 +64,9 @@ type PlatformBridge interface {
 	// Returning false rejects and immediately closes the outbound socket.
 	ProtectFD(fd int32) bool
 
+	// BlockTraffic must install the blocking VPN synchronously before TUN teardown.
+	BlockTraffic() bool
+
 	// ResolveHost resolves a server/entry hostname over the active underlying
 	// physical network, returning a single IP or comma-separated IP literals.
 	// Returning an empty string or error cleanly falls back to default resolution.
@@ -132,12 +135,17 @@ func (a *secretBridgeAdapter) Persistent() bool {
 // satisfies core.KillSwitchHook so Engine engages it on unexpected failure
 // and disengages it on intentional Stop / DisengageKillSwitch / reconnect.
 type mobileKillSwitchHook struct {
+	bridge    PlatformBridge
 	mu        sync.RWMutex
 	active    bool
 	bypassIPs []netip.Addr
 }
 
 func (h *mobileKillSwitchHook) Engage(bypassIPs []netip.Addr) error {
+	if h.bridge == nil || !h.bridge.BlockTraffic() {
+		_ = h.Disengage()
+		return errors.New("mobile: failed to establish blocking VPN interface")
+	}
 	h.mu.Lock()
 	h.active = true
 	h.bypassIPs = slices.Clone(bypassIPs)
@@ -241,7 +249,7 @@ func NewController(dataDir string, secrets SecretBridge, bridge PlatformBridge, 
 		bridge:           bridge,
 		listener:         listener,
 		engine:           eng,
-		ksHook:           &mobileKillSwitchHook{},
+		ksHook:           &mobileKillSwitchHook{bridge: bridge},
 		logs:             logbuf.NewRing(logbuf.DefaultCapacity),
 		throughput:       logbuf.NewThroughputHistory(logbuf.DefaultSampleCapacity),
 		store:            store,
@@ -882,7 +890,7 @@ func (c *Controller) StartVPN(profileID string, tunFD int32, mtu int32, tunCIDR 
 		return errors.New(profiles.RedactError(err))
 	}
 
-	splitCfg := toCoreSplitTunnel(curSettings.SplitTunnel)
+	splitCfg := vpnDestinationRules(curSettings.SplitTunnel)
 	if err := core.ValidateSplitTunnel(splitCfg); err != nil {
 		return errors.New(profiles.RedactError(err))
 	}
@@ -1392,6 +1400,16 @@ func cleanStringSlice(in []string) []string {
 		out = append(out, v)
 	}
 	return out
+}
+
+// Android already filters packages before delivering packets to TUN.
+// Without destination rules every selected application's packet belongs in VPN.
+func vpnDestinationRules(st settings.SplitTunnelSettings) core.SplitTunnelConfig {
+	cfg := toCoreSplitTunnel(st)
+	if cfg.Mode == core.SplitTunnelInclude && len(cfg.Apps) > 0 && len(cfg.Domains)+len(cfg.CIDRs) == 0 {
+		cfg.Mode = core.SplitTunnelDisabled
+	}
+	return cfg
 }
 
 func toCoreSplitTunnel(st settings.SplitTunnelSettings) core.SplitTunnelConfig {

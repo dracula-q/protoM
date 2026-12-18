@@ -250,7 +250,7 @@ func (s *Server) serveConn(conn net.Conn) {
 	addr.Port = uint16(port[0])<<8 | uint16(port[1])
 
 	if req[1] == 0x03 && s.cfg.UDP != nil {
-		s.serveAssociate(conn)
+		s.serveAssociate(conn, addr.Port)
 		return
 	}
 	if req[1] != 0x01 { // CONNECT and, if configured, UDP ASSOCIATE
@@ -465,7 +465,7 @@ func waitForConnect(st *mux.Stream) byte {
 
 // serveAssociate runs UDP ASSOCIATE: a local UDP relay that lives as long as
 // the TCP control connection.
-func (s *Server) serveAssociate(conn net.Conn) {
+func (s *Server) serveAssociate(conn net.Conn, requestedPort uint16) {
 	localIP := conn.LocalAddr().(*net.TCPAddr).IP
 	clientIP := conn.RemoteAddr().(*net.TCPAddr).IP
 	relay, err := net.ListenUDP("udp", &net.UDPAddr{IP: localIP})
@@ -590,16 +590,22 @@ func (s *Server) serveAssociate(conn net.Conn) {
 			if err != nil {
 				return
 			}
-			if !from.IP.Equal(clientIP) {
-				continue // only the owner of the control connection
+			if !from.IP.Equal(clientIP) || (requestedPort != 0 && from.Port != int(requestedPort)) {
+				continue
 			}
-			client.Store(from)
+			if pinned := client.Load(); pinned != nil && pinned.Port != from.Port {
+				continue
+			}
 			dst, body, err := unpackUDP(buf[:n])
-			if err != nil {
+			if err != nil || dst.Port == 0 {
 				continue
 			}
 			if s.cfg.DropUDP != nil && s.cfg.DropUDP(dst) {
 				continue
+			}
+			// Only the first accepted packet may bind an unspecified client port.
+			if client.Load() == nil {
+				client.Store(from)
 			}
 			if s.shouldBypass(dst.Host) {
 				target, rerr := net.ResolveUDPAddr("udp", net.JoinHostPort(dst.Host, strconv.Itoa(int(dst.Port))))
@@ -662,7 +668,7 @@ func packUDP(a mux.Addr, payload []byte) ([]byte, error) {
 
 // unpackUDP parses a UDP request. Fragments are not supported.
 func unpackUDP(b []byte) (mux.Addr, []byte, error) {
-	if len(b) < 4 || b[2] != 0 {
+	if len(b) < 4 || b[0] != 0 || b[1] != 0 || b[2] != 0 {
 		return mux.Addr{}, nil, mux.ErrBadAddr
 	}
 	a := mux.Addr{ATYP: b[3]}

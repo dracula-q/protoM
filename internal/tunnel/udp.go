@@ -35,6 +35,7 @@ type udpFlow struct {
 	ep         tcpip.Endpoint
 	conn       *gonet.UDPConn
 	directSock *net.UDPConn
+	queries    dnsQueries
 	assoc      *udpClientAssoc
 
 	lastActive atomic.Int64 // unix nanos
@@ -398,6 +399,9 @@ func (t *udpTable) serveFlow(flow *udpFlow) {
 		}
 		flow.touch()
 		if flow.isDNS {
+			if t.st.split.Active() {
+				flow.queries.sent(buf[:n])
+			}
 			t.st.dnsQueriesUDP.Add(1)
 			assoc.mu.Lock()
 			if !assoc.closed {
@@ -447,11 +451,16 @@ func (t *udpTable) serveDirectFlow(flow *udpFlow) {
 			if rn == 0 {
 				continue
 			}
-			flow.touch()
-			if dst.Port() == 53 {
-				t.st.inspectDNSResponse(rbuf[:rn])
-			}
 			fromUnmapped := netip.AddrPortFrom(from.Addr().Unmap(), from.Port())
+			if dst.Port() == 53 {
+				if fromUnmapped != dst {
+					continue
+				}
+				if t.st.split.Active() {
+					flow.queries.receive(t.st, rbuf[:rn])
+				}
+			}
+			flow.touch()
 			if fromUnmapped == dst {
 				_, _ = flow.conn.Write(rbuf[:rn])
 			} else {
@@ -470,6 +479,9 @@ func (t *udpTable) serveDirectFlow(flow *udpFlow) {
 			continue
 		}
 		flow.touch()
+		if dst.Port() == 53 && t.st.split.Active() {
+			flow.queries.sent(buf[:n])
+		}
 		if _, err := sock.WriteToUDPAddrPort(buf[:n], dst); err != nil {
 			break
 		}
@@ -512,10 +524,10 @@ func (t *udpTable) deliverReply(assoc *udpClientAssoc, from mux.Addr, payload []
 	assoc.mu.Unlock()
 
 	if target != nil {
-		if target.isDNS {
+		if target.isDNS && t.st.split.Active() && t.st.dns.matchesUpstream(from) {
 			// Record resolved IPs in SplitMatcher BEFORE writing the DNS reply
 			// back to the client so subsequent TCP/UDP connections see them immediately.
-			t.st.inspectDNSResponse(payload)
+			target.queries.receive(t.st, payload)
 		}
 		target.touch()
 		_, _ = target.conn.Write(payload)

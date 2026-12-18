@@ -107,6 +107,21 @@ class ProtomVpnService : VpnService() {
     val killSwitchActive: StateFlow<Boolean> = _killSwitchActive.asStateFlow()
 
     private val platformBridge = object : PlatformBridge {
+        override fun blockTraffic(): Boolean {
+            val generation = stopGeneration.get()
+            if (stopping.get()) return false
+            val held = killSwitchManager.reengage {
+                if (stopping.get() || generation != stopGeneration.get()) null
+                else buildBlockingKillSwitchInterface()?.let { ParcelTunDescriptor(it) }
+            }
+            if (stopping.get() || generation != stopGeneration.get()) {
+                killSwitchManager.disengage()
+                return false
+            }
+            _killSwitchActive.value = held
+            return held
+        }
+
         override fun protectFD(fd: Int): Boolean {
             return protect(fd)
         }
@@ -144,25 +159,10 @@ class ProtomVpnService : VpnService() {
         if (eventJSON.isNullOrEmpty()) return@EventListener
         val parsed = MobileJsonParser.parseEvent(eventJSON) ?: return@EventListener
         if (parsed.state == SessionState.FAILED && parsed.killSwitchActive) {
-            val expectedGen = stopGeneration.get()
-            serviceScope.launch {
-                val engaged = engageKillSwitchBlocking(expectedStopGen = expectedGen)
-                if (stopping.get() || stopGeneration.get() != expectedGen) {
-                    return@launch
-                }
-                val confirmedEvent = if (engaged) {
-                    parsed
-                } else {
-                    val ksErr = killSwitchManager.lastError
-                    val combinedErr = listOfNotNull(
-                        parsed.error.takeIf { it.isNotBlank() },
-                        ksErr?.takeIf { it.isNotBlank() },
-                    ).joinToString("; ")
-                    parsed.copy(killSwitchActive = false, error = combinedErr)
-                }
-                _events.tryEmit(confirmedEvent)
-            }
-            return@EventListener
+            // The synchronous bridge already established the blocking interface.
+            // A delayed event must never re-establish it over a newer session.
+            if (!killSwitchManager.isActive || stopping.get()) return@EventListener
+            showBlockingNotification()
         }
         if ((parsed.state == SessionState.RUNNING && !parsed.killSwitchActive) || parsed.state == SessionState.IDLE) {
             _killSwitchActive.value = false
@@ -318,6 +318,7 @@ class ProtomVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        stopping.set(true)
         stopGeneration.incrementAndGet()
         notifTickerJob?.cancel()
         notifTickerJob = null
@@ -419,12 +420,17 @@ class ProtomVpnService : VpnService() {
                     )
                     registerPhysicalNetworkCallback()
                     // Keep any held fail-closed Kill Switch blocking TUN open until the
-                    // replacement VPN interface is established and started, preventing an
+                    // replacement VPN interface is established, preventing an
                     // unprotected gap if establish() fails or is slow.
                 },
                 establish = {
-                    val pfd = buildVpnInterface(settings.splitTunnel)
-                    pfd?.let { ParcelTunDescriptor(it) }
+                    buildVpnInterface(settings.splitTunnel)?.let {
+                        // establish() replaced the previous interface. Only release
+                        // its descriptor here, before Go can signal a new failure.
+                        killSwitchManager.disengage()
+                        _killSwitchActive.value = false
+                        ParcelTunDescriptor(it)
+                    }
                 },
                 startWithDetachedFd = { fd ->
                     ctrl.startVPN(
@@ -440,11 +446,7 @@ class ProtomVpnService : VpnService() {
 
             when (outcome) {
                 is VpnStartOutcome.Started -> {
-                    // Close the old blocking TUN descriptor only after the real VPN TUN is running.
-                    if (killSwitchManager.isActive) {
-                        killSwitchManager.disengage()
-                    }
-                    _killSwitchActive.value = false
+                    if (killSwitchManager.isActive || stopping.get()) return@launch
                     registerPowerReceiver()
                     startNotificationTicker()
                     updateQuickSettingsTile(
@@ -535,6 +537,19 @@ class ProtomVpnService : VpnService() {
         }
     }
 
+    private fun showBlockingNotification() {
+        notifTickerJob?.cancel()
+        notifTickerJob = null
+        unregisterPowerReceiver()
+        updateQuickSettingsTile(sessionState = SessionState.FAILED, killSwitchActive = true)
+        val ctx = localizedContext()
+        startForegroundWithNotification(
+            title = ctx.getString(R.string.notif_title_kill_switch),
+            text = ctx.getString(R.string.notif_text_kill_switch),
+            killSwitchMode = true,
+        )
+    }
+
     private fun engageKillSwitchBlocking(
         forceReestablish: Boolean = false,
         expectedStopGen: Long = stopGeneration.get(),
@@ -564,16 +579,7 @@ class ProtomVpnService : VpnService() {
         }
         if (engaged) {
             _killSwitchActive.value = true
-            updateQuickSettingsTile(
-                sessionState = SessionState.FAILED,
-                killSwitchActive = true,
-            )
-            val ctx = localizedContext()
-            startForegroundWithNotification(
-                title = ctx.getString(R.string.notif_title_kill_switch),
-                text = ctx.getString(R.string.notif_text_kill_switch),
-                killSwitchMode = true,
-            )
+            showBlockingNotification()
             return true
         }
 

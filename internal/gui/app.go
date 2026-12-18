@@ -751,11 +751,6 @@ func (u *UI) handleKeyPress(gtx layout.Context, e key.Event) {
 
 func (u *UI) triggerConnectAction(now time.Time) {
 	snap := u.backend.Snapshot()
-	if len(u.profiles) == 0 {
-		u.OpenSheet(SheetProfiles, now)
-		u.pasteFieldFocused = true
-		return
-	}
 	switch snap.State {
 	case core.StateStarting, core.StateRunning:
 		go func() {
@@ -767,6 +762,11 @@ func (u *UI) triggerConnectAction(now time.Time) {
 	case core.StateStopping:
 		// Ignore while disconnecting (§4.1).
 	default:
+		if len(u.profiles) == 0 {
+			u.OpenSheet(SheetProfiles, now)
+			u.pasteFieldFocused = true
+			return
+		}
 		avail := u.backend.CheckMode(u.selectedMode)
 		if !avail.Available {
 			return
@@ -2213,6 +2213,11 @@ func (u *UI) AutoConnectOnLaunch() bool {
 	defer u.frameMu.Unlock()
 	u.prefs = u.backend.GetSettings()
 	if !u.prefs.AutoConnect {
+		return false
+	}
+	// A subscription refresh can remove the saved profile. Never silently
+	// auto-connect to another provider selected as the UI fallback.
+	if u.prefs.SelectedProfileID != "" && u.prefs.SelectedProfileID != u.activeProfileID {
 		return false
 	}
 	if _, ok := u.activeProfile(); !ok {

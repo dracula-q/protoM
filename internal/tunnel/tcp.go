@@ -222,21 +222,15 @@ func waitStreamReady(ctx context.Context, s *mux.Stream) error {
 }
 
 func (st *Stack) bridgeTCP(a *activeTCP) {
+	up, down := st.dnsWriters(a.isDNS, a.stream, a.conn)
 	var wg sync.WaitGroup
 	wg.Add(2)
 
 	// stream -> local TCPConn
 	go func() {
 		defer wg.Done()
-		var dstWriter io.Writer = a.conn
-		if a.isDNS && st.split != nil && st.split.Active() {
-			dstWriter = &dnsSniffWriter{
-				w:       a.conn,
-				sniffer: tcpDNSSniffer{onMsg: st.inspectDNSResponse},
-			}
-		}
 		buf := make([]byte, defaultTCPCopyBufSize)
-		if _, err := io.CopyBuffer(dstWriter, a.stream, buf); err != nil {
+		if _, err := io.CopyBuffer(down, a.stream, buf); err != nil {
 			a.ep.Abort()
 			_ = a.conn.Close()
 			return
@@ -248,7 +242,7 @@ func (st *Stack) bridgeTCP(a *activeTCP) {
 	go func() {
 		defer wg.Done()
 		buf := make([]byte, defaultTCPCopyBufSize)
-		if _, err := io.CopyBuffer(a.stream, a.conn, buf); err != nil {
+		if _, err := io.CopyBuffer(up, a.conn, buf); err != nil {
 			a.stream.Reset()
 			return
 		}
@@ -276,21 +270,15 @@ func (st *Stack) bridgeTCP(a *activeTCP) {
 }
 
 func (st *Stack) bridgeDirectTCP(a *activeTCP) {
+	up, down := st.dnsWriters(a.isDNS, a.direct, a.conn)
 	var wg sync.WaitGroup
 	wg.Add(2)
 
 	// direct -> local TCPConn
 	go func() {
 		defer wg.Done()
-		var dstWriter io.Writer = a.conn
-		if a.isDNS && st.split != nil && st.split.Active() {
-			dstWriter = &dnsSniffWriter{
-				w:       a.conn,
-				sniffer: tcpDNSSniffer{onMsg: st.inspectDNSResponse},
-			}
-		}
 		buf := make([]byte, defaultTCPCopyBufSize)
-		if _, err := io.CopyBuffer(dstWriter, a.direct, buf); err != nil {
+		if _, err := io.CopyBuffer(down, a.direct, buf); err != nil {
 			a.ep.Abort()
 			_ = a.conn.Close()
 			return
@@ -302,7 +290,7 @@ func (st *Stack) bridgeDirectTCP(a *activeTCP) {
 	go func() {
 		defer wg.Done()
 		buf := make([]byte, defaultTCPCopyBufSize)
-		if _, err := io.CopyBuffer(a.direct, a.conn, buf); err != nil {
+		if _, err := io.CopyBuffer(up, a.conn, buf); err != nil {
 			_ = a.direct.Close()
 			return
 		}
@@ -323,6 +311,15 @@ func (st *Stack) bridgeDirectTCP(a *activeTCP) {
 		a.abort()
 		<-done
 	}
+}
+
+func (st *Stack) dnsWriters(isDNS bool, up, down io.Writer) (io.Writer, io.Writer) {
+	if !isDNS || !st.split.Active() {
+		return up, down
+	}
+	q := new(dnsQueries)
+	return &dnsSniffWriter{up, tcpDNSSniffer{onMsg: q.sent}},
+		&dnsSniffWriter{down, tcpDNSSniffer{onMsg: func(msg []byte) { q.receive(st, msg) }}}
 }
 
 // dnsSniffWriter feeds TCP DNS response bytes to tcpDNSSniffer BEFORE writing

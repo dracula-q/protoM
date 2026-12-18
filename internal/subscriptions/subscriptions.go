@@ -163,6 +163,8 @@ func (f *Fetcher) Fetch(ctx context.Context, rawURL string) ([]byte, http.Header
 		if !initialIsLocal && isPrivateOrLocalHost(targetU.Hostname()) {
 			return fmt.Errorf("%w: refusing redirect to private or local address", ErrInvalidURL)
 		}
+		// net/http copies the previous URL, including path and query tokens.
+		req.Header.Del("Referer")
 		if prevRedirect != nil {
 			return prevRedirect(req, via)
 		}

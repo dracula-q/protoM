@@ -538,6 +538,8 @@ func (c *Checker) httpClient(timeout time.Duration) http.Client {
 		if len(via) > 0 && !isLoopbackHost(via[0].URL.Hostname()) && isPrivateOrLocalHost(req.URL.Hostname()) {
 			return fmt.Errorf("%w: refusing redirect to private or local address", ErrInvalidURL)
 		}
+		// net/http copies the previous URL, including path and query tokens.
+		req.Header.Del("Referer")
 		if prevRedirect != nil {
 			return prevRedirect(req, via)
 		}

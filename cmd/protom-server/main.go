@@ -300,7 +300,11 @@ func main() {
 			log.Printf("protoM %s admin API listening on %s://%s", transport.Version, scheme, addr)
 		}
 		if addr := svc.SubAddr(); addr != nil {
-			log.Printf("protoM %s subscription provider listening on http://%s", transport.Version, addr)
+			scheme := "https"
+			if adminapi.IsLoopbackAddr(cfg.SubListen) {
+				scheme = "http"
+			}
+			log.Printf("protoM %s subscription provider listening on %s://%s", transport.Version, scheme, addr)
 		}
 	}
 
@@ -314,11 +318,26 @@ func main() {
 	statusSig := make(chan os.Signal, 1)
 	signal.Notify(statusSig, syscall.SIGUSR1)
 	defer signal.Stop(statusSig)
+	flushTraffic := func() {
+		var err error
+		if adminSvc != nil {
+			err = adminSvc.FlushTraffic()
+		} else {
+			err = adminapi.PersistTraffic(cfg.UsersFile, srv.MetricsSnapshot())
+		}
+		if err != nil {
+			log.Printf("flushing user traffic: %v", err)
+		}
+	}
 	shutdownDone := make(chan struct{})
 	var shuttingDown atomic.Bool
 	go func() {
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
 		for {
 			select {
+			case <-ticker.C:
+				flushTraffic()
 			case <-sig:
 				shuttingDown.Store(true)
 				log.Print("shutting down gracefully (send signal again to force)")
@@ -336,11 +355,7 @@ func main() {
 					}
 					// Drain active sessions BEFORE flushing final user traffic counters.
 					srv.Shutdown(5 * time.Second)
-					if adminSvc != nil {
-						if err := adminSvc.FlushTraffic(); err != nil {
-							log.Printf("flushing user traffic: %v", err)
-						}
-					}
+					flushTraffic()
 				}()
 				select {
 				case <-shutdownDone:

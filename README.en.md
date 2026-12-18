@@ -276,7 +276,7 @@ The server and client reject unknown JSON fields. The example enables direct UDP
 | `admin_tls_cert` | disabled | Path to TLS PEM certificate for the Admin API. |
 | `admin_tls_key` | disabled | Path to TLS PEM private key for the Admin API. |
 | `admin_tls_client_ca` | disabled | Optional client CA PEM bundle enabling mandatory mTLS on the Admin API. |
-| `sub_listen` | disabled | Dedicated HTTP listener for `GET /sub/{token}` with `Profile-Title`, `Profile-Update-Interval`, and `Subscription-Userinfo`. |
+| `sub_listen` | disabled | Dedicated listener with mandatory TLS outside loopback for `GET /sub/{token}` with `Profile-Title`, `Profile-Update-Interval`, and `Subscription-Userinfo`. |
 | `sub_public_addr` | disabled | Public `host[:port]` embedded in `protom://` links returned by the Admin API and `/sub/{token}`. |
 | `sub_title` | server name | Display title sent in `Profile-Title`. |
 | `sub_interval_hours` | `24` | Suggested subscription refresh interval in hours (`Profile-Update-Interval`). |
@@ -290,7 +290,7 @@ User entries optionally carry accounting, quota, expiry, and subscription metada
 | `enabled` | `true` | Enables or disables user access live without restarting the server. |
 | `quota_bytes` | `0` | Total traffic quota in bytes (`0` means unlimited). |
 | `expire_unix` | `0` | Expiration Unix timestamp in seconds (`0` means never). |
-| `sub_token` | generated | Token for `GET /sub/{sub_token}`. |
+| `sub_token` | generated on creation via Admin API | Token for `GET /sub/{sub_token}`. |
 | `upload_bytes` | `0` | Recorded uploaded traffic in bytes. |
 | `download_bytes` | `0` | Recorded downloaded traffic in bytes. |
 
@@ -303,12 +303,16 @@ Add the desired fields to `server.json` and store a random Bearer token in `admi
   "metrics_listen": "127.0.0.1:9100",
   "admin_listen": "127.0.0.1:9090",
   "admin_token_file": "admin.token",
-  "sub_listen": "0.0.0.0:8443",
+  "sub_listen": "127.0.0.1:8443",
   "sub_public_addr": "203.0.113.10:443",
   "sub_title": "My protoM",
   "sub_interval_hours": 24
 }
 ```
+
+The example binds both HTTP services locally. For remote access, forward HTTPS requests through a reverse proxy to `127.0.0.1:8443`. A non-loopback `sub_listen` requires `admin_tls_cert` and `admin_tls_key`. Both the Admin API and the external subscription listener then use HTTPS. The dedicated subscription listener does not request the admin client certificate.
+
+The server saves traffic counters to `users_file` every 30 seconds and on graceful shutdown, even with the Admin API disabled. A crash can lose traffic since the last successful write.
 
 Example requests (non-loopback `admin_listen` requires `admin_tls_cert` and `admin_tls_key`, and optionally `admin_tls_client_ca` for mTLS):
 
@@ -329,7 +333,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:9090/api/v1/user
 curl -X DELETE -H "Authorization: Bearer $TOKEN" http://127.0.0.1:9090/api/v1/users/alice
 
 # Subscription feed (Base64 protom:// or ?raw=1) and Prometheus metrics
-curl -i http://203.0.113.10:8443/sub/<SUB_TOKEN>
+curl -i "http://127.0.0.1:8443/sub/${SUB_TOKEN}"
 curl http://127.0.0.1:9100/metrics
 ```
 

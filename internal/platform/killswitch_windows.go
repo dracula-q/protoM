@@ -206,10 +206,8 @@ func (b *windowsKillSwitchBackend) engage(bypassIPs []netip.Addr) ([]KillSwitchR
 		cmd, args := windowsKillSwitchAddCmd(r)
 		if err := b.run(cmd, args...); err != nil {
 			if !isWindowsRouteExistsErr(err) {
-				if hasV6 {
-					return rollback(fmt.Errorf("platform: install Windows IPv6 kill switch route %s: %w", prefix, err))
-				}
-				break
+				// No current default route does not guarantee IPv6 stays offline.
+				return rollback(fmt.Errorf("platform: install Windows IPv6 kill switch route %s: %w", prefix, err))
 			}
 			if !b.hasWindowsLoopbackBlockV6(prefix) {
 				return rollback(fmt.Errorf("%w: conflicting non-blackhole Windows IPv6 route exists for %s", ErrTunConflict, prefix))

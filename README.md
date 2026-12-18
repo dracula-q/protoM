@@ -276,7 +276,7 @@ sudo systemctl enable --now protom-relay
 | `admin_tls_cert` | выключен | Путь к PEM-сертификату TLS для Admin API. |
 | `admin_tls_key` | выключен | Путь к приватному ключу TLS для Admin API. |
 | `admin_tls_client_ca` | выключен | Путь к CA-сертификату клиентов для обязательной mTLS-проверки Admin API. |
-| `sub_listen` | выключен | Отдельный адрес HTTP-провайдера подписок (`GET /sub/{token}` с заголовками `Profile-Title`, `Profile-Update-Interval`, `Subscription-Userinfo`). |
+| `sub_listen` | выключен | Отдельный адрес провайдера подписок с обязательным TLS вне loopback (`GET /sub/{token}` с заголовками `Profile-Title`, `Profile-Update-Interval`, `Subscription-Userinfo`). |
 | `sub_public_addr` | выключен | Публичный `host[:port]` сервера, подставляемый в ссылки `protom://` от Admin API и `/sub/{token}`. |
 | `sub_title` | имя сервера | Отображаемое имя подписки в заголовке `Profile-Title`. |
 | `sub_interval_hours` | `24` | Рекомендуемый период автообновления подписки в часах (`Profile-Update-Interval`). |
@@ -290,7 +290,7 @@ sudo systemctl enable --now protom-relay
 | `enabled` | `true` | Включает или отключает доступ пользователя без перезапуска сервера. |
 | `quota_bytes` | `0` | Лимит суммарного трафика пользователя в байтах (`0` — без лимита). |
 | `expire_unix` | `0` | Unix-время истечения доступа в секундах (`0` — бессрочно). |
-| `sub_token` | генерируется | Токен для эндпоинта подписки `GET /sub/{sub_token}`. |
+| `sub_token` | генерируется при создании через Admin API | Токен для эндпоинта подписки `GET /sub/{sub_token}`. |
 | `upload_bytes` | `0` | Учтённый исходящий трафик пользователя, байты. |
 | `download_bytes` | `0` | Учтённый входящий трафик пользователя, байты. |
 
@@ -303,12 +303,16 @@ sudo systemctl enable --now protom-relay
   "metrics_listen": "127.0.0.1:9100",
   "admin_listen": "127.0.0.1:9090",
   "admin_token_file": "admin.token",
-  "sub_listen": "0.0.0.0:8443",
+  "sub_listen": "127.0.0.1:8443",
   "sub_public_addr": "203.0.113.10:443",
   "sub_title": "My protoM",
   "sub_interval_hours": 24
 }
 ```
+
+В примере оба HTTP-сервиса доступны локально. Для доступа извне направьте HTTPS-запросы через обратный прокси на `127.0.0.1:8443`. Если `sub_listen` слушает внешний интерфейс, обязательны `admin_tls_cert` и `admin_tls_key`. Тогда и Admin API, и внешний адрес подписок работают по HTTPS. Параметр `admin_tls_client_ca` относится только к Admin API на отдельном порту.
+
+Сервер сохраняет счётчики трафика в `users_file` каждые 30 секунд и при штатной остановке, даже когда Admin API выключен. При аварийном завершении теряется трафик после последней успешной записи.
 
 Примеры запросов (для не-loopback `admin_listen` обязательно укажите `admin_tls_cert` и `admin_tls_key`, опционально `admin_tls_client_ca` для mTLS):
 
@@ -329,7 +333,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:9090/api/v1/user
 curl -X DELETE -H "Authorization: Bearer $TOKEN" http://127.0.0.1:9090/api/v1/users/alice
 
 # Подписка (Base64 protom:// или ?raw=1) и метрики Prometheus
-curl -i http://203.0.113.10:8443/sub/<SUB_TOKEN>
+curl -i "http://127.0.0.1:8443/sub/${SUB_TOKEN}"
 curl http://127.0.0.1:9100/metrics
 ```
 

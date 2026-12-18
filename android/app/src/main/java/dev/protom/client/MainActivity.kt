@@ -42,7 +42,6 @@ import androidx.lifecycle.viewModelScope
 import dev.protom.client.state.ActiveSheet
 import dev.protom.client.state.BootPreferences
 import dev.protom.client.state.ClientStateController
-import dev.protom.client.state.Formatters
 import dev.protom.client.state.InstalledAppInfo
 import dev.protom.client.state.LocaleHelper
 import dev.protom.client.state.MobileControllerGateway
@@ -298,7 +297,6 @@ class MainActivity : ComponentActivity() {
         viewModel = ViewModelProvider(this)[MainActivityViewModel::class.java]
         viewModel.attachHost(hostBridge)
         stateController = viewModel.stateController
-        handlePackageInstallerIntent(intent)
 
         // 1 Hz telemetry snapshot tick ONLY while foregrounded and session is active.
         lifecycleScope.launch {
@@ -394,12 +392,6 @@ class MainActivity : ComponentActivity() {
         serviceEventsJob?.cancel()
         serviceErrorsJob?.cancel()
         serviceKillSwitchJob?.cancel()
-    }
-
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        setIntent(intent)
-        handlePackageInstallerIntent(intent)
     }
 
     override fun onDestroy() {
@@ -549,9 +541,8 @@ class MainActivity : ComponentActivity() {
                     apkFile.inputStream().use { input -> input.copyTo(out) }
                     session.fsync(out)
                 }
-                val callbackIntent = Intent(this, MainActivity::class.java).apply {
-                    action = ACTION_INSTALL_RESULT
-                    addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                val callbackIntent = Intent(this, InstallResultActivity::class.java).apply {
+                    action = InstallResultActivity.ACTION_INSTALL_RESULT
                 }
                 val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
@@ -563,36 +554,6 @@ class MainActivity : ComponentActivity() {
             }
             true
         }.getOrDefault(false)
-    }
-
-    private fun handlePackageInstallerIntent(intent: Intent?) {
-        if (intent?.action != ACTION_INSTALL_RESULT) return
-        val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
-        when (status) {
-            PackageInstaller.STATUS_PENDING_USER_ACTION -> {
-                val confirmIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)
-                } else {
-                    @Suppress("DEPRECATION")
-                    intent.getParcelableExtra(Intent.EXTRA_INTENT)
-                }
-                if (confirmIntent != null) {
-                    runCatching { startActivity(confirmIntent) }.onFailure {
-                        stateController.showToast(getString(R.string.update_download_failed, "installer prompt failed"))
-                    }
-                }
-            }
-            PackageInstaller.STATUS_SUCCESS, PackageInstaller.STATUS_FAILURE_ABORTED -> Unit
-            else -> {
-                val rawMsg = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)
-                val reason = Formatters.sanitizeText(rawMsg).ifEmpty { "status $status" }
-                stateController.showToast(getString(R.string.update_download_failed, reason))
-            }
-        }
-    }
-
-    companion object {
-        private const val ACTION_INSTALL_RESULT = "dev.protom.client.action.INSTALL_RESULT"
     }
 
     private fun maybeRequestNotificationPermission() {

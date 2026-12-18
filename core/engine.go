@@ -1069,6 +1069,7 @@ func (e *Engine) handleFatalSessionError(sess *session, ferr error) {
 		bypassIPs = sess.runtime.BypassIPs()
 		if err := ksHook.Engage(bypassIPs); err != nil {
 			ksErr = wrapRestoreErr("kill-switch", err)
+			cleanErr += " (Kill Switch failed: " + profiles.RedactError(err) + ")"
 		} else {
 			ksEngaged = true
 		}

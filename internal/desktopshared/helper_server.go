@@ -992,6 +992,11 @@ func (h *tunHelperState) tunKillSwitch(rawParams json.RawMessage) (any, error) {
 			h.ksEngageEndpoints = slices.Clone(endpoints)
 		}
 	case "disengage":
+		// tun.up has already exchanged the outage block for the new session
+		// firewall. A late release of the old block must not disarm that TUN.
+		if h.dev != nil && h.killSwitchEnabled && !ks.Active() && !h.retainOnDown {
+			break
+		}
 		if err := h.releaseLocked(); err != nil {
 			return nil, err
 		}
