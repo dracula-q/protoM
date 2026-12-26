@@ -5,9 +5,9 @@ import (
 	"crypto/rand"
 	"testing"
 
-	"protom/internal/aead"
-	"protom/internal/dialect"
-	"protom/internal/drbg"
+	"github.com/dracula-q/protoM/internal/aead"
+	"github.com/dracula-q/protoM/internal/dialect"
+	"github.com/dracula-q/protoM/internal/drbg"
 )
 
 // fuzzCipher builds a random cipher without needing a *testing.T.

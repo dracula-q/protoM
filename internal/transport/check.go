@@ -4,7 +4,7 @@ import (
 	"encoding/binary"
 	"io"
 
-	"protom/internal/mux"
+	"github.com/dracula-q/protoM/internal/mux"
 )
 
 // The check stream lets a user measure the path without any outside target. It

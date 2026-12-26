@@ -1,35 +1,85 @@
 #!/usr/bin/env python3
-"""Check the configuration reference and local file links in the documentation."""
+"""Check the configuration reference and local file links in current docs."""
 from pathlib import Path
 import re
+import subprocess
 import sys
 from urllib.parse import unquote, urlsplit
 
 root = Path(__file__).resolve().parent.parent
-readme = (root / "README.md").read_text()
+
+
+def current_paths():
+    """Return tracked and untracked non-ignored paths, or None outside git."""
+    if not (root / ".git").exists():
+        return None
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
+        )
+    except (OSError, subprocess.CalledProcessError) as err:
+        print(f"Cannot list repository files: {err}", file=sys.stderr)
+        sys.exit(2)
+    return {p for p in proc.stdout.decode("utf-8", "surrogateescape").split("\0") if p}
+
+
+paths = current_paths()
+
+
+def is_current(path):
+    if not path.is_file():
+        return False
+    return paths is None or path.relative_to(root).as_posix() in paths
+
+
 missing = []
+readmes = [p for p in sorted(root.glob("README*.md")) if is_current(p)]
+if not any(p.name == "README.md" for p in readmes):
+    missing.append("missing README.md")
 
 config = (root / "internal/config/config.go").read_text()
-for tag in sorted(set(re.findall(r'json:"([a-z_0-9]+)(?:,[^"]*)?"', config))):
-    if f"`{tag}`" not in readme and not re.search(rf"`[a-z_.]*\b{tag}\b`", readme):
-        missing.append(f"config field {tag}")
-
+tags = sorted(set(re.findall(r'json:"([a-z_0-9]+)(?:,[^"]*)?"', config)))
 link = (root / "internal/config/link.go").read_text()
-for param in sorted(set(re.findall(r'q\.(?:Set|Get)\("([a-z]+)"', link))):
-    if f"`{param}`" not in readme and f"{param}=" not in readme:
-        missing.append(f"link parameter {param}")
-
+params = sorted(set(re.findall(r'q\.(?:Set|Get)\("([a-z]+)"', link)))
+flags = []
 for main in sorted((root / "cmd").glob("*/main.go")):
-    for flag in re.findall(r'\bflag\.(?:String|Bool|Int|Int64|Uint|Uint64|Float64|Duration)(?:Var)?\((?:&[\w.]+, )?"([a-z-]+)"', main.read_text()):
-        if f"-{flag}" not in readme:
-            missing.append(f"{main.parent.name} flag -{flag}")
+    if not is_current(main):
+        continue
+    for flag in re.findall(r'\bflag\.(?:String|Bool|Int|Int64|Uint|Uint64|Float64|Duration)(?:Var)?\(\s*(?:&[\w.]+\s*,\s*)?"([a-z-]+)"', main.read_text()):
+        flags.append((main.parent.name, flag))
 
-for doc in [root / "README.md", *sorted((root / "docs").glob("*.md"))]:
+for path, text in ((p, p.read_text()) for p in readmes):
+    for tag in tags:
+        if f"`{tag}`" not in text and not re.search(rf"`[a-z_.]*\b{tag}\b`", text):
+            missing.append(f"{path.name}: config field {tag}")
+    for param in params:
+        if f"`{param}`" not in text and f"{param}=" not in text:
+            missing.append(f"{path.name}: link parameter {param}")
+    for program, flag in flags:
+        if f"-{flag}" not in text:
+            missing.append(f"{path.name}: {program} flag -{flag}")
+
+docs = list(readmes)
+for doc in sorted((root / "docs").glob("*.md")):
+    if is_current(doc):
+        docs.append(doc)
+
+for doc in docs:
     for target in re.findall(r'\]\(([^()\s]+)\)', doc.read_text()):
-        link = urlsplit(target)
-        if not link.scheme and not link.netloc and link.path:
-            if not (doc.parent / unquote(link.path)).exists():
-                missing.append(f"{doc.relative_to(root)} links to missing file {link.path}")
+        dest = urlsplit(target)
+        if not dest.scheme and not dest.netloc and dest.path:
+            linked = doc.parent / unquote(dest.path)
+            if not linked.exists():
+                missing.append(f"{doc.relative_to(root)} links to missing file {dest.path}")
+            elif paths is not None and linked.is_file():
+                try:
+                    rel = linked.resolve().relative_to(root).as_posix()
+                except ValueError:
+                    missing.append(f"{doc.relative_to(root)} links outside repository {dest.path}")
+                else:
+                    if rel not in paths:
+                        missing.append(f"{doc.relative_to(root)} links to non-current file {dest.path}")
 
 if missing:
     print("Documentation issues:\n  " + "\n  ".join(missing))

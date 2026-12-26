@@ -11,9 +11,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"protom/internal/dialect"
-	"protom/internal/handshake"
-	"protom/internal/mux"
+	"github.com/dracula-q/protoM/internal/dialect"
+	"github.com/dracula-q/protoM/internal/handshake"
+	"github.com/dracula-q/protoM/internal/mux"
 )
 
 const (
@@ -256,7 +256,7 @@ func (a *Assoc) readLoop(c *net.UDPConn) {
 			default:
 			}
 		case typeData:
-			if src, body, err := splitAddr(payload); err == nil {
+			if src, body, err := splitAddr(payload); err == nil && a.cfg.Recv != nil {
 				a.cfg.Recv(src, body)
 			}
 		}
@@ -485,7 +485,9 @@ func (a *Assoc) tunnelLoop(t io.ReadWriteCloser) {
 				continue
 			}
 			if err == nil {
-				a.cfg.Recv(src, body)
+				if a.cfg.Recv != nil {
+					a.cfg.Recv(src, body)
+				}
 				continue
 			}
 			t.Close()

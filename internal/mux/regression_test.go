@@ -1,6 +1,7 @@
 package mux
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -9,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"protom/internal/aead"
-	"protom/internal/dialect"
-	"protom/internal/frame"
+	"github.com/dracula-q/protoM/internal/aead"
+	"github.com/dracula-q/protoM/internal/dialect"
+	"github.com/dracula-q/protoM/internal/frame"
 )
 
 type resetImmediatelyTarget struct{}
@@ -225,18 +226,39 @@ func TestRingBufShrinksWhenIdle(t *testing.T) {
 	if len(q.b) == 0 {
 		t.Fatal("buffer shrank after activity reset")
 	}
-	// After bufShrinkIdleTicks consecutive empty ticks, backing array is released.
+	// After bufShrinkIdleTicks consecutive empty ticks, the backing array is
+	// capped to the bounded retained size instead of keeping the peak burst.
 	for range bufShrinkIdleTicks {
 		q.maybeShrink(bufShrinkIdleTicks)
 	}
-	if q.b != nil {
-		t.Fatalf("expected oversized empty buffer to be released, len=%d cap=%d", len(q.b), cap(q.b))
+	if len(q.b) != maxRetainedBuf || cap(q.b) != maxRetainedBuf {
+		t.Fatalf("expected buffer capped to %d, len=%d cap=%d", maxRetainedBuf, len(q.b), cap(q.b))
 	}
-	// Subsequent writes still work cleanly.
+	// The retained buffer is reused by ordinary writes without reallocating.
+	base := &q.b[0]
 	q.Write([]byte("hello"))
+	if &q.b[0] != base {
+		t.Fatal("small write after shrink reallocated the retained buffer")
+	}
 	n := q.Read(drain)
 	if string(drain[:n]) != "hello" {
 		t.Fatalf("after shrink: got %q, want hello", drain[:n])
+	}
+	// A later burst still grows and carries data correctly.
+	burst := make([]byte, 192<<10)
+	for i := range burst {
+		burst[i] = byte(i)
+	}
+	q.Write(burst)
+	for got := 0; got < len(burst); {
+		n := q.Read(drain)
+		if n == 0 {
+			t.Fatal("short read after regrow")
+		}
+		if !bytes.Equal(drain[:n], burst[got:got+n]) {
+			t.Fatalf("burst mismatch at %d", got)
+		}
+		got += n
 	}
 }
 

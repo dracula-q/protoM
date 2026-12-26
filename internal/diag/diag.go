@@ -11,9 +11,9 @@ import (
 	"io"
 	"time"
 
-	"protom/internal/mux"
-	"protom/internal/transport"
-	"protom/internal/udp"
+	"github.com/dracula-q/protoM/internal/mux"
+	"github.com/dracula-q/protoM/internal/transport"
+	"github.com/dracula-q/protoM/internal/udp"
 )
 
 // Target is one server to check.
@@ -79,6 +79,9 @@ func Run(t Target, opt Options, out io.Writer) Result {
 // RunContext is Run with cancellation support.
 func RunContext(ctx context.Context, t Target, opt Options, out io.Writer) Result {
 	opt = opt.withDefaults()
+	if out == nil {
+		out = io.Discard
+	}
 	var r Result
 	fmt.Fprintf(out, "== %s\n", t.Name)
 
@@ -103,6 +106,9 @@ func RunContext(ctx context.Context, t Target, opt Options, out io.Writer) Resul
 		}
 		got, took, err := transfer(ctx, cfg, size, 0, opt.StepTimeout)
 		if err != nil {
+			if ctx.Err() != nil {
+				return r
+			}
 			r.Cut = true
 			r.CutDownload = got
 			fmt.Fprintf(out, "download %s: CUT after %s: %v\n", human(int64(size)), human(got), err)
@@ -117,6 +123,9 @@ func RunContext(ctx context.Context, t Target, opt Options, out io.Writer) Resul
 		}
 		got, took, err := transfer(ctx, cfg, 0, size, opt.StepTimeout)
 		if err != nil {
+			if ctx.Err() != nil {
+				return r
+			}
 			r.Cut = true
 			r.CutUpload = got
 			if got == int64(size) {
@@ -249,6 +258,9 @@ func checkUDP(ctx context.Context, cfg transport.ClientConfig, r *Result, out io
 		}
 		supported, err = a.ProbeSize(udp.SmallProbe, udp.SmallProbe, wait)
 		if err != nil {
+			if ctx.Err() != nil {
+				err = ctx.Err()
+			}
 			fmt.Fprintf(out, "udp sizes: %v\n", err)
 			return
 		}
@@ -270,6 +282,9 @@ func checkUDP(ctx context.Context, cfg transport.ClientConfig, r *Result, out io
 			}
 			ok, err := a.ProbeSize(size, udp.SmallProbe, wait)
 			if err != nil {
+				if ctx.Err() != nil {
+					err = ctx.Err()
+				}
 				fmt.Fprintf(out, "udp sizes: %v\n", err)
 				return
 			}
@@ -282,6 +297,9 @@ func checkUDP(ctx context.Context, cfg transport.ClientConfig, r *Result, out io
 			}
 			ok, err = a.ProbeSize(udp.SmallProbe, size, wait)
 			if err != nil {
+				if ctx.Err() != nil {
+					err = ctx.Err()
+				}
 				fmt.Fprintf(out, "udp sizes: %v\n", err)
 				return
 			}

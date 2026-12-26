@@ -67,3 +67,60 @@ func TestAcceptWaitsOutFailures(t *testing.T) {
 		t.Fatalf("closed listener: %v", err)
 	}
 }
+
+// Regression: replies to a SOCKS5 UDP association must come from the relay
+// address returned by UDP ASSOCIATE, not from an unrelated UDP source.
+func TestSOCKS5UDPAssocReadFromRejectsOtherSources(t *testing.T) {
+	loopback := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}
+	relay, err := net.ListenUDP("udp4", loopback)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relay.Close()
+	sock, err := net.ListenUDP("udp4", loopback)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sock.Close()
+	attacker, err := net.ListenUDP("udp4", loopback)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer attacker.Close()
+
+	assoc := &SOCKS5UDPAssoc{udpConn: sock, relayAddr: relay.LocalAddr().(*net.UDPAddr)}
+	clientAddr := sock.LocalAddr().(*net.UDPAddr)
+	bad, err := EncodeSOCKS5UDPDatagram(SOCKS5ATYPIPv4, "127.0.0.1", 53, []byte("injected"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	good, err := EncodeSOCKS5UDPDatagram(SOCKS5ATYPIPv4, "127.0.0.1", 53, []byte("relay"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := attacker.WriteToUDP(bad, clientAddr); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	if _, err := relay.WriteToUDP(good, clientAddr); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 512)
+	type result struct {
+		payload string
+		err     error
+	}
+	got := make(chan result, 1)
+	go func() {
+		_, _, _, _, payload, err := assoc.ReadFrom(buf)
+		got <- result{string(payload), err}
+	}()
+	select {
+	case res := <-got:
+		if res.err != nil || res.payload != "relay" {
+			t.Fatalf("ReadFrom = %q, %v; want relay payload", res.payload, res.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ReadFrom did not return the relay reply")
+	}
+}

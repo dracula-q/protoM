@@ -14,9 +14,9 @@ import (
 	"testing"
 	"time"
 
-	"protom/internal/handshake"
-	"protom/internal/mux"
-	"protom/internal/relay"
+	"github.com/dracula-q/protoM/internal/handshake"
+	"github.com/dracula-q/protoM/internal/mux"
+	"github.com/dracula-q/protoM/internal/relay"
 )
 
 // probeEnd sends n random bytes and reports how the server ended the

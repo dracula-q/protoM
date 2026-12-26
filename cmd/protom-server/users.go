@@ -9,7 +9,7 @@ import (
 	"slices"
 	"syscall"
 
-	"protom/internal/config"
+	"github.com/dracula-q/protoM/internal/config"
 )
 
 func newUser(name string) config.NamedUser {

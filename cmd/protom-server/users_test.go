@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"protom/internal/config"
+	"github.com/dracula-q/protoM/internal/config"
 )
 
 func TestManageNamedUsersAlongsideLegacyUser(t *testing.T) {

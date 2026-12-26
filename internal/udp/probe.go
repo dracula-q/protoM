@@ -96,6 +96,7 @@ func (a *Assoc) ProbeSize(upload, download int, wait time.Duration) (bool, error
 					return true, nil
 				}
 				if r.size == SmallProbe && r.token != oldToken {
+					timer.Stop()
 					break waitReply
 				}
 				return false, nil

@@ -2,16 +2,19 @@ package udp
 
 import (
 	"errors"
+	"fmt"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"protom/internal/dialect"
-	"protom/internal/exitpolicy"
-	"protom/internal/handshake"
-	"protom/internal/mux"
-	"protom/internal/netx"
+	"github.com/dracula-q/protoM/internal/dialect"
+	"github.com/dracula-q/protoM/internal/egress"
+	"github.com/dracula-q/protoM/internal/exitpolicy"
+	"github.com/dracula-q/protoM/internal/handshake"
+	"github.com/dracula-q/protoM/internal/mux"
+	"github.com/dracula-q/protoM/internal/netx"
 )
 
 const (
@@ -27,6 +30,8 @@ var ErrTooManySessions = errors.New("udp: too many sessions")
 type ServerConfig struct {
 	Listen             string             // host:port or host:low-high
 	Policy             *exitpolicy.Policy // required: which targets the exit may reach
+	OutboundSOCKS5     string             // optional upstream SOCKS5 proxy for UDP ASSOCIATE egress
+	Routes             *egress.Router     // compiled egress rules shared with TCP
 	Resolve            Resolver           // default: the system resolver
 	MaxSessions        int                // default 256
 	MaxSessionsPerUser int                // default 32 (capped at MaxSessions)
@@ -87,6 +92,16 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if cfg.Resolve == nil {
 		cfg.Resolve = defaultResolver
 	}
+	if strings.TrimSpace(cfg.OutboundSOCKS5) != "" {
+		if cfg.Routes != nil {
+			return nil, errors.New("udp: outbound_socks5 already configured through routes")
+		}
+		routes, err := egress.Compile(nil, cfg.OutboundSOCKS5)
+		if err != nil {
+			return nil, fmt.Errorf("udp: %w", err)
+		}
+		cfg.Routes = routes
+	}
 	host, lo, hi, err := netx.SplitPortRange(cfg.Listen)
 	if err != nil {
 		return nil, err
@@ -138,6 +153,11 @@ func (s *Server) ownerSessionsLocked(owner [8]byte) int {
 
 // Bind registers a session whose keys were agreed over TCP.
 func (s *Server) Bind(owner, id [8]byte, d *dialect.Dialect, keys handshake.UDPKeys) error {
+	return s.BindWithRoutes(owner, id, d, keys, s.cfg.Routes)
+}
+
+// BindWithRoutes links an association to the authenticated user's DNS cache.
+func (s *Server) BindWithRoutes(owner, id [8]byte, d *dialect.Dialect, keys handshake.UDPKeys, routes *egress.Router) error {
 	s.mu.Lock()
 	if s.closed || len(s.sessions) >= s.cfg.MaxSessions || s.ownerSessionsLocked(owner) >= s.cfg.MaxSessionsPerUser {
 		s.mu.Unlock()
@@ -154,7 +174,7 @@ func (s *Server) Bind(owner, id [8]byte, d *dialect.Dialect, keys handshake.UDPK
 	if sess.send, err = newSender(d, keys.S2C); err != nil {
 		return err
 	}
-	if sess.exit, err = newExit(s.cfg.Policy, s.cfg.Resolve, func(src mux.Addr, payload []byte) { s.deliver(sess, src, payload) }); err != nil {
+	if sess.exit, err = newRoutedExit(s.cfg.Policy, s.cfg.Resolve, routes, func(src mux.Addr, payload []byte) { s.deliver(sess, src, payload) }); err != nil {
 		return err
 	}
 	s.mu.Lock()

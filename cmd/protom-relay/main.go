@@ -18,9 +18,9 @@ import (
 	"syscall"
 	"time"
 
-	"protom/internal/metrics"
-	"protom/internal/relay"
-	"protom/internal/transport"
+	"github.com/dracula-q/protoM/internal/metrics"
+	"github.com/dracula-q/protoM/internal/relay"
+	"github.com/dracula-q/protoM/internal/transport"
 )
 
 func main() {

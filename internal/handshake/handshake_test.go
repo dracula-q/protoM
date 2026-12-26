@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"protom/internal/aead"
-	"protom/internal/dialect"
-	"protom/internal/frame"
+	"github.com/dracula-q/protoM/internal/aead"
+	"github.com/dracula-q/protoM/internal/dialect"
+	"github.com/dracula-q/protoM/internal/frame"
 )
 
 func randomUser(t *testing.T) User {

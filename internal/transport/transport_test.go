@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"protom/internal/handshake"
-	"protom/internal/mux"
-	"protom/internal/udp"
+	"github.com/dracula-q/protoM/internal/handshake"
+	"github.com/dracula-q/protoM/internal/mux"
+	"github.com/dracula-q/protoM/internal/udp"
 )
 
 // testUser builds a random user identity.

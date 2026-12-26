@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"protom/internal/handshake"
-	"protom/internal/mux"
+	"github.com/dracula-q/protoM/internal/handshake"
+	"github.com/dracula-q/protoM/internal/mux"
 )
 
 func mustAddr(t *testing.T, addr string) mux.Addr {

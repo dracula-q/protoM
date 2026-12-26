@@ -4,7 +4,7 @@ import (
 	"sync"
 	"testing"
 
-	"protom/internal/handshake"
+	"github.com/dracula-q/protoM/internal/handshake"
 )
 
 // Regression: coalescing waiters onto one new connection must not exceed what a

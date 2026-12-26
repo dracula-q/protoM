@@ -46,8 +46,8 @@ import (
 	"strconv"
 	"time"
 
-	"protom/internal/drbg"
-	"protom/internal/kdf"
+	"github.com/dracula-q/protoM/internal/drbg"
+	"github.com/dracula-q/protoM/internal/kdf"
 )
 
 // Version is the dialect derivation scheme version.

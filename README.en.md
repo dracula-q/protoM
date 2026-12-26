@@ -1,22 +1,57 @@
 # protoM
 
+This repository contains the specification, server, relay and public Go SDK `github.com/dracula-q/protoM`. The Linux, Windows and Android apps are released from the separate [`dracula-q/protoM-client`](https://github.com/dracula-q/protoM-client) repository (branch `main`). `scripts/build.sh` here builds the server, relay and VPS installation archive only.
+
 [Русский](README.md) · **English**
 
-protoM 1.0 tunnels TCP and UDP traffic through a local SOCKS5 proxy. An application connects to the client, and an exit server connects to the destination. An optional relay (`protom-relay`) forwards encrypted traffic between the client and the exit server.
+protoM 1.0 is a custom TCP/UDP tunneling protocol with polymorphic wire dialects and a complete suite of native clients for **Linux**, **Windows**, and **Android**. Applications connect via local `SOCKS5`/`HTTP`, OS system proxy, or full-system **TUN / Android VPN**; the exit server (`protom-server`) connects to destinations, while an optional blind entry relay (`protom-relay`) forwards encrypted traffic without holding user keys.
 
-[Protocol design](#protocol-design) · [Server and client](#server-and-client) · [Server setup](#server-setup) · [Client setup](#client-setup) · [Users and connection links](#users-and-connection-links) · [Multiple servers](#multiple-servers) · [Port ranges and entry relays](#port-ranges-and-entry-relays) · [Configuration](#configuration) · [Commands](#commands) · [Troubleshooting](#troubleshooting) · [License](#license)
+[Protocol design](#protocol-design) · [Clients and capabilities](#clients-and-capabilities) · [Server and client](#server-and-client) · [Server setup](#server-setup) · [Client setup](#client-setup) · [Users and connection links](#users-and-connection-links) · [Multiple servers](#multiple-servers) · [Port ranges and entry relays](#port-ranges-and-entry-relays) · [Configuration](#configuration) · [Commands](#commands) · [Troubleshooting](#troubleshooting) · [License](#license)
 
 ## Protocol design
 
-The server secret and the current epoch determine its dialect, including frame layout, sizes and transmission intervals. Servers with different secrets derive independent dialects. The client obtains each server’s settings from its connection link. The handshake uses X25519, key derivation uses HKDF, and traffic is encrypted with XChaCha20-Poly1305.
+- [Public Go SDK for third-party clients](docs/client-sdk.md).
 
-Multiple streams can share a TCP connection. During rotation, new streams move to another connection while existing streams can finish on the old one. SOCKS5 datagrams travel over UDP when a path is available, or through the TCP tunnel. The opening shield is disabled by default.
+The server secret and current epoch deterministically derive its **dialect**—frame header layout, length encoding, padding distributions, and transmission intervals. Servers with different secrets derive independent dialects with no fixed wire magic bytes. The client receives each server’s parameters from its `protom://` link.
 
-Transfer tests ran on loopback. Carrier-network results and an independent cryptographic audit are still pending. The detailed reports are in Russian. [Specification](docs/protocol.md) · [Comparison with Mieru](docs/benchmark-mieru.md)
+- **Cryptography**: ephemeral **X25519** encoded with **Elligator 2** (uniform wire noise), per-user `PSK` authentication without sending `UserID` in cleartext, domain-separated **HKDF-SHA256**, and **XChaCha20-Poly1305** with frame counters bound as AEAD associated data.
+- **Active-probe & replay resistance**: any unauthenticated input is silently drained with no byte threshold and closed after a randomized timeout; replay protection enforces a ±10-minute window plus a persistent `replay.cache` across restarts.
+- **Multiplexing, rotation & UDP**: multiple streams share one TCP connection with a write scheduler (coalescing/shaping against nested TLS fingerprints); during byte/stream/time rotation, new streams move to a fresh connection while existing streams drain cleanly on the old one. UDP datagrams travel over direct UDP when reachable or transparently inside the TCP tunnel. The opening shield (`opening_shield`) is disabled by default.
+
+Transfer and concurrency tests ran on loopback (including E2E and `-race` suites). Carrier-network field measurements and an independent cryptographic audit are still pending.
+
+- Full protocol & cryptography specification (RU): [docs/protocol.md](docs/protocol.md)
+- Clients guide (Linux / Windows / Android): [clients.md](https://github.com/dracula-q/protoM-client/blob/main/docs/clients.md) · [clients.ru.md](https://github.com/dracula-q/protoM-client/blob/main/docs/clients.ru.md)
+- Design system & tokens (Dark Obsidian / Light "Лён"): [design-system.md](https://github.com/dracula-q/protoM-client/blob/main/docs/design-system.md) · [design-tokens.json](https://github.com/dracula-q/protoM-client/blob/main/docs/design-tokens.json)
+- Architectural comparison with Throne: [throne-comparison.md](https://github.com/dracula-q/protoM-client/blob/main/docs/throne-comparison.md)
+- Acceptance & verification report: [redesign-acceptance-report.md](https://github.com/dracula-q/protoM-client/blob/main/docs/redesign-acceptance-report.md)
+- Mascot skeletal rig & atlas pipeline: [mascot-rig.md](https://github.com/dracula-q/protoM-client/blob/main/docs/mascot-rig.md)
+- Comparison with Mieru: [docs/benchmark-mieru.md](docs/benchmark-mieru.md) · Historical audit (RU): [docs/audit.ru.md](docs/audit.ru.md)
+
+## Repositories, dependencies and releases
+
+- `dracula-q/protoM` (branch `master`): protocol, server, relay and public Go SDK. A push to `master` runs `.github/workflows/release.yml`: `go vet`/`go test`, builds the server, relay and `protom-vps.tar.gz`, verifies `SHA256SUMS`, then draft → upload → verify → publish for `v0.1.4` or the next `v0.1.<patch>`. Earlier tags/releases are never moved or deleted; see [docs/releases.ru.md](docs/releases.ru.md).
+- `dracula-q/protoM-client` (branch `main`): Linux/Windows/Android apps. Its `go.mod` pins SDK `github.com/dracula-q/protoM` without `replace`; at build time Go fetches the module at the release tag and verifies `go.sum`, while at runtime the client talks to a running server over the network — no shared files or `internal/` imports are needed. Local development uses an external `go.work` or a local file proxy (see the client README and guide).
+- The client `.github/workflows/release.yml` on pushes to `main` builds CLI/desktop/AAR and an unsigned release APK, then signs the APK in a separate publish job with `ANDROID_KEYSTORE_BASE64`/`ANDROID_KEYSTORE_PASSWORD`, writes a unified `SHA256SUMS` and publishes the draft only after verification. See [docs/releases.ru.md](https://github.com/dracula-q/protoM-client/blob/main/docs/releases.ru.md).
+- Update checks in the client default to `dracula-q/protoM-client` releases through the GitHub API without an embedded token; unauthenticated checks are limited for a private repository. Users may configure their own `update_repo`/`update_endpoint` (preserved), or download releases manually with `gh release download` under their own account.
+
+## Clients and capabilities
+
+All clients from `protoM-client` share one native in-process Go engine (`core/`, `internal/tunnel/`, `internal/profiles/`) with zero third-party proxy cores (`sing-box`/`Xray` are not required):
+
+| Client | Platforms | Highlights |
+|---|---|---|
+| **`protom-gui`** | Linux, Windows | Native Gio desktop GUI with **Dark ("Obsidian")** and **Light ("Лён")** themes, 4-panel dockable telemetry workspace (`1m`/`5m`/`15m` Charts, Statistics, live Connections with process attribution, Logs), shared Server Library, lossless Profiles with decoupled add-on routing layers, 100+ rule Routing Editor, real Throne sources & two-level updater, Desktop per-app split tunneling, native Save-As diagnostic export, URL subscriptions, Kill Switch, tray, and articulated 2D skeletal Mascot (Verlet cloth physics, window-wide continuous eye gaze, 2-bone panel-edge IK). |
+| **`protom-desktop`** | Linux, Windows | Pure-Go (`CGO_ENABLED=0`) CLI/daemon with encrypted vault (`XChaCha20-Poly1305` + OS keystore or `--memory-only`), `local` / `system-proxy` / `tun` modes, local IPC control, and minimal privileged **TUN helper** (`protom-desktop helper`). |
+| **Android App** | Android 8.0+ (API 26+) | Native Kotlin + Jetpack Compose + `gomobile` (`VpnService`, 16 KB ELF) with Dark & Light themes, decoupled routing layers & Throne catalog, synchronized Rule Sets + CDN mirrors, per-app split tunneling with OS icons, native `CreateDocument` diagnostic export, Compose Canvas skeletal Mascot, Quick Settings Tile, Always-on VPN, and boot start. |
+| **`protom-client`** | Linux, Windows, Android CLI (Termux) | Minimal static `SOCKS5`/`HTTP` proxy reading `client.json` for servers, routers, and headless scripts. |
+
+- **Decoupled routing layers & real Throne sources**: single canonical routing compiler shared by Draft/Active Route Check and live tunnels with atomic live policy reload (`Saved` / `Pending apply` / `Active`), per-profile add-on layers that never mutate other profiles or personal rules, separated presets (**Bypass Russia** with all 4 GeoIP/GeoSite dependencies, **Proxy Antizapret (`antizapret.srs`)**, **Proxy Refilter**, **Proxy Russia Blocked**, **Bypass Iran**, **Bypass China**, **Proxy China Blocked**), searchable GeoSite/GeoIP service catalog, quick domain-zone chips (`.ru`, `.рф` IDN Punycode, `.ir`, `.cn`, `.by`, `.kz`), two-level Throne index + rule-set content updater via mirrors (`GitHub` / `jsDelivr Fastly` / `jsDelivr CF`), and `.txt`, `.lst`, sing-box `.json`, and binary `.srs` v1..v4 decoding.
+- **Per-app split tunneling everywhere**: native Android `VpnService`, Linux Netlink `SOCK_DIAG` + `/proc` + `.desktop`, and Windows `CGO_ENABLED=0` `iphlpapi.dll` (`GetExtendedTcpTable`/`GetExtendedUdpTable`, no kernel driver). See the [client guide](https://github.com/dracula-q/protoM-client/blob/main/docs/clients.md) for full details.
 
 ## Server and client
 
-The server and relay run on Linux (amd64 and arm64). The client also runs on Windows (amd64 and arm64) and Android (arm64, Termux). Server installation on a VPS requires only `protom-vps.tar.gz` and Python 3.8 or later. The bundle contains the installer, both server builds and their checksums.
+The server and relay run on Linux (amd64 and arm64). Clients run on Linux and Windows (`protom-gui` frameless Gio desktop app, `protom-desktop` daemon/CLI and TUN helper, and `protom-client` CLI proxy) as well as Android (`android/` native Jetpack Compose + `gomobile` VPN client, plus `protom-client` in Termux). See the [client guide](https://github.com/dracula-q/protoM-client/blob/main/docs/clients.md) ([design-system.md](https://github.com/dracula-q/protoM-client/blob/main/docs/design-system.md) · [throne-comparison.md](https://github.com/dracula-q/protoM-client/blob/main/docs/throne-comparison.md) · [redesign-acceptance-report.md](https://github.com/dracula-q/protoM-client/blob/main/docs/redesign-acceptance-report.md)) for the full desktop and mobile guide; GUI installation is covered in [icons.ru.md](https://github.com/dracula-q/protoM-client/blob/main/docs/icons.ru.md) and the client README. Server installation on a VPS requires only `protom-vps.tar.gz` and Python 3.8 or later. The bundle contains the installer, both server builds and their checksums.
 
 ```sh
 tar -xzf protom-vps.tar.gz
@@ -39,11 +74,11 @@ cd ~/protoM && ./protom-server -config server.json
 
 ## Server setup
 
-The bundle above supports a fresh installation. For a private release, GitHub CLI uses an account with read access to the repository. The example tag denotes version 1.0 and must match the published release tag.
+The bundle above supports a fresh installation. For the private repository, GitHub CLI uses your account with read access. The workflow publishes `v0.1.4`, then `v0.1.<patch>`; without a tag `gh release download` selects the latest published release. List tags with `gh release list --repo dracula-q/protoM`.
 
 ```sh
 gh auth login --hostname github.com --web
-gh release download v1.0 --repo dracula-q/protoM --pattern protom-vps.tar.gz
+gh release download --repo dracula-q/protoM --pattern protom-vps.tar.gz
 tar -xzf protom-vps.tar.gz
 python3 protom-vps/install.py
 ```
@@ -65,7 +100,7 @@ cd ~/protoM
 
 The example address `203.0.113.10` stands for the public address of the VPS. The `-init` command creates `server.json`, `dialect.secret` and `users.json`, with an initial user named `default`. The generated configuration listens on TCP 443 and UDP 8443 and changes epoch every 30 days. These are settings in the starter file. Omitted optional fields use the defaults in the reference below. A second `-init` protects existing keys from being overwritten.
 
-A source build from the repository root requires Go 1.26 or later. The example produces a standalone Linux amd64 server. An ARM64 VPS uses `GOARCH=arm64`.
+A source build from the repository root requires Go 1.27.4 or later. The example produces a standalone Linux amd64 server. An ARM64 VPS uses `GOARCH=arm64`.
 
 ```sh
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o protom-server ./cmd/protom-server
@@ -235,7 +270,7 @@ sudo systemctl enable --now protom-relay
 
 ## Configuration
 
-Relative paths in the server configuration resolve from the directory containing `server.json`. [Server example](configs/server.example.json) · [Client example](configs/client.example.json)
+Relative paths in the server configuration resolve from the directory containing `server.json`. [Server example](configs/server.example.json) · [Client example](https://github.com/dracula-q/protoM-client/blob/main/configs/client.example.json)
 
 The `balance` object controls server selection.
 
@@ -261,6 +296,8 @@ The server and client reject unknown JSON fields. The example enables direct UDP
 | `epoch_days` | `0` | Automatic epoch duration in days. Zero keeps the epoch fixed. |
 | `opening_shield` | `false` | Enables the opening shield. The connection link carries the setting to the client. |
 | `allow_private` | `false` | Allows users to reach loopback and private networks from the exit. |
+| `outbound_socks5` | disabled | Server-side SOCKS5 endpoint in `host:port` or `socks5://[user:pass@]host:port` form. Applies to all traffic without rules. |
+| `egress` | disabled | Server-side TCP and UDP routing by domain, IP or CIDR. [Named proxy example](configs/server.egress.example.json). |
 | `secret_file` | `dialect.secret` | File containing the 32-byte dialect secret. |
 | `users_file` | `users.json` | User records and pre-shared keys. |
 | `replay_file` | `replay.cache` | Persistent cache used to reject replayed handshakes. |
@@ -278,8 +315,35 @@ The server and client reject unknown JSON fields. The example enables direct UDP
 | `admin_tls_client_ca` | disabled | Optional client CA PEM bundle enabling mandatory mTLS on the Admin API. |
 | `sub_listen` | disabled | Dedicated listener with mandatory TLS outside loopback for `GET /sub/{token}` with `Profile-Title`, `Profile-Update-Interval`, and `Subscription-Userinfo`. |
 | `sub_public_addr` | disabled | Public `host[:port]` embedded in `protom://` links returned by the Admin API and `/sub/{token}`. |
-| `sub_title` | server name | Display title sent in `Profile-Title`. |
+| `sub_title` | host from `sub_public_addr` | Display title sent in `Profile-Title`. |
 | `sub_interval_hours` | `24` | Suggested subscription refresh interval in hours (`Profile-Update-Interval`). |
+
+#### WARP by default with direct exceptions
+
+Merge these fields into your existing `server.json`. This example assumes MicroWARP listens on port `1081` on the VPS. The server connects to the listed domains and their subdomains from its own IP. All other destinations reaching this server go through WARP.
+
+```json
+{
+  "outbound_socks5": "127.0.0.1:1081",
+  "egress": {
+    "rules": [
+      {
+        "domainNames": ["chatgpt.com", "openai.com", "oaistatic.com", "oaiusercontent.com"],
+        "action": "DIRECT"
+      },
+      { "ipRanges": ["*"], "domainNames": ["*"], "action": "PROXY" }
+    ]
+  }
+}
+```
+
+**The first matching rule wins.** Place exceptions above the final rule. Both wildcards are needed to cover names and IP addresses. With rules, unmatched traffic uses `DIRECT`. With no rules, the server uses `outbound_socks5` for all traffic if set, otherwise it connects directly. `REJECT` refuses TCP and drops UDP. Proxy failures never fall back to direct connections. The `allow_private` policy still applies.
+
+**TUN and DNS.** For IP destinations, the server can infer a name from TLS SNI, HTTP Host or an unambiguous DNS answer for the same user. IP rules still apply if no name is available. For standard UDP queries to port 53 matching `PROXY`, the server contacts the original resolver over TCP via SOCKS5. No DNS exception is needed. A TCP exchange failure triggers a UDP attempt through the same proxy. Ordinary UDP traffic still requires `UDP ASSOCIATE`.
+
+The [opposite example](configs/server.egress.example.json) sends only selected destinations through a named proxy. It uses [Mieru-style](https://github.com/enfein/mieru/blob/main/docs/server-install.md#configuring-outbound-proxy) `egress.proxies`. For authentication add `"socks5Authentication":{"user":"login","password":"password"}` to the proxy. With multiple `proxyNames`, protoM consistently selects one proxy per host. Without `proxyNames`, `PROXY` uses `outbound_socks5`.
+
+Run `./protom-server -config server.json -test-config` and restart the service. `SIGHUP` reloads users only. The [VPS guide in Russian](docs/egress.ru.md) includes DNS and exit checks.
 
 ### Users: `users.json`
 
@@ -377,14 +441,16 @@ Each server sets its own `opening_shield` value. With `false`, client links incl
 |---|---|
 | `protom-server` | `-init` creates the configuration and keys. `-add-user`, `-remove-user` and `-list-users` manage user records. `-test-config` validates the config and keys without starting. `-link` prints connection links, `-user` selects a user, and `-name` labels the server in the link. `-admin-listen` and `-metrics-listen` override Admin API and Prometheus `/metrics` addresses. `-config` selects the configuration file, `-service` prints a systemd unit, and `-version` reports the version. `SIGUSR1` logs a runtime status snapshot. |
 | `protom-client` | `-config` selects the configuration file, `-test-config` validates the config without starting, `-check` tests the path to each server, and `-version` reports the version. `SIGUSR1` (on Unix) logs pool and balancer status. |
-| `protom-desktop` | Desktop client for Linux and Windows with encrypted profile storage (`import`, `validate`, `profiles`, `start`, `status`, `stop`, `probe`, `diagnose`, `sub`, `settings`, `update`, `helper`, `version`), URL subscriptions, split tunneling, Kill Switch, auto-updates, local IPC, and `local`, `system-proxy`, and `tun` modes. See [docs/clients.md](docs/clients.md). |
-| `protom-gui` | Native desktop GUI for Linux and Windows (Gio) with system tray, minimize-to-tray, autostart, auto-connect, URL subscriptions, split tunneling, Kill Switch, live TX/RX sparkline, filtered log viewer & redacted diagnostic bundle export, auto-updates, and EN/RU localization. Flags: `-state-dir`, `-memory-only`, `-minimized`, `-wintun-dll`, `-tun-name`, `-tun-cidr`, `-tun-dns`, `-ipv6`, `-version`. See [docs/clients.md](docs/clients.md). |
+| `protom-desktop` | Desktop client for Linux and Windows with lossless encrypted shared server library & profile storage (`import`, `validate`, `profiles`, `start`, `status`, `stop`, `probe`, `diagnose`, `sub`, `settings` including `--theme dark\|light` and `--mirror direct\|jsdelivr_fastly\|jsdelivr_cf`, `update`, `helper`, `version`), URL subscriptions, single canonical routing compiler (`routingcompile.BuildCoreRoutingConfig`), 1-click Throne-style presets (`Bypass Russia`, `Proxy AntiZapret`, `Proxy Russia Blocked`, `Bypass Iran`, `Bypass China`), IDN Punycode zones (`.ru`, `.рф`), GeoSite/GeoIP/AntiZapret rule sets (`.txt`/`.lst`/`.json`/`.srs` with CDN mirrors), Desktop per-app split tunneling (`SOCK_DIAG`/`/proc` & `IPHelper`), Kill Switch, auto-updates, local IPC, and `local`, `system-proxy`, and `tun` modes. See the [client guide](https://github.com/dracula-q/protoM-client/blob/main/docs/clients.md). |
+| `protom-gui` | Native frameless desktop GUI for Linux and Windows (Gio, Dark Obsidian `#0A0A0A` & Light "Лён" `#F8F5ED` themes) with single-window sidebar navigation, 4-panel dockable monitoring workspace (`1m`/`5m`/`15m` RX/TX & stream charts, statistics, live connections with per-flow UDP & process attribution, logs), shared Server Library & lossless Connection Profiles, multiline Import editor & native OS file dialogs, scrollable 100+ rule Routing Editor with 1-click presets (`Bypass Russia`, `Proxy AntiZapret`, `Proxy Russia Blocked`, `Bypass Iran`, `Bypass China`), IDN domain-zone chips (`.ru`, `.рф`), synchronized Rule Sets with mirror selector (`GitHub`/`jsDelivr`) & exact-parity Route Check, Desktop Per-App Split Tunneling (`Apps`), URL subscriptions, Kill Switch, articulated 2D skeletal mascot (Desktop 50 parts/47 bones, Android 58 parts/47 bones), system tray, verified auto-updates, and EN/RU localization. Flags: `-state-dir`, `-memory-only`, `-minimized`, `-wintun-dll`, `-tun-name`, `-tun-cidr`, `-tun-dns`, `-ipv6`, `-version`. See the [client guide](https://github.com/dracula-q/protoM-client/blob/main/docs/clients.md). |
 | `protom-relay` | `-listen` sets the TCP listener address, `-to` selects the TCP exit server, `-udp-listen` and `-udp-to` enable optional blind UDP forwarding, `-max-conns` limits concurrent TCP connections, `-max-conns-per-ip` optionally caps TCP connections per source IP, `-idle-timeout` sets the silent TCP timeout, `-metrics-listen` enables Prometheus `/metrics`, and `-version` reports the version. |
 
 ## Troubleshooting
 
 | Symptom | Cause or check |
 |---|---|
+| `unknown field "egress"` | Compare the systemd `ExecStart` path and the installed binary checksum with the server archive. |
+| Server check passes but sites fail in TUN | Check DNS over UDP and TCP separately. The built-in check stops at the server. With the example above, check `/cdn-cgi/trace` on both `chatgpt.com` (direct) and `www.cloudflare.com` (WARP). |
 | `no handshake reply` | Checks include the address and port, firewall, link settings and clock skew. Failed authentication produces no server reply. |
 | `Empty reply` | An early SOCKS5 acknowledgement can turn a destination refusal into a closed stream. The client log distinguishes connection refused from host unreachable. |
 | `pinned server unavailable` | The pinned exit is unavailable. A pin prevents fallback to another exit. |

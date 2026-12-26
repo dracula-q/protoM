@@ -2,9 +2,11 @@ package main
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,10 +16,10 @@ import (
 	"testing"
 	"time"
 
-	"protom/internal/config"
-	"protom/internal/handshake"
-	"protom/internal/mux"
-	"protom/internal/transport"
+	"github.com/dracula-q/protoM/internal/config"
+	"github.com/dracula-q/protoM/internal/handshake"
+	"github.com/dracula-q/protoM/internal/mux"
+	"github.com/dracula-q/protoM/internal/transport"
 )
 
 func TestLinkAddress(t *testing.T) {
@@ -124,7 +126,7 @@ func TestUnitText(t *testing.T) {
 	}
 	spaced := unitText("/home/alice/my protoM/protom-server", "/home/alice/my protoM/server.json", "alice")
 	for _, want := range []string{
-		`WorkingDirectory="/home/alice/my protoM"`,
+		"WorkingDirectory=/home/alice/my protoM\n",
 		`ExecStart="/home/alice/my protoM/protom-server" -config "/home/alice/my protoM/server.json"`,
 		`ReadWritePaths="/home/alice/my protoM"`,
 	} {
@@ -375,5 +377,163 @@ func TestInitRollsBackOnConfigFailure(t *testing.T) {
 	}
 	if err := initFiles(cfg); err != nil {
 		t.Fatalf("retry after fixing config: %v", err)
+	}
+}
+
+func reservePort(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	ln.Close()
+	return addr
+}
+
+func TestRealServerMetricsAdminAPIAndSub(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "protom-server")
+	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
+		t.Fatalf("build protom-server: %v\n%s", err, out)
+	}
+
+	srvAddr := reservePort(t)
+	metricsAddr := reservePort(t)
+	adminAddr := reservePort(t)
+
+	cfgPath := filepath.Join(dir, "server.json")
+	if err := initFiles(cfgPath); err != nil {
+		t.Fatal(err)
+	}
+
+	// Refuse non-loopback admin_listen without TLS in -test-config.
+	unsafeCfgPath := filepath.Join(dir, "unsafe.json")
+	unsafeJSON, _ := json.Marshal(map[string]any{
+		"listen":       srvAddr,
+		"epoch":        "unsafe-test",
+		"admin_listen": "0.0.0.0:9999",
+		"admin_token":  "tok",
+	})
+	os.WriteFile(unsafeCfgPath, unsafeJSON, 0o600)
+	if _, err := exec.Command(bin, "-config", unsafeCfgPath, "-test-config").CombinedOutput(); err == nil {
+		t.Fatal("-test-config accepted non-loopback admin_listen without TLS")
+	}
+
+	cfgJSON, _ := json.Marshal(map[string]any{
+		"listen":             srvAddr,
+		"epoch":              "metrics-admin-test",
+		"allow_private":      true,
+		"admin_token":        "test-admin-secret",
+		"sub_public_addr":    srvAddr,
+		"sub_title":          "Test Node",
+		"sub_interval_hours": 6,
+	})
+	if err := os.WriteFile(cfgPath, cfgJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var stderr bytes.Buffer
+	cmd := exec.Command(bin, "-config", cfgPath, "-metrics-listen", metricsAddr, "-admin-listen", adminAddr)
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = cmd.Process.Signal(syscall.SIGTERM)
+		_ = cmd.Wait()
+	}()
+
+	// Wait for /metrics to be ready.
+	var metricsBody string
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		resp, err := http.Get("http://" + metricsAddr + "/metrics")
+		if err == nil {
+			b, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				metricsBody = string(b)
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if metricsBody == "" {
+		t.Fatalf("metrics did not become ready:\n%s", stderr.String())
+	}
+	for _, want := range []string{
+		"protom_server_build_info",
+		"protom_server_uptime_seconds",
+		"protom_server_active_sessions",
+		"protom_server_active_streams",
+		`protom_server_handshakes_total{result="ok"}`,
+		`protom_server_bytes_total{direction="tx"}`,
+		`protom_server_udp_packets_total{direction="tx"}`,
+		`protom_server_user_active_sessions{user="default"}`,
+	} {
+		if !strings.Contains(metricsBody, want) {
+			t.Errorf("/metrics missing %q\nbody:\n%s", want, metricsBody)
+		}
+	}
+
+	// Admin API: create user live and verify /sub/{token} parses cleanly.
+	reqBody := strings.NewReader(`{"name":"apiuser","quota_bytes":1048576}`)
+	req, _ := http.NewRequest(http.MethodPost, "http://"+adminAddr+"/api/v1/users", reqBody)
+	req.Header.Set("Authorization", "Bearer test-admin-secret")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var created struct {
+		Name            string `json:"name"`
+		Link            string `json:"link"`
+		SubscriptionURL string `json:"subscription_url"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&created); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated || created.Name != "apiuser" || created.Link == "" {
+		t.Fatalf("create user failed: status=%d %+v", resp.StatusCode, created)
+	}
+
+	subResp, err := http.Get("http://" + adminAddr + created.SubscriptionURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	subBody, _ := io.ReadAll(subResp.Body)
+	subResp.Body.Close()
+	if subResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET %s = %d", created.SubscriptionURL, subResp.StatusCode)
+	}
+	if subResp.Header.Get("Profile-Title") != "Test Node" || subResp.Header.Get("Profile-Update-Interval") != "6" {
+		t.Fatal("unexpected subscription title or update interval")
+	}
+	if got := subResp.Header.Get("Subscription-Userinfo"); got != "upload=0; download=0; total=1048576; expire=0" {
+		t.Fatalf("unexpected subscription userinfo: %q", got)
+	}
+	rawSub, err := base64.StdEncoding.DecodeString(string(subBody))
+	if err != nil {
+		t.Fatalf("invalid subscription body encoding: %v", err)
+	}
+	line, ok := strings.CutSuffix(string(rawSub), "\n")
+	if !ok || strings.Contains(line, "\n") {
+		t.Fatal("expected a single newline-terminated subscription profile")
+	}
+	if _, err := config.ParseLink(line); err != nil {
+		t.Fatalf("invalid subscription profile: %v", err)
+	}
+
+	// Verify /metrics now exposes apiuser's quota.
+	mResp, err := http.Get("http://" + metricsAddr + "/metrics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mBytes, _ := io.ReadAll(mResp.Body)
+	mResp.Body.Close()
+	if !strings.Contains(string(mBytes), `protom_server_user_quota_bytes{user="apiuser"} 1048576`) {
+		t.Fatalf("apiuser quota missing from /metrics:\n%s", string(mBytes))
 	}
 }

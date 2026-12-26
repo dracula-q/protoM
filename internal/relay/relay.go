@@ -16,7 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"protom/internal/netx"
+	"github.com/dracula-q/protoM/internal/netx"
 )
 
 const (
@@ -75,6 +75,10 @@ type Relay struct {
 	udpMu       sync.Mutex
 	udpSessions map[netip.AddrPort]*udpSession
 	udpWG       sync.WaitGroup
+
+	// dialContext connects to the configured exit; tests may replace it before
+	// Serve starts.
+	dialContext func(ctx context.Context, network, addr string) (net.Conn, error)
 
 	connsOK           atomic.Int64
 	connsRejected     atomic.Int64
@@ -167,6 +171,8 @@ func New(cfg Config) (*Relay, error) {
 		order:       list.New(),
 		udpSessions: make(map[netip.AddrPort]*udpSession),
 	}
+	dialer := &net.Dialer{Timeout: cfg.DialTimeout}
+	r.dialContext = dialer.DialContext
 	if cfg.UDPListen != "" {
 		if cfg.UDPTo == "" {
 			ln.Close()
@@ -205,6 +211,14 @@ func (r *Relay) UDPAddr() net.Addr {
 }
 
 // Stats returns a snapshot of the relay's runtime metrics.
+//
+// Counters account for completed operations only: they are monotonic and are
+// published after the corresponding network call returns, so bytes or packets
+// that were never delivered are not counted. TCP byte counters add the exact
+// number of bytes written, including a partial write that reports an error.
+// Stats holds no lock across network I/O, so a slow or stuck peer can never
+// delay scrapes; fields are read independently and may reflect slightly
+// different instants.
 func (r *Relay) Stats() Stats {
 	r.mu.Lock()
 	activeConns := int64(len(r.sessions))
@@ -405,8 +419,7 @@ func (r *Relay) forward(s *tcpSession) {
 	defer r.untrack(s)
 	defer s.closeBoth()
 
-	dialer := net.Dialer{Timeout: r.cfg.DialTimeout}
-	u, err := dialer.DialContext(s.dialCtx, "tcp", r.cfg.To)
+	u, err := r.dialContext(s.dialCtx, "tcp", r.cfg.To)
 	if err != nil {
 		r.connsError.Add(1)
 		return
@@ -422,33 +435,46 @@ func (r *Relay) forward(s *tcpSession) {
 
 	var wg sync.WaitGroup
 	wg.Add(2)
-	pipe := func(dst, src net.Conn, counter *atomic.Int64) {
+	go func() {
 		defer wg.Done()
-		buf := make([]byte, 32<<10)
-		for {
-			n, rerr := src.Read(buf)
-			if n > 0 {
-				s.lastActive.Store(time.Now().UnixNano())
-				s.movedBytes.Add(int64(n))
-				if _, werr := dst.Write(buf[:n]); werr != nil {
-					break
-				}
-				counter.Add(int64(n))
+		pipeStream(s, u, s.client, &r.bytesClientToExit)
+	}()
+	go func() {
+		defer wg.Done()
+		pipeStream(s, s.client, u, &r.bytesExitToClient)
+	}()
+	wg.Wait()
+}
+
+// pipeStream copies src to dst and accounts for the exact number of bytes
+// accepted by dst after each Write returns, including a partial write that
+// reports an error. Accounting never holds a lock across network I/O and
+// publishes a completed write only after it returns.
+func pipeStream(s *tcpSession, dst, src net.Conn, counter *atomic.Int64) {
+	buf := make([]byte, 32<<10)
+	for {
+		n, rerr := src.Read(buf)
+		if n > 0 {
+			s.lastActive.Store(time.Now().UnixNano())
+			s.movedBytes.Add(int64(n))
+			nw, werr := dst.Write(buf[:n])
+			if nw > 0 {
+				counter.Add(int64(nw))
 			}
-			if rerr != nil {
+			if werr != nil {
 				break
 			}
 		}
-		// Half-close travels through, which the session's graceful close needs.
-		if cw, ok := dst.(interface{ CloseWrite() error }); ok {
-			cw.CloseWrite()
-		} else {
-			dst.Close()
+		if rerr != nil {
+			break
 		}
 	}
-	go pipe(u, s.client, &r.bytesClientToExit)
-	go pipe(s.client, u, &r.bytesExitToClient)
-	wg.Wait()
+	// Half-close travels through, which the session's graceful close needs.
+	if cw, ok := dst.(interface{ CloseWrite() error }); ok {
+		cw.CloseWrite()
+	} else {
+		dst.Close()
+	}
 }
 
 // ---- blind UDP forwarding ----
@@ -553,10 +579,16 @@ func (r *Relay) udpSessionFor(from *net.UDPAddr) *udpSession {
 				return
 			}
 			us.lastActive.Store(time.Now().UnixNano())
-			if _, err := r.udpConn.WriteToUDP(buf[:n], us.client); err != nil {
+			// Publish the packet counter only after a fully successful send,
+			// without holding a lock across WriteToUDP so a slow client cannot
+			// delay scrapes or other sessions.
+			nw, werr := r.udpConn.WriteToUDP(buf[:n], us.client)
+			if werr == nil && nw == n {
+				r.udpPacketsTX.Add(1)
+			}
+			if werr != nil {
 				return
 			}
-			r.udpPacketsTX.Add(1)
 		}
 	}()
 	return us

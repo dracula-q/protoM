@@ -2,6 +2,7 @@ package diag
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"fmt"
 	"net"
@@ -10,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"protom/internal/handshake"
-	"protom/internal/transport"
+	"github.com/dracula-q/protoM/internal/handshake"
+	"github.com/dracula-q/protoM/internal/transport"
 )
 
 func startServer(t *testing.T, udp bool) (*transport.Server, transport.ClientConfig) {
@@ -57,6 +58,71 @@ func TestHealthyPath(t *testing.T) {
 
 	if r.Throughput <= 0 {
 		t.Fatalf("no throughput: %+v", r)
+	}
+}
+
+func TestRunAcceptsNilWriter(t *testing.T) {
+	_, cfg := startServer(t, false)
+	var r Result
+	func() {
+		defer func() {
+			if p := recover(); p != nil {
+				t.Fatalf("Run with nil writer panicked: %v", p)
+			}
+		}()
+		r = Run(Target{Name: "nil-out", Cfg: cfg}, Options{
+			StepTimeout: 5 * time.Second,
+			Downloads:   []int{16 << 10},
+			Uploads:     []int{16 << 10},
+		}, nil)
+	}()
+	if !r.Connected || r.Cut || r.Throughput <= 0 {
+		t.Fatalf("unexpected result with nil writer: %+v", r)
+	}
+}
+
+func TestCancelDuringTransferIsNotReportedAsCut(t *testing.T) {
+	_, cfg := startServer(t, false)
+	var dials atomic.Int32
+	stalled := make(chan net.Conn, 1)
+	secondStarted := make(chan struct{})
+	cfg.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if dials.Add(1) == 1 {
+			return (&net.Dialer{}).DialContext(ctx, network, addr)
+		}
+		a, b := net.Pipe()
+		stalled <- b
+		close(secondStarted)
+		return a, nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		select {
+		case <-secondStarted:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	var out bytes.Buffer
+	r := RunContext(ctx, Target{Name: "cancel", Cfg: cfg}, Options{
+		StepTimeout: 5 * time.Second,
+		Downloads:   []int{16 << 10},
+		Uploads:     []int{},
+	}, &out)
+	if !r.Connected {
+		t.Fatalf("probe failed: %s", out.String())
+	}
+	if r.Cut || r.CutDownload != 0 || r.CutUpload != 0 {
+		t.Fatalf("cancelled transfer reported as cut: %+v\n%s", r, out.String())
+	}
+	if strings.Contains(out.String(), "CUT") || strings.Contains(out.String(), "download ") {
+		t.Fatalf("cancellation produced a cut line:\n%s", out.String())
+	}
+	select {
+	case b := <-stalled:
+		b.Close()
+	default:
 	}
 }
 

@@ -20,8 +20,9 @@ import (
 	"strings"
 	"unicode"
 
-	"protom/internal/handshake"
-	"protom/internal/netx"
+	"github.com/dracula-q/protoM/internal/egress"
+	"github.com/dracula-q/protoM/internal/handshake"
+	"github.com/dracula-q/protoM/internal/netx"
 )
 
 // Rotation overrides dialect-derived limits; zero means "derive".
@@ -41,9 +42,10 @@ type Server struct {
 	UsersFile        string   `json:"users_file"`
 	ReplayFile       string   `json:"replay_file"`
 	UDPListen        string   `json:"udp_listen"`
-	EpochDays        int      `json:"epoch_days"`     // change the dialect by itself; 0 = never
-	OpeningShield    *bool    `json:"opening_shield"` // default false
-	AllowPrivate     bool     `json:"allow_private"`  // let users reach private networks here
+	EpochDays        int      `json:"epoch_days"`                // change the dialect by itself; 0 = never
+	OpeningShield    *bool    `json:"opening_shield"`            // default false
+	AllowPrivate     bool     `json:"allow_private"`             // let users reach private networks here
+	OutboundSOCKS5   string   `json:"outbound_socks5,omitempty"` // optional upstream SOCKS5 proxy for TCP+UDP egress (host:port or socks5://[user:pass@]host:port)
 	MaxConns         int      `json:"max_conns"`
 	MaxPending       int      `json:"max_pending"`
 	DialTimeoutSec   int      `json:"dial_timeout_sec"`
@@ -60,6 +62,8 @@ type Server struct {
 	SubPublicAddr    string   `json:"sub_public_addr,omitempty"`
 	SubTitle         string   `json:"sub_title,omitempty"`
 	SubIntervalHours int      `json:"sub_interval_hours,omitempty"`
+
+	Egress *egress.Config `json:"egress,omitempty"`
 }
 
 // Balance selects how a client with several servers spreads its traffic.
@@ -307,6 +311,10 @@ func LoadServer(path string) (*Server, error) {
 		if _, _, _, err := netx.SplitPortRange(c.UDPListen); err != nil {
 			return nil, fmt.Errorf("config: udp_listen: %w", err)
 		}
+	}
+	c.OutboundSOCKS5 = strings.TrimSpace(c.OutboundSOCKS5)
+	if _, err := egress.Compile(c.Egress, c.OutboundSOCKS5); err != nil {
+		return nil, fmt.Errorf("config: %w", err)
 	}
 	if c.Epoch == "" {
 		return nil, errors.New("config: epoch is required (rotating it rotates the wire grammar)")

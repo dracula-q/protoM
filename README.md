@@ -1,22 +1,57 @@
 # protoM
 
+Этот репозиторий содержит спецификацию, сервер, relay и публичный Go SDK `github.com/dracula-q/protoM`. Приложения для Linux, Windows и Android выпускаются из отдельного репозитория [`dracula-q/protoM-client`](https://github.com/dracula-q/protoM-client) (ветка `main`). `scripts/build.sh` здесь собирает только сервер, relay и архив установки VPS.
+
 **Русский** · [English](README.en.md)
 
-protoM 1.0 — протокол туннелирования TCP и UDP с локальным входом SOCKS5. Приложение подключается к клиенту, а выходной сервер устанавливает соединение с адресатом. Между клиентом и сервером может работать промежуточный узел (`protom-relay`), который пересылает зашифрованный трафик.
+protoM 1.0 — собственный протокол туннелирования TCP и UDP с полиморфными диалектами провода и полной линейкой нативных клиентов для **Linux**, **Windows** и **Android**. Приложение подключается через локальный `SOCKS5`/`HTTP`, системный прокси или полноценный системный **TUN / Android VPN**; выходной сервер (`protom-server`) устанавливает соединение с адресатом, а опциональный слепой входной узел (`protom-relay`) пересылает зашифрованный трафик без доступа к ключам пользователей.
 
-[Устройство протокола](#устройство-протокола) · [Сервер и клиент](#сервер-и-клиент) · [Настройка сервера](#настройка-сервера) · [Настройка клиента](#настройка-клиента) · [Пользователи и ссылки](#пользователи-и-ссылки) · [Несколько серверов](#несколько-серверов) · [Диапазоны портов и входные узлы](#диапазоны-портов-и-входные-узлы) · [Конфигурация](#конфигурация) · [Команды](#команды) · [Диагностика](#диагностика) · [Лицензия](#лицензия)
+[Устройство протокола](#устройство-протокола) · [Клиенты и возможности](#клиенты-и-возможности) · [Сервер и клиент](#сервер-и-клиент) · [Настройка сервера](#настройка-сервера) · [Настройка клиента](#настройка-клиента) · [Пользователи и ссылки](#пользователи-и-ссылки) · [Несколько серверов](#несколько-серверов) · [Диапазоны портов и входные узлы](#диапазоны-портов-и-входные-узлы) · [Конфигурация](#конфигурация) · [Команды](#команды) · [Диагностика](#диагностика) · [Лицензия](#лицензия)
 
 ## Устройство протокола
 
-Секрет сервера и текущая эпоха определяют его диалект: формат кадров, размеры и интервалы передачи. У двух серверов с разными секретами диалекты независимы. Клиент получает параметры каждого сервера из его ссылки. Рукопожатие использует X25519, вывод ключей — HKDF, а шифрование — XChaCha20-Poly1305.
+- [Публичный Go SDK для сторонних клиентов](docs/client-sdk.md).
 
-Несколько потоков могут использовать одно TCP-соединение. При ротации новые потоки переходят на другое соединение, а уже открытые могут завершиться на прежнем. Датаграммы SOCKS5 передаются по UDP, если путь доступен, или внутри TCP. Щит начала соединения по умолчанию выключен.
+Секрет сервера и текущая эпоха детерминированно определяют его **диалект** — раскладку заголовков кадров, кодирование длин, распределения размеров паддинга и интервалы передачи. У двух серверов с разными секретами диалекты независимы, а на проводе нет постоянных magic-байтов. Клиент получает параметры каждого сервера из его ссылки `protom://`.
 
-Проверки передачи проводились на loopback. Результаты испытаний в сетях операторов и независимого криптографического аудита пока отсутствуют. [Спецификация](docs/protocol.md) · [Сравнение с Mieru](docs/benchmark-mieru.md)
+- **Криптография**: эфемерный обмен ключами **X25519** в кодировке **Elligator 2** (равномерный шум на проводе), аутентификация по индивидуальному `PSK` без передачи `UserID` в открытом виде, вывод ключей **HKDF-SHA256** с разделением доменов и шифрование **XChaCha20-Poly1305** со счётчиком кадра в AEAD AD.
+- **Устойчивость к активным пробам и повторам**: сервер молча читает любой неаутентифицированный ввод без порогов по байтам и закрывает соединение по случайному таймауту; защита от повторов использует окно ±10 минут и дисковый `replay.cache`, переживающий перезапуск.
+- **Мультиплексирование, ротация и UDP**: несколько потоков делят одно TCP-соединение с планировщиком записи (склейка/формирование против отпечатка вложенного TLS); при ротации по байтам/потокам/времени новые потоки переходят на свежее соединение, а уже открытые корректно завершаются на прежнем. Датаграммы UDP идут по прямому UDP-каналу (если путь доступен) либо прозрачно внутри TCP-туннеля. Щит начала соединения (`opening_shield`) по умолчанию выключен.
+
+Проверки передачи проводились на loopback (включая E2E и нагрузочные тесты под `-race`). Результаты испытаний в сетях операторов и независимого криптографического аудита пока отсутствуют.
+
+- Полная спецификация протокола и криптографии: [docs/protocol.md](docs/protocol.md)
+- Руководство по клиентам (Linux / Windows / Android): [clients.ru.md](https://github.com/dracula-q/protoM-client/blob/main/docs/clients.ru.md) · [clients.md](https://github.com/dracula-q/protoM-client/blob/main/docs/clients.md)
+- Дизайн-система и токены (Dark «Obsidian» / Light «Лён»): [design-system.md](https://github.com/dracula-q/protoM-client/blob/main/docs/design-system.md) · [design-tokens.json](https://github.com/dracula-q/protoM-client/blob/main/docs/design-tokens.json)
+- Сравнение архитектуры с Throne: [throne-comparison.md](https://github.com/dracula-q/protoM-client/blob/main/docs/throne-comparison.md)
+- Отчёт приёмки и верификации: [redesign-acceptance-report.md](https://github.com/dracula-q/protoM-client/blob/main/docs/redesign-acceptance-report.md)
+- Конвейер скелета и атласа маскота: [mascot-rig.md](https://github.com/dracula-q/protoM-client/blob/main/docs/mascot-rig.md)
+- Сравнение с Mieru: [docs/benchmark-mieru.md](docs/benchmark-mieru.md) · Исторический аудит: [docs/audit.ru.md](docs/audit.ru.md)
+
+## Репозитории, зависимости и релизы
+
+- `dracula-q/protoM` (ветка `master`): протокол, сервер, relay и публичный Go SDK. Push в `master` запускает `.github/workflows/release.yml`: `go vet`/`go test`, сборка сервера, relay и `protom-vps.tar.gz`, проверка `SHA256SUMS`, черновик → загрузка → сверка → публикация релиза `v0.1.4` или следующего `v0.1.<patch>`. Старые теги/релизы не переставляются и не удаляются; подробнее — [docs/releases.ru.md](docs/releases.ru.md).
+- `dracula-q/protoM-client` (ветка `main`): приложения Linux/Windows/Android. Его `go.mod` закрепляет версию SDK `github.com/dracula-q/protoM` без `replace`; при сборке Go получает модуль по тегу релиза и проверяет `go.sum`, а при работе клиент подключается к запущенному серверу по сети — общие файлы или `internal/` между ними не нужны. Для локальной разработки используется внешний `go.work` или локальный file proxy (см. README и руководство клиентов).
+- Workflow `.github/workflows/release.yml` клиентского репозитория на push в `main` собирает CLI/desktop/AAR и неподписанный release APK, затем в отдельном job подписывает APK секретами `ANDROID_KEYSTORE_BASE64`/`ANDROID_KEYSTORE_PASSWORD`, формирует единый `SHA256SUMS` и публикует черновик только после сверки. Подробнее — [docs/releases.ru.md](https://github.com/dracula-q/protoM-client/blob/main/docs/releases.ru.md).
+- Проверка обновлений в клиенте по умолчанию обращается к релизам `dracula-q/protoM-client` через GitHub API без встроенного токена; для приватного репозитория анонимная проверка ограничена. Пользователь может задать свой `update_repo`/`update_endpoint` в настройках (значение сохраняется), а вручную архивы скачиваются через `gh release download` под своей учётной записью.
+
+## Клиенты и возможности
+
+Все клиенты из `protoM-client` используют единое встроенное Go-ядро (`core/`, `internal/tunnel/`, `internal/profiles/`) без сторонних прокси-движков (`sing-box`/`Xray` не требуются):
+
+| Клиент | Платформы | Возможности |
+|---|---|---|
+| **`protom-gui`** | Linux, Windows | Графический клиент на Gio с **тёмной («Obsidian»)** и **светлой («Лён»)** темами, 4-панельным мониторингом (Графики `1m`/`5m`/`15m`, Статистика, живые Соединения с процессом, Логи), библиотекой серверов, lossless-профилями с независимыми слоями маршрутов, редактором 100+ правил, источниками Throne и двухуровневым обновлением, поприложенческим split-tunneling, нативным диалогом «Сохранить как…» для отчётов, подписками, Kill Switch, треем и скелетным 2D-маскотом (плавная физика лент, слежение глазами, IK-опора на панелях). |
+| **`protom-desktop`** | Linux, Windows | Статический CLI/демон (`CGO_ENABLED=0`) с шифрованным хранилищем (`XChaCha20-Poly1305` + OS keystore или `--memory-only`), режимами `local` / `system-proxy` / `tun`, управлением по IPC и минимальным привилегированным **TUN helper** (`protom-desktop helper`). |
+| **Android-приложение** | Android 8.0+ (API 26+) | Нативный Kotlin + Jetpack Compose + `gomobile` (`VpnService`, 16 КБ ELF) с тёмной и светлой темами, независимыми слоями маршрутов и пресетами Throne, наборами правил + зеркалами, выбором приложений ОС с иконками, системным экспортом отчётов (`CreateDocument`), скелетным 2D-маскотом на Compose Canvas, Quick Settings Tile, Always-on VPN и автозапуском. |
+| **`protom-client`** | Linux, Windows, Android CLI (Termux) | Минимальный статический консольный `SOCKS5`/`HTTP`-клиент для серверов, роутеров и скриптов. |
+
+- **Умная маршрутизация, слои и источники Throne**: единый компилятор правил для UI-проверки маршрута (разделяющей черновик и активную политику) и боевого туннеля с живой атомарной перезагрузкой политики (`Saved` / `Pending apply` / `Active`), независимые слои маршрутов без изменения других профилей и личных правил, разведённые источники (**Обход РФ** с 4 зависимостями GeoIP/GeoSite, **Антизапрет (`antizapret.srs`)**, **Re:filter**, **Заблокированные РФ**, **Обход Ирана**, **Обход Китая**, **Заблокированные КНР**), поиск по каталогу GeoSite/GeoIP, быстрые доменные зоны `.ru`, `.рф` (IDN Punycode), `.ir`, `.cn`, `.by`, `.kz`, двухуровневое обновление индекса Throne и содержимого наборов через зеркала (`GitHub` / `jsDelivr Fastly` / `jsDelivr CF`) и декодирование `.txt`, `.lst`, sing-box `.json` и бинарного `.srs` v1..v4.
+- **Разделение по приложениям на всех платформах**: нативный `VpnService` на Android, Netlink `SOCK_DIAG` + `/proc` + `.desktop` на Linux и `iphlpapi.dll` (`GetExtendedTcpTable`/`GetExtendedUdpTable`) на Windows (`CGO_ENABLED=0`, без драйверов ядра). Подробнее — в [руководстве по клиентам](https://github.com/dracula-q/protoM-client/blob/main/docs/clients.ru.md).
 
 ## Сервер и клиент
 
-Сервер и relay доступны для Linux (amd64 и arm64). Клиент также доступен для Windows (amd64 и arm64) и Android (arm64, Termux). Для установки сервера на VPS достаточно `protom-vps.tar.gz` и Python 3.8 или новее. Комплект содержит установщик, обе серверные сборки и их контрольные суммы.
+Сервер и relay доступны для Linux (amd64 и arm64). Клиенты доступны для Linux и Windows (`protom-gui` — безрамочный графический интерфейс Gio, `protom-desktop` — демон/CLI и TUN helper, `protom-client` — консольный SOCKS5/HTTP-прокси), а также для Android (`android/` — нативный VPN-клиент на Jetpack Compose + `gomobile`, и `protom-client` в Termux). Подробное руководство по графическим и мобильным клиентам — в [clients.ru.md](https://github.com/dracula-q/protoM-client/blob/main/docs/clients.ru.md) ([design-system.md](https://github.com/dracula-q/protoM-client/blob/main/docs/design-system.md) · [throne-comparison.md](https://github.com/dracula-q/protoM-client/blob/main/docs/throne-comparison.md) · [redesign-acceptance-report.md](https://github.com/dracula-q/protoM-client/blob/main/docs/redesign-acceptance-report.md)); установка GUI описана в [icons.ru.md](https://github.com/dracula-q/protoM-client/blob/main/docs/icons.ru.md) и README клиентов. Для установки сервера на VPS достаточно `protom-vps.tar.gz` и Python 3.8 или новее. Комплект содержит установщик, обе серверные сборки и их контрольные суммы.
 
 ```sh
 tar -xzf protom-vps.tar.gz
@@ -39,11 +74,11 @@ cd ~/protoM && ./protom-server -config server.json
 
 ## Настройка сервера
 
-Для свежей установки подходит комплект выше. Для приватного релиза GitHub CLI использует учётную запись с доступом на чтение репозитория. Тег в примере соответствует версии 1.0 и должен совпадать с опубликованным тегом.
+Для свежей установки подходит комплект выше. Для приватного репозитория GitHub CLI использует вашу учётную запись с доступом на чтение. Workflow публикует релизы `v0.1.4`, затем `v0.1.<patch>`; без указания тега `gh release download` берёт последний опубликованный релиз. Тег можно посмотреть через `gh release list --repo dracula-q/protoM`.
 
 ```sh
 gh auth login --hostname github.com --web
-gh release download v1.0 --repo dracula-q/protoM --pattern protom-vps.tar.gz
+gh release download --repo dracula-q/protoM --pattern protom-vps.tar.gz
 tar -xzf protom-vps.tar.gz
 python3 protom-vps/install.py
 ```
@@ -65,7 +100,7 @@ cd ~/protoM
 
 Адрес `203.0.113.10` в примерах обозначает публичный адрес VPS. Команда `-init` создаёт `server.json`, `dialect.secret` и `users.json`. Первый пользователь получает имя `default`. Созданный конфиг слушает TCP 443 и UDP 8443, а эпоха меняется раз в 30 дней. Это значения стартового файла; при отсутствии необязательных полей действуют умолчания из справочника ниже. Повторный `-init` защищает существующие ключи от перезаписи.
 
-Вместо готового архива возможна сборка из корня репозитория с Go 1.26 или новее. В примере результат — самостоятельный сервер для Linux amd64. Для VPS на ARM64 значение `GOARCH` равно `arm64`.
+Вместо готового архива возможна сборка из корня репозитория с Go 1.27.4 или новее. В примере результат — самостоятельный сервер для Linux amd64. Для VPS на ARM64 значение `GOARCH` равно `arm64`.
 
 ```sh
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o protom-server ./cmd/protom-server
@@ -235,7 +270,7 @@ sudo systemctl enable --now protom-relay
 
 ## Конфигурация
 
-Относительные пути к файлам сервера отсчитываются от каталога `server.json`. [Пример сервера](configs/server.example.json) · [Пример клиента](configs/client.example.json)
+Относительные пути к файлам сервера отсчитываются от каталога `server.json`. [Пример сервера](configs/server.example.json) · [Пример клиента](https://github.com/dracula-q/protoM-client/blob/main/configs/client.example.json)
 
 Объект `balance` задаёт правила выбора сервера.
 
@@ -261,6 +296,8 @@ sudo systemctl enable --now protom-relay
 | `epoch_days` | `0` | Период автоматической смены эпохи в днях. Ноль оставляет фиксированную эпоху. |
 | `opening_shield` | `false` | Включает щит начала соединения. Клиент получает режим в ссылке. |
 | `allow_private` | `false` | Разрешает выход к loopback и частным адресам со стороны сервера. |
+| `outbound_socks5` | выключен | SOCKS5 на стороне VPS. Принимает `host:port` или `socks5://[user:pass@]host:port`. Без правил действует на весь трафик. |
+| `egress` | выключен | Правила выхода для TCP и UDP по доменам, IP и CIDR. [Настройка и проверка WARP](docs/egress.ru.md). |
 | `secret_file` | `dialect.secret` | Файл 32-байтового секрета диалекта. |
 | `users_file` | `users.json` | Список пользователей и их ключей. |
 | `replay_file` | `replay.cache` | Постоянный кэш защиты от повторов рукопожатия. |
@@ -278,8 +315,33 @@ sudo systemctl enable --now protom-relay
 | `admin_tls_client_ca` | выключен | Путь к CA-сертификату клиентов для обязательной mTLS-проверки Admin API. |
 | `sub_listen` | выключен | Отдельный адрес провайдера подписок с обязательным TLS вне loopback (`GET /sub/{token}` с заголовками `Profile-Title`, `Profile-Update-Interval`, `Subscription-Userinfo`). |
 | `sub_public_addr` | выключен | Публичный `host[:port]` сервера, подставляемый в ссылки `protom://` от Admin API и `/sub/{token}`. |
-| `sub_title` | имя сервера | Отображаемое имя подписки в заголовке `Profile-Title`. |
+| `sub_title` | имя хоста из `sub_public_addr` | Отображаемое имя подписки в заголовке `Profile-Title`. |
 | `sub_interval_hours` | `24` | Рекомендуемый период автообновления подписки в часах (`Profile-Update-Interval`). |
+
+#### WARP по умолчанию и прямые исключения
+
+Добавьте эти поля в корень существующего `server.json`. В примере MicroWARP слушает порт `1081` на VPS. К перечисленным доменам и их поддоменам сервер подключается со своего IP. Остальной трафик, который пришёл на этот сервер, идёт через WARP.
+
+```json
+{
+  "outbound_socks5": "127.0.0.1:1081",
+  "egress": {
+    "rules": [
+      {
+        "domainNames": ["chatgpt.com", "openai.com", "oaistatic.com", "oaiusercontent.com"],
+        "action": "DIRECT"
+      },
+      { "ipRanges": ["*"], "domainNames": ["*"], "action": "PROXY" }
+    ]
+  }
+}
+```
+
+**Срабатывает первое совпадение.** Добавляйте исключения перед общим правилом. Обе звёздочки нужны, чтобы охватить и домены, и IP. Без совпадения сервер выбирает `DIRECT`. Если список правил пуст или отсутствует, весь трафик идёт через `outbound_socks5`, когда он задан. Иначе сервер подключается напрямую. `REJECT` отклоняет TCP и отбрасывает UDP. Ошибка прокси не переводит соединение на прямой выход. Политика `allow_private` сохраняется.
+
+**TUN и DNS.** Для IP-назначений сервер может определить имя по TLS SNI, HTTP Host или однозначному ответу DNS того же пользователя. Если имени нет, действуют IP-правила. Стандартные запросы на UDP-порт 53 с маршрутом `PROXY` сервер передаёт тому же резолверу по TCP через SOCKS5. Отдельное исключение для DNS не требуется. При ошибке обмена по TCP сервер пробует UDP через тот же прокси. Для остального UDP-трафика через прокси по-прежнему нужен `UDP ASSOCIATE`.
+
+Проверьте конфиг командой `./protom-server -config server.json -test-config` и перезапустите службу. `SIGHUP` обновляет только пользователей. [Инструкция для VPS](docs/egress.ru.md) описывает порты, именованные прокси и проверку обоих выходов. [Обратный пример](configs/server.egress.example.json) отправляет через именованный прокси только выбранные цели.
 
 ### Пользователи: `users.json`
 
@@ -377,14 +439,16 @@ curl http://127.0.0.1:9100/metrics
 |---|---|
 | `protom-server` | `-init` создаёт конфигурацию и ключи. `-add-user`, `-remove-user` и `-list-users` управляют списком пользователей. `-test-config` проверяет конфиг и ключи без запуска. `-link` выводит ссылки, `-user` выбирает пользователя, `-name` именует сервер в ссылке. `-admin-listen` и `-metrics-listen` переопределяют адреса Admin API и Prometheus `/metrics`. `-config` задаёт путь к конфигу, `-service` выводит unit systemd, `-version` показывает версию. Сигнал `SIGUSR1` печатает текущий статус в журнал. |
 | `protom-client` | `-config` задаёт конфиг, `-test-config` проверяет конфиг без запуска, `-check` проверяет путь до каждого сервера, `-version` показывает версию. Сигнал `SIGUSR1` (на Unix) печатает состояние пула и балансировщика в журнал. |
-| `protom-desktop` | Клиент для Linux и Windows с шифрованным хранением профилей (`import`, `validate`, `profiles`, `start`, `status`, `stop`, `probe`, `diagnose`, `sub`, `settings`, `update`, `helper`, `version`), подписками по URL, раздельным туннелированием, Kill Switch, автообновлениями, локальным IPC и режимами `local`, `system-proxy` и `tun`. Полная инструкция — в [docs/clients.ru.md](docs/clients.ru.md) ([EN](docs/clients.md)). |
-| `protom-gui` | Нативный графический клиент для Linux и Windows (Gio) с системным треем, сворачиванием в трей, автозапуском, автоподключением, подписками, раздельным туннелированием, Kill Switch, живым графиком скорости, журналом с экспортом бандла, автообновлением и локализацией RU/EN. Флаги: `-state-dir`, `-memory-only`, `-minimized`, `-wintun-dll`, `-tun-name`, `-tun-cidr`, `-tun-dns`, `-ipv6`, `-version`. Полная инструкция — в [docs/clients.ru.md](docs/clients.ru.md) ([EN](docs/clients.md)). |
+| `protom-desktop` | Клиент для Linux и Windows с шифрованным хранением общей библиотеки серверов и профилей без потерь (`import`, `validate`, `profiles`, `start`, `status`, `stop`, `probe`, `diagnose`, `sub`, `settings` включая `--theme dark\|light` и `--mirror direct\|jsdelivr_fastly\|jsdelivr_cf`, `update`, `helper`, `version`), подписками по URL, единым компилятором маршрутизации (`routingcompile.BuildCoreRoutingConfig`), 1-клик пресетами в стиле Throne (`Обход РФ`, `Антизапрет`, `Заблокированные РФ`, `Обход Ирана`, `Обход Китая`), IDN-зонами (`.ru`, `.рф`), наборами правил GeoSite/GeoIP/AntiZapret (`.txt`/`.lst`/`.json`/`.srs` с зеркалами), раздельным туннелированием приложений на ПК (`SOCK_DIAG`/`/proc` и `IPHelper`), Kill Switch, автообновлениями, локальным IPC и режимами `local`, `system-proxy` и `tun`. Полная инструкция — в [clients.ru.md](https://github.com/dracula-q/protoM-client/blob/main/docs/clients.ru.md) · [clients.md](https://github.com/dracula-q/protoM-client/blob/main/docs/clients.md). |
+| `protom-gui` | Нативный безрамочный графический клиент для Linux и Windows (Gio, тёмная тема «Obsidian» `#0A0A0A` и светлая тема «Лён» `#F8F5ED`) с боковой навигацией в едином окне, 4-панельной стыкуемой рабочей областью (графики RX/TX `1m`/`5m`/`15m` и потоки, статистика, живые соединения с точной попоточной атрибуцией UDP и определением приложения, журнал), общей библиотекой серверов и профилями без потерь, многострочным редактором импорта и системным выбором файла, прокручиваемым редактором 100+ правил с 1-клик пресетами (`Обход РФ`, `Антизапрет`, `Заблокированные РФ`, `Обход Ирана`, `Обход Китая`), IDN-зонами (`.ru`, `.рф`), наборами правил с зеркалами (`GitHub`/`jsDelivr`) и синхронной проверкой маршрута, раздельным туннелированием приложений на ПК (`Приложения`), подписками, Kill Switch, скелетным 2D-маскотом (Desktop 50 частей/47 костей, Android 58 частей/47 костей), системным треем, автообновлением и локализацией RU/EN. Флаги: `-state-dir`, `-memory-only`, `-minimized`, `-wintun-dll`, `-tun-name`, `-tun-cidr`, `-tun-dns`, `-ipv6`, `-version`. Полная инструкция — в [clients.ru.md](https://github.com/dracula-q/protoM-client/blob/main/docs/clients.ru.md) · [clients.md](https://github.com/dracula-q/protoM-client/blob/main/docs/clients.md). |
 | `protom-relay` | `-listen` задаёт входной адрес TCP, `-to` — выходной сервер TCP, `-udp-listen` и `-udp-to` — необязательную слепую пересылку UDP, `-max-conns` — лимит TCP-соединений, `-max-conns-per-ip` — необязательный лимит TCP-соединений с одного IP, `-idle-timeout` — тайм-аут молчащих TCP-соединений, `-metrics-listen` — адрес Prometheus `/metrics`, `-version` показывает версию. |
 
 ## Диагностика
 
 | Симптом | Причина или проверка |
 |---|---|
+| `unknown field "egress"` | Сверьте путь `ExecStart` и хеш установленного бинарника с архивом. [Проверка обновления](docs/egress.ru.md#обновление-на-vps). |
+| Проверка сервера проходит, сайты в TUN не открываются | Проверьте DNS по UDP и TCP, затем оба выхода. Встроенный тест не проверяет доступность WARP. [Команды](docs/egress.ru.md#проверка-после-обновления). |
 | `no handshake reply` | Проверяются адрес и порт, файрвол, актуальность ссылки и расхождение часов. Сервер молчит при неуспешной аутентификации. |
 | `Empty reply` | При раннем подтверждении SOCKS5 отказ цели проявляется закрытием потока. Журнал клиента различает connection refused и host unreachable. |
 | `pinned server unavailable` | Закреплённый выход недоступен. Правило pin запрещает переход на запасной сервер. |

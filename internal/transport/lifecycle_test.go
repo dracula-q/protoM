@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"protom/internal/handshake"
-	"protom/internal/mux"
+	"github.com/dracula-q/protoM/internal/handshake"
+	"github.com/dracula-q/protoM/internal/mux"
 )
 
 // flakyListener fails Accept a few times, as a machine out of file descriptors does.
@@ -163,4 +163,15 @@ func TestServerPortRange(t *testing.T) {
 		t.Fatalf("connections use %d of 5 ports: %v", len(seen), seen)
 	}
 	dialEcho(t, cli, echo)
+}
+
+func TestNewServerRejectsDuplicateUserIDs(t *testing.T) {
+	u := testUser(t)
+	if _, err := NewServer(ServerConfig{
+		Users:         []handshake.User{u, u},
+		DialectSecret: [32]byte{1},
+		Epoch:         "duplicate",
+	}); err == nil {
+		t.Fatal("NewServer accepted duplicate user ids")
+	}
 }

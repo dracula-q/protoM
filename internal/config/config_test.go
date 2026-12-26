@@ -233,3 +233,126 @@ func TestClientAuthAndListenConflicts(t *testing.T) {
 		}
 	}
 }
+
+func TestServerAdminMetricsSubConfig(t *testing.T) {
+	dir := t.TempDir()
+	tokPath := filepath.Join(dir, "admin.token")
+	if err := os.WriteFile(tokPath, []byte("secret-token-123\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(dir, "server.json")
+	raw := `{
+		"listen": "0.0.0.0:443",
+		"epoch": "2026-12",
+		"metrics_listen": "127.0.0.1:9100",
+		"admin_listen": "127.0.0.1:9200",
+		"admin_token_file": "admin.token",
+		"admin_tls_cert": "cert.pem",
+		"admin_tls_key": "key.pem",
+		"admin_tls_client_ca": "ca.pem",
+		"sub_listen": "127.0.0.1:9300",
+		"sub_public_addr": "vpn.example.com",
+		"sub_title": "My Server",
+		"sub_interval_hours": 12
+	}`
+	if err := os.WriteFile(cfgPath, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := LoadServer(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadServer failed: %v", err)
+	}
+	if c.AdminTokenFile != tokPath {
+		t.Fatalf("AdminTokenFile = %q, want %q", c.AdminTokenFile, tokPath)
+	}
+	if c.AdminTLSCert != filepath.Join(dir, "cert.pem") || c.AdminTLSKey != filepath.Join(dir, "key.pem") || c.AdminTLSClientCA != filepath.Join(dir, "ca.pem") {
+		t.Fatalf("relative TLS paths not resolved: %+v", c)
+	}
+	tok, err := LoadAdminToken(c)
+	if err != nil || tok != "secret-token-123" {
+		t.Fatalf("LoadAdminToken = %q, %v", tok, err)
+	}
+
+	// Reject invalid combinations.
+	badConfigs := []string{
+		`{"listen":":443","epoch":"e","metrics_listen":"bad"}`,
+		`{"listen":":443","epoch":"e","admin_listen":"bad"}`,
+		`{"listen":":443","epoch":"e","sub_listen":"bad"}`,
+		`{"listen":":443","epoch":"e","metrics_listen":"127.0.0.1:9100","admin_listen":"127.0.0.1:9100"}`,
+		`{"listen":":443","epoch":"e","admin_listen":"127.0.0.1:9100","sub_listen":"127.0.0.1:9100"}`,
+		`{"listen":":443","epoch":"e","metrics_listen":"127.0.0.1:9100","sub_listen":"127.0.0.1:9100"}`,
+		`{"listen":":443","epoch":"e","admin_token":"a","admin_token_file":"b"}`,
+		`{"listen":":443","epoch":"e","admin_tls_cert":"cert.pem"}`,
+		`{"listen":":443","epoch":"e","admin_tls_key":"key.pem"}`,
+		`{"listen":":443","epoch":"e","admin_tls_client_ca":"ca.pem"}`,
+		`{"listen":":443","epoch":"e","sub_interval_hours":-1}`,
+		`{"listen":":443","epoch":"e","sub_interval_hours":99999}`,
+		`{"listen":"127.0.0.1:0","epoch":"e","sub_public_addr":"vpn.example.com"}`,
+	}
+	for _, body := range badConfigs {
+		if _, err := LoadServer(write(t, "s.json", body)); err == nil {
+			t.Errorf("LoadServer accepted invalid config: %s", body)
+		}
+	}
+}
+
+func TestExtendedUsersBackwardCompatAndSave(t *testing.T) {
+	// Legacy users.json without metadata must still load as enabled, unlimited, never expiring.
+	legacyJSON := `[{"name":"legacy","id":"0011223344556677","psk":"` + okHex + `"}]`
+	users, err := LoadNamedUsers(write(t, "users.json", legacyJSON))
+	if err != nil {
+		t.Fatalf("LoadNamedUsers legacy: %v", err)
+	}
+	if len(users) != 1 || !users[0].IsEnabled() || users[0].QuotaBytes != 0 || users[0].ExpireUnix != 0 || users[0].SubToken != "" {
+		t.Fatalf("unexpected legacy user: %+v", users[0])
+	}
+
+	// Extended users.json round-trip via SaveNamedUsers.
+	tok, err := GenerateSubToken()
+	if err != nil || len(tok) != 48 {
+		t.Fatalf("GenerateSubToken = %q, %v", tok, err)
+	}
+	path := filepath.Join(t.TempDir(), "users.json")
+	extended := []NamedUser{
+		users[0],
+		{
+			Name:          "alice",
+			Keys:          users[0].Keys,
+			Disabled:      true,
+			QuotaBytes:    1024 * 1024,
+			ExpireUnix:    1893456000,
+			SubToken:      tok,
+			UploadBytes:   123,
+			DownloadBytes: 456,
+		},
+	}
+	extended[1].Keys.ID[0] = 0x99
+	if err := SaveNamedUsers(path, extended); err != nil {
+		t.Fatalf("SaveNamedUsers: %v", err)
+	}
+	reloaded, err := LoadNamedUsers(path)
+	if err != nil {
+		t.Fatalf("LoadNamedUsers reloaded: %v", err)
+	}
+	if len(reloaded) != 2 || reloaded[0] != extended[0] || reloaded[1] != extended[1] {
+		t.Fatalf("round-trip mismatch:\ngot:  %+v\nwant: %+v", reloaded, extended)
+	}
+	if reloaded[1].IsEnabled() {
+		t.Fatal("disabled user loaded as enabled")
+	}
+
+	// Validation errors for extended fields.
+	badUsers := []string{
+		`[{"id":"0011223344556677","psk":"` + okHex + `","quota_bytes":-1}]`,
+		`[{"id":"0011223344556677","psk":"` + okHex + `","expire_unix":-1}]`,
+		`[{"id":"0011223344556677","psk":"` + okHex + `","upload_bytes":-1}]`,
+		`[{"id":"0011223344556677","psk":"` + okHex + `","download_bytes":-1}]`,
+		`[{"id":"0011223344556677","psk":"` + okHex + `","sub_token":"bad/token"}]`,
+		`[{"id":"0011223344556677","psk":"` + okHex + `","sub_token":"dup"},{"id":"0011223344556678","psk":"` + okHex + `","sub_token":"dup"}]`,
+	}
+	for _, body := range badUsers {
+		if _, err := LoadNamedUsers(write(t, "u.json", body)); err == nil {
+			t.Errorf("LoadNamedUsers accepted invalid users: %s", body)
+		}
+	}
+}

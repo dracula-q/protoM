@@ -6,10 +6,10 @@ import (
 	"testing"
 	"time"
 
-	"protom/internal/dialect"
-	"protom/internal/exitpolicy"
-	"protom/internal/handshake"
-	"protom/internal/mux"
+	"github.com/dracula-q/protoM/internal/dialect"
+	"github.com/dracula-q/protoM/internal/exitpolicy"
+	"github.com/dracula-q/protoM/internal/handshake"
+	"github.com/dracula-q/protoM/internal/mux"
 )
 
 // Regression: randDuration must span the full [lo, hi] interval without uint32
@@ -57,7 +57,7 @@ func TestOversizedPayloadRejected(t *testing.T) {
 // dropped and must not refresh activity.
 func TestExitDropsInboundFromBlockedPolicyIP(t *testing.T) {
 	var delivered atomic.Int64
-	e, err := newExit(exitpolicy.New(false), defaultResolver, func(mux.Addr, []byte) {
+	e, err := newExit(exitpolicy.New(false), defaultResolver, nil, func(mux.Addr, []byte) {
 		delivered.Add(1)
 	})
 	if err != nil {
@@ -150,7 +150,7 @@ func TestExitUnsolicitedInboundDoesNotRefreshIdle(t *testing.T) {
 // exit activity so one-way streaming downloads stay alive.
 func TestExitKnownPeerReplyRefreshesActivity(t *testing.T) {
 	got := make(chan []byte, 4)
-	e, err := newExit(allowAll, defaultResolver, func(_ mux.Addr, p []byte) {
+	e, err := newExit(allowAll, defaultResolver, nil, func(_ mux.Addr, p []byte) {
 		got <- append([]byte(nil), p...)
 	})
 	if err != nil {

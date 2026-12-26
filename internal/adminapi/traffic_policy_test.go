@@ -4,8 +4,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"protom/internal/config"
-	"protom/internal/transport"
+	"github.com/dracula-q/protoM/internal/config"
+	"github.com/dracula-q/protoM/internal/transport"
 )
 
 func TestTrafficCheckpointWithoutListeners(t *testing.T) {

@@ -23,10 +23,10 @@ import (
 
 	"golang.org/x/crypto/chacha20"
 
-	"protom/internal/aead"
-	"protom/internal/dialect"
-	"protom/internal/handshake"
-	"protom/internal/mux"
+	"github.com/dracula-q/protoM/internal/aead"
+	"github.com/dracula-q/protoM/internal/dialect"
+	"github.com/dracula-q/protoM/internal/handshake"
+	"github.com/dracula-q/protoM/internal/mux"
 )
 
 const (
@@ -279,6 +279,25 @@ func (t *table) open(pkt []byte, maxPrefix int) (r *receiver, typ byte, payload 
 
 // ---- datagram payload: address, then application bytes ----
 
+// validDomainHost rejects malformed domain destinations (empty, whitespace,
+// control bytes or dot-only labels).
+func validDomainHost(host string) bool {
+	if host == "" || len(host) > 255 {
+		return false
+	}
+	nonDot := false
+	for i := 0; i < len(host); i++ {
+		c := host[i]
+		if c <= 0x20 || c == 0x7f {
+			return false
+		}
+		if c != '.' {
+			nonDot = true
+		}
+	}
+	return nonDot
+}
+
 // appendAddr encodes an address as atyp, host, port.
 func appendAddr(b []byte, a mux.Addr) ([]byte, error) {
 	switch a.ATYP {
@@ -289,7 +308,7 @@ func appendAddr(b []byte, a mux.Addr) ([]byte, error) {
 		}
 		b = append(append(b, 1), ip...)
 	case 3:
-		if len(a.Host) == 0 || len(a.Host) > 255 {
+		if !validDomainHost(a.Host) {
 			return nil, mux.ErrBadAddr
 		}
 		b = append(append(b, 3, byte(len(a.Host))), a.Host...)
@@ -325,6 +344,9 @@ func splitAddr(b []byte) (mux.Addr, []byte, error) {
 			return a, nil, ErrBadPacket
 		}
 		a.Host = string(b[1 : 1+int(b[0])])
+		if !validDomainHost(a.Host) {
+			return a, nil, ErrBadPacket
+		}
 		b = b[1+int(b[0]):]
 	case 4:
 		if len(b) < net.IPv6len {

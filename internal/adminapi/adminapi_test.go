@@ -9,9 +9,11 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"io"
 	"math/big"
 	"net"
@@ -23,11 +25,10 @@ import (
 	"testing"
 	"time"
 
-	"protom/internal/config"
-	"protom/internal/handshake"
-	"protom/internal/mux"
-	"protom/internal/subscriptions"
-	"protom/internal/transport"
+	"github.com/dracula-q/protoM/internal/config"
+	"github.com/dracula-q/protoM/internal/handshake"
+	"github.com/dracula-q/protoM/internal/mux"
+	"github.com/dracula-q/protoM/internal/transport"
 )
 
 func makeInitialUsersFile(t *testing.T) (string, config.NamedUser) {
@@ -316,7 +317,7 @@ func TestAdminAPILiveLifecycleAndSubscriptionEndToEnd(t *testing.T) {
 		t.Fatalf("unexpected alice view: %+v", aliceView)
 	}
 
-	// 5. End-to-end Subscription Provider test with internal/subscriptions.ParseSubscription!
+	// 5. Check the subscription provider's wire contract independently of clients.
 	subResp, err := httpClient.Get(baseURL + created.SubscriptionURL)
 	if err != nil {
 		t.Fatal(err)
@@ -329,25 +330,30 @@ func TestAdminAPILiveLifecycleAndSubscriptionEndToEnd(t *testing.T) {
 	if cc := subResp.Header.Get("Cache-Control"); cc != "no-store" {
 		t.Fatalf("Cache-Control = %q, want no-store", cc)
 	}
-	parsed, err := subscriptions.ParseSubscription(subBody, subResp.Header)
+	wantTitle := "base64:" + base64.StdEncoding.EncodeToString([]byte("Сервер Москва"))
+	if got := subResp.Header.Get("Profile-Title"); got != wantTitle {
+		t.Fatalf("Profile-Title = %q, want %q", got, wantTitle)
+	}
+	if got := subResp.Header.Get("Profile-Update-Interval"); got != "12" {
+		t.Fatalf("Profile-Update-Interval = %q, want 12", got)
+	}
+	info := subResp.Header.Get("Subscription-Userinfo")
+	var upload, download, total, expires int64
+	n, err := fmt.Sscanf(info, "upload=%d; download=%d; total=%d; expire=%d", &upload, &download, &total, &expires)
+	if err != nil || n != 4 || upload < 2048 || download < 2048 || total != 10<<20 || expires != expire {
+		t.Fatalf("unexpected subscription userinfo: %q (%v)", info, err)
+	}
+	rawSub, err := base64.StdEncoding.DecodeString(string(subBody))
 	if err != nil {
-		t.Fatalf("subscriptions.ParseSubscription failed: %v\nbody=%q", err, string(subBody))
+		t.Fatalf("invalid subscription body encoding: %v", err)
 	}
-	if parsed.Title != "Сервер Москва" {
-		t.Fatalf("parsed.Title = %q, want %q", parsed.Title, "Сервер Москва")
+	line, ok := strings.CutSuffix(string(rawSub), "\n")
+	if !ok || strings.Contains(line, "\n") {
+		t.Fatal("expected a single newline-terminated subscription profile")
 	}
-	if parsed.UpdateIntervalHours != 12 {
-		t.Fatalf("parsed.UpdateIntervalHours = %d, want 12", parsed.UpdateIntervalHours)
-	}
-	if !parsed.HasUserinfo || parsed.Upload < 2048 || parsed.Download < 2048 || parsed.Total != (10<<20) || parsed.Expire != expire {
-		t.Fatalf("unexpected parsed userinfo: %+v", parsed)
-	}
-	if len(parsed.Profiles) != 1 || parsed.Profiles[0].PrimaryServer != srv.Addr().String() {
-		t.Fatalf("unexpected parsed profiles: %+v", parsed.Profiles)
-	}
-	parsedLink, err := config.ParseLink(string(parsed.Profiles[0].Raw))
-	if err != nil || parsedLink.UserID != link.UserID || parsedLink.PSK != link.PSK {
-		t.Fatalf("subscription link mismatch: %+v, err=%v", parsedLink, err)
+	parsedLink, err := config.ParseLink(line)
+	if err != nil || parsedLink.Server != srv.Addr().String() || parsedLink.UserID != link.UserID || parsedLink.PSK != link.PSK {
+		t.Fatalf("subscription profile mismatch (parse error: %v)", err)
 	}
 
 	// Also test ?raw=1 returns plain protom:// link directly.

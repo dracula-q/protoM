@@ -21,8 +21,8 @@ import (
 	"fmt"
 	mrand "math/rand/v2"
 
-	"protom/internal/aead"
-	"protom/internal/dialect"
+	"github.com/dracula-q/protoM/internal/aead"
+	"github.com/dracula-q/protoM/internal/dialect"
 )
 
 // Stream identifiers. Streams multiplex application connections over one

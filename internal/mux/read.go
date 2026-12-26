@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"protom/internal/frame"
+	"github.com/dracula-q/protoM/internal/frame"
 )
 
 func (c *Conn) readLoop() {
@@ -171,6 +171,7 @@ func (c *Conn) handleControl(msg interface{}) error {
 			st.reset = true
 			st.pending.Reset()
 			st.prefix = nil
+			st.releaseExtraWindowLocked()
 			st.failEstablishLocked(ErrReset)
 			st.mu.Unlock()
 			notify(st.recvNotify)
@@ -207,6 +208,7 @@ func (c *Conn) handleControl(msg interface{}) error {
 		if st.dead == nil {
 			st.dead = err
 		}
+		st.releaseExtraWindowLocked()
 		st.mu.Unlock()
 		notify(st.recvNotify)
 		notify(st.windowNotify)
@@ -284,15 +286,23 @@ func (c *Conn) serveOpen(st *Stream, a Addr, drainAfter bool) {
 			c.GoAway(GoAwayRotation)
 		}
 	}
-	if c.opt.DialContext == nil && c.opt.Dial == nil {
+	if c.opt.DialStream == nil && c.opt.DialContext == nil && c.opt.Dial == nil {
 		failAndMaybeDrain(FailNetError, errors.New("mux: no dial function"))
 		return
 	}
 	var target io.ReadWriteCloser
 	var err error
-	if c.opt.DialContext != nil {
+	confirmed := false
+	if c.opt.DialStream != nil || c.opt.DialContext != nil {
 		dctx, dcancel := context.WithTimeout(c.ctx, c.dialTimeout)
-		target, err = c.opt.DialContext(dctx, a)
+		if c.opt.DialStream != nil {
+			peek := func(ctx context.Context, limit int, inspect func([]byte) bool) error {
+				return st.peekInitial(ctx, limit, inspect, &confirmed)
+			}
+			target, err = c.opt.DialStream(dctx, a, peek)
+		} else {
+			target, err = c.opt.DialContext(dctx, a)
+		}
 		dcancel()
 		if err != nil && c.ctx.Err() != nil {
 			return
@@ -326,6 +336,20 @@ func (c *Conn) serveOpen(st *Stream, a Addr, drainAfter bool) {
 			abandon()
 			return
 		}
+	}
+	if confirmed {
+		// OPEN_OK already went out to unblock a client waiting for the
+		// handshake. A subsequent refusal must be a reset, not OPEN_FAIL.
+		if err != nil {
+			st.Reset()
+		}
+		if drainAfter {
+			c.GoAway(GoAwayRotation)
+		}
+		if err == nil {
+			c.pipeStream(st, target)
+		}
+		return
 	}
 	if err != nil {
 		var reason byte = FailNetError
@@ -366,12 +390,47 @@ func (c *Conn) serveOpen(st *Stream, a Addr, drainAfter bool) {
 	c.pipeStream(st, target)
 }
 
+// No other goroutine reads this stream before pipeStream starts. The receive
+// ring therefore begins at offset zero. Leave all bytes and credit untouched.
+func (s *Stream) peekInitial(ctx context.Context, limit int, inspect func([]byte) bool, confirmed *bool) error {
+	seen := 0
+	for {
+		s.mu.Lock()
+		if s.reset || s.dead != nil {
+			s.mu.Unlock()
+			return ErrReset
+		}
+		n := min(s.recv.Len(), limit)
+		fin := s.fin
+		done := n > seen && inspect(s.recv.b[:n:n])
+		s.mu.Unlock()
+		if done || fin || n == limit {
+			return nil
+		}
+		seen = n
+		if !*confirmed {
+			if !s.conn.sendControlAsync(ctrlSimple(ctrlOpenOK, s.id)) {
+				return ErrClosed
+			}
+			*confirmed = true
+		}
+		select {
+		case <-s.recvNotify:
+		case <-s.conn.dying:
+			return ErrClosed
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
 func (c *Conn) failOpen(st *Stream, reason byte, err error) {
 	c.sendControlAsync(ctrlOpenFailPayload(st.id, reason))
 	st.mu.Lock()
 	st.establishErr = err
 	st.dead = err
 	st.pending.Reset()
+	st.releaseExtraWindowLocked()
 	if !isClosedChan(st.established) {
 		close(st.established)
 	}
@@ -453,6 +512,7 @@ func (c *Conn) deliver(f *frame.Frame) error {
 	fin := f.Flags&frame.FlagFIN != 0
 	st.mu.Lock()
 	if st.reset || st.dead != nil {
+		st.releaseExtraWindowLocked()
 		st.mu.Unlock()
 		return nil
 	}
@@ -460,7 +520,9 @@ func (c *Conn) deliver(f *frame.Frame) error {
 		st.mu.Unlock()
 		return ErrProtocol
 	}
-	if st.recv.Len()+len(f.Payload) > 2*c.initialWindow {
+	// Retain the original tolerance for small windows. Extra credit only
+	// authorizes the bytes explicitly granted by this receiver.
+	if st.recv.Len()+len(f.Payload) > max(2*c.initialWindow, st.recvWindow) {
 		// The peer ignores the credit window (broken or hostile).
 		st.mu.Unlock()
 		return ErrProtocol
@@ -469,6 +531,9 @@ func (c *Conn) deliver(f *frame.Frame) error {
 	st.gotData = true
 	if fin {
 		st.fin = true
+		// No data may follow FIN, so its extra window no longer needs to
+		// stay charged. recvWindow is deliberately left unchanged.
+		st.releaseExtraWindowLocked()
 	}
 	st.mu.Unlock()
 	notify(st.recvNotify)

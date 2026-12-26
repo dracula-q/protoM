@@ -9,7 +9,7 @@ import (
 	"strconv"
 	"strings"
 
-	"protom/internal/netx"
+	"github.com/dracula-q/protoM/internal/netx"
 )
 
 // LinkScheme starts a connection link.

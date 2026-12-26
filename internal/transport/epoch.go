@@ -4,7 +4,7 @@ import (
 	"sync"
 	"time"
 
-	"protom/internal/dialect"
+	"github.com/dracula-q/protoM/internal/dialect"
 )
 
 // epochOverlap is how far around an automatic epoch change both dialects are

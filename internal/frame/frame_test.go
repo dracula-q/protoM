@@ -5,8 +5,8 @@ import (
 	"crypto/rand"
 	"testing"
 
-	"protom/internal/aead"
-	"protom/internal/dialect"
+	"github.com/dracula-q/protoM/internal/aead"
+	"github.com/dracula-q/protoM/internal/dialect"
 )
 
 // buildDialect constructs a dialect with explicit shape parameters so the

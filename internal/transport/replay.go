@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"protom/internal/handshake"
+	"github.com/dracula-q/protoM/internal/handshake"
 )
 
 const (

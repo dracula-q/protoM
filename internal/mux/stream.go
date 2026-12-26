@@ -31,6 +31,9 @@ type Stream struct {
 	dead         error     // connection-level failure
 	consumed     int       // bytes consumed since the last CREDIT
 	lastCredit   time.Time // when the last CREDIT was sent
+	recvWindow   int       // total credit granted beyond bytes already returned
+	extraHeld    int       // extra recvWindow charged to the connection budget
+	fastBytes    int       // bytes consumed in consecutive promptly drained batches
 
 	window    int64 // send credits remaining
 	pending   buf   // unsent bytes (bounded by one window)
@@ -71,6 +74,7 @@ func newStream(c *Conn, id uint32) *Stream {
 		conn:         c,
 		established:  make(chan struct{}),
 		window:       int64(c.initialWindow),
+		recvWindow:   c.initialWindow,
 		recvNotify:   make(chan struct{}, 1),
 		windowNotify: make(chan struct{}, 1),
 		lastCredit:   c.now(),
@@ -116,6 +120,61 @@ func (s *Stream) WaitReady() error {
 	}
 }
 
+const adaptiveMaxWindow = 1 << 20
+
+// releaseExtraWindowLocked returns this stream's charged adaptive window to
+// the connection budget. The advertised recvWindow itself is never reduced:
+// credit already granted to the sender stays valid. Caller holds s.mu.
+func (s *Stream) releaseExtraWindowLocked() {
+	if s.extraHeld != 0 {
+		s.conn.extraWindowUsed.Add(-int64(s.extraHeld))
+		s.extraHeld = 0
+	}
+}
+
+func (s *Stream) releaseExtraWindow() {
+	s.mu.Lock()
+	s.releaseExtraWindowLocked()
+	s.mu.Unlock()
+}
+
+// growWindow returns the extra credit for this batch. The caller holds s.mu.
+// Only the receiver enlarges its own buffer allowance, before advertising it.
+// Growth additionally draws from a shared per-connection budget; if that
+// budget is exhausted the stream keeps its current window and only returns
+// the credit for bytes it consumed.
+func (s *Stream) growWindow(now time.Time) int {
+	c := s.conn
+	if c.opt.InitialWindow != 0 || c.opt.CreditBatch != 0 || c.initialWindow >= adaptiveMaxWindow ||
+		c.creditBatch >= c.initialWindow || s.reset || s.dead != nil {
+		return 0
+	}
+	limit := min(8*c.initialWindow, adaptiveMaxWindow)
+	if s.recvWindow >= limit {
+		return 0
+	}
+	if now.Sub(s.lastCredit) > 500*time.Millisecond || s.recv.Len() > s.recvWindow/4 {
+		s.fastBytes = 0
+		return 0
+	}
+	warmup := max(256<<10, 2*c.initialWindow)
+	if s.fastBytes < warmup {
+		s.fastBytes += s.consumed
+		return 0
+	}
+	extra := min(c.creditBatch, limit-s.recvWindow)
+	if extra <= 0 {
+		return 0
+	}
+	extra = c.reserveExtraWindow(extra)
+	if extra <= 0 {
+		return 0
+	}
+	s.recvWindow += extra
+	s.extraHeld += extra
+	return extra
+}
+
 // Read reads received data. It returns io.EOF once the peer's FIN has
 // arrived and all buffered data is consumed. Consumed bytes are returned
 // to the sender as credit window updates.
@@ -132,10 +191,11 @@ func (s *Stream) Read(p []byte) (int, error) {
 			}
 			s.consumed += r
 			var credit int
-			if s.consumed >= s.conn.creditBatch {
-				credit = s.consumed
+			if !s.fin && s.consumed >= s.conn.creditBatch {
+				now := s.conn.now()
+				credit = s.consumed + s.growWindow(now)
 				s.consumed = 0
-				s.lastCredit = s.conn.now()
+				s.lastCredit = now
 			}
 			s.mu.Unlock()
 			if credit > 0 {
@@ -147,21 +207,14 @@ func (s *Stream) Read(p []byte) (int, error) {
 			s.mu.Unlock()
 			return 0, ErrReset
 		}
-		if s.dead != nil {
-			s.mu.Unlock()
-			return 0, s.dead
-		}
-		if isClosedChan(s.conn.dying) {
-			s.mu.Unlock()
-			if err := s.conn.Err(); err != nil {
-				return 0, err
-			}
-			return 0, ErrClosed
-		}
 		if s.fin {
 			s.recv.Reset()
 			s.mu.Unlock()
 			return 0, io.EOF
+		}
+		if s.dead != nil {
+			s.mu.Unlock()
+			return 0, s.dead
 		}
 		if isClosedChan(s.conn.dying) {
 			s.mu.Unlock()
@@ -277,6 +330,7 @@ func (s *Stream) Reset() {
 	s.pending.Reset()
 	s.prefix = nil
 	s.finQueued = false
+	s.releaseExtraWindowLocked()
 	s.failEstablishLocked(ErrReset)
 	s.mu.Unlock()
 	notify(s.recvNotify)
@@ -286,8 +340,9 @@ func (s *Stream) Reset() {
 }
 
 // maxRetainedBuf is the largest ring-buffer backing array kept across idle
-// periods. Buffers that grew above this during a burst are released once empty
-// for bufShrinkIdleTicks monitor ticks (or immediately on half-close).
+// periods. Buffers that grew above this during a burst are capped to this
+// size once empty for bufShrinkIdleTicks monitor ticks, retaining a bounded
+// buffer for reuse instead of freeing it and regrowing through 4 KiB steps.
 const (
 	maxRetainedBuf     = 64 << 10
 	bufShrinkIdleTicks = 5
@@ -360,8 +415,10 @@ func (q *buf) Reset() {
 	q.idleTicks = 0
 }
 
-// maybeShrink releases an oversized empty backing array after limit consecutive
-// empty ticks so idle streams do not retain peak burst allocations.
+// maybeShrink caps an oversized empty backing array after limit consecutive
+// empty ticks so idle streams do not retain peak burst allocations. It keeps a
+// reusable maxRetainedBuf-sized backing array to avoid reallocating on every
+// subsequent normal burst.
 func (q *buf) maybeShrink(limit uint8) {
 	if q.n > 0 || len(q.b) <= maxRetainedBuf {
 		q.idleTicks = 0
@@ -369,7 +426,7 @@ func (q *buf) maybeShrink(limit uint8) {
 	}
 	q.idleTicks++
 	if q.idleTicks >= limit {
-		q.b = nil
+		q.b = make([]byte, maxRetainedBuf)
 		q.head = 0
 		q.idleTicks = 0
 	}

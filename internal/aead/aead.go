@@ -27,7 +27,7 @@ import (
 	"golang.org/x/crypto/chacha20"
 	"golang.org/x/crypto/chacha20poly1305"
 
-	"protom/internal/kdf"
+	"github.com/dracula-q/protoM/internal/kdf"
 )
 
 // Algorithm parameters.

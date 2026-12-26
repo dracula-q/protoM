@@ -22,18 +22,58 @@ from urllib.request import urlopen
 REPO = "https://github.com/dracula-q/protoM"
 API = "https://api.github.com/repos/dracula-q/protoM/releases"
 PROGRAM = "protom-server"
+MAX_PORT_SPAN = 1024
 
 
 def prompt(label, default=""):
     return input(f"{label} [{default}]: ").strip() or default
 
 
+def parse_port_spec(value, minimum=1):
+    """Validate a single port or inclusive port range (e.g. '443' or '20000-20100')."""
+    text = str(value).strip()
+    if "-" in text:
+        parts = text.split("-")
+        if len(parts) != 2 or not all(p.isascii() and p.isdecimal() for p in parts):
+            raise ValueError("bad port range")
+        low, high = int(parts[0]), int(parts[1])
+        if low < 1 or high > 65535 or high < low or (high - low) >= MAX_PORT_SPAN:
+            raise ValueError("port range out of bounds")
+        return str(low) if low == high else f"{low}-{high}"
+    if not (text.isascii() and text.isdecimal()):
+        raise ValueError("bad port")
+    num = int(text)
+    if not (minimum <= num <= 65535):
+        raise ValueError("port out of bounds")
+    return str(num)
+
+
 def port(label, default, minimum=1):
     while True:
         value = prompt(label, str(default))
-        if value.isascii() and value.isdecimal() and minimum <= int(value) <= 65535:
-            return int(value)
-        print(f"Введите число от {minimum} до 65535.")
+        try:
+            return parse_port_spec(value, minimum=minimum)
+        except ValueError:
+            print(
+                f"Введите порт от {minimum} до 65535 или диапазон от 1 до 65535 "
+                f"не шире {MAX_PORT_SPAN} портов (например, 20000-20100)."
+            )
+
+
+def client_config_filename(username, index, used):
+    """Build a unique filesystem-safe filename '<slug>.json' for a client."""
+    slug = re.sub(r"[^\w-]+", "-", username, flags=re.UNICODE)
+    slug = re.sub(r"-{2,}", "-", slug).strip("-_")
+    if len(slug) > 64:
+        slug = slug[:64].rstrip("-_")
+    base = slug or f"client-{index}"
+    candidate = base
+    suffix = 2
+    while candidate.casefold() in used:
+        candidate = f"{base}-{suffix}"
+        suffix += 1
+    used.add(candidate.casefold())
+    return f"{candidate}.json"
 
 
 def download(url, path):
@@ -201,8 +241,8 @@ def configure(stage):
     cfg = stage / "server.json"
     subprocess.run([stage / PROGRAM, "-config", cfg, "-init"], check=True, stdout=subprocess.DEVNULL)
     config = json.loads(cfg.read_text())
-    tcp = port("Порт TCP", 443)
-    udp = port("Порт UDP (0 — выключить)", 8443, minimum=0)
+    tcp = port("Порт или диапазон TCP (например, 443 или 20000-20100)", "443")
+    udp = port("Порт или диапазон UDP (0 — выключить)", "8443", minimum=0)
     host = public_host()
     bind = "0.0.0.0"
     try:
@@ -211,7 +251,7 @@ def configure(stage):
     except ValueError:
         pass
     config["listen"] = f"{bind}:{tcp}"
-    if udp:
+    if udp != "0":
         config["udp_listen"] = f"{bind}:{udp}"
     else:
         config.pop("udp_listen", None)
@@ -224,8 +264,9 @@ def configure(stage):
         raise ValueError("Количество ссылок не совпадает с количеством клиентов.")
     clients = stage / "clients"
     clients.mkdir()
+    used_names = set()
     for index, (user, link) in enumerate(zip(accounts, links), 1):
-        name = f"client-{index}.json"
+        name = client_config_filename(user["name"], index, used_names)
         write_json(clients / name, {"socks5": "127.0.0.1:1080", "links": [link]})
         print(f"{user['name']} → ~/protoM/clients/{name}")
     return ["dialect.secret", "users.json", "server.json", "clients"]
@@ -291,8 +332,9 @@ def configure_service(dest):
     binary = dest / PROGRAM
     cfg = dest / "server.json"
     service = "protom-server.service"
+    target = Path("/etc/systemd/system") / service
     manual = f"cd ~/protoM && ./{PROGRAM} -config server.json -service"
-    if not (Path("/run/systemd/system").is_dir() and shutil.which("systemctl") and os.geteuid() == 0):
+    if not (Path("/run/systemd/system").is_dir() and shutil.which("systemctl")):
         print(f"Для настройки службы используйте {manual} (см. README).")
         return
 
@@ -304,10 +346,31 @@ def configure_service(dest):
             result.check_returncode()
         return value
 
+    def print_manual_commands(action, use_sudo):
+        sudo_prefix = "sudo " if use_sudo else ""
+        if action == "restart":
+            print("Для перезапуска службы выполните:")
+            print(f"  {sudo_prefix}systemctl restart {service}")
+            return
+        print("Для настройки службы systemd выполните:")
+        if use_sudo:
+            print(f"  {manual} | sudo tee {target} >/dev/null")
+        else:
+            print(f"  {manual} > {target}")
+        print(f"  {sudo_prefix}chmod 644 {target}")
+        print(f"  {sudo_prefix}systemctl daemon-reload")
+        print(f"  {sudo_prefix}systemctl enable --now {service}")
+
+    is_root = os.geteuid() == 0
+    has_sudo = bool(shutil.which("sudo"))
+
     loaded = property_value("LoadState")
     if loaded == "not-found":
-        question = "Установить службу systemd и запустить сервер? [д/Н]: "
         action = "install"
+        if is_root:
+            question = "Установить службу systemd и запустить сервер? [y/N]: "
+        else:
+            question = "Установить службу systemd через sudo и запустить сервер? [y/N]: "
     elif loaded == "loaded":
         start = property_value("ExecStart")
         # An existing unit might point to another install on the same VPS.
@@ -316,23 +379,38 @@ def configure_service(dest):
         if f"path={binary} ;" not in start or not (explicit_config or default_config):
             print("У существующей службы другой путь запуска. Проверьте systemctl cat protom-server.")
             return
-        question = "Перезапустить службу сейчас? Активные соединения закроются. [д/Н]: "
         action = "restart"
+        if is_root:
+            question = "Перезапустить службу сейчас? Активные соединения закроются. [y/N]: "
+        else:
+            question = "Перезапустить службу через sudo сейчас? Активные соединения закроются. [y/N]: "
     else:
         print(f"Состояние службы {loaded}. Проверьте systemctl status protom-server.")
         return
-    if input(question).strip().casefold() not in ("д", "да", "y", "yes"):
+
+    if not is_root and not has_sudo:
+        print_manual_commands(action, use_sudo=False)
         return
+
+    if input(question).strip().casefold() not in ("y", "yes", "д", "да"):
+        if not is_root:
+            print_manual_commands(action, use_sudo=True)
+        return
+
+    prefix = [] if is_root else ["sudo"]
     if action == "install":
         unit = subprocess.check_output([binary, "-config", cfg, "-service"])
-        target = Path("/etc/systemd/system") / service
-        with target.open("xb") as output:
-            output.write(unit)
-        target.chmod(0o644)
-        subprocess.run(["systemctl", "daemon-reload"], check=True)
-        subprocess.run(["systemctl", "enable", "--now", service], check=True)
+        if is_root:
+            with target.open("xb") as output:
+                output.write(unit)
+            target.chmod(0o644)
+        else:
+            subprocess.run(["sudo", "tee", str(target)], input=unit, stdout=subprocess.DEVNULL, check=True)
+            subprocess.run(["sudo", "chmod", "644", str(target)], check=True)
+        subprocess.run([*prefix, "systemctl", "daemon-reload"], check=True)
+        subprocess.run([*prefix, "systemctl", "enable", "--now", service], check=True)
     else:
-        subprocess.run(["systemctl", "restart", service], check=True)
+        subprocess.run([*prefix, "systemctl", "restart", service], check=True)
     subprocess.run(["systemctl", "is-active", "--quiet", service], check=True)
     print("Служба protom-server запущена.")
 

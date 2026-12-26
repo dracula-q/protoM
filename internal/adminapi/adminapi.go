@@ -25,9 +25,9 @@ import (
 	"sync"
 	"time"
 
-	"protom/internal/config"
-	"protom/internal/handshake"
-	"protom/internal/transport"
+	"github.com/dracula-q/protoM/internal/config"
+	"github.com/dracula-q/protoM/internal/handshake"
+	"github.com/dracula-q/protoM/internal/transport"
 )
 
 const (
@@ -109,15 +109,15 @@ func ValidateStaticConfig(cfg Config) error {
 	if cfg.AdminListen == "" && cfg.SubListen == "" {
 		return errors.New("adminapi: at least one of admin_listen or sub_listen must be set")
 	}
+	if (cfg.TLSCert == "") != (cfg.TLSKey == "") {
+		return errors.New("adminapi: admin_tls_cert and admin_tls_key must be set together")
+	}
+	if cfg.TLSClientCA != "" && cfg.TLSCert == "" {
+		return errors.New("adminapi: admin_tls_client_ca requires admin_tls_cert and admin_tls_key")
+	}
 	if cfg.AdminListen != "" {
 		if strings.TrimSpace(cfg.Token) == "" {
 			return errors.New("adminapi: admin_token or admin_token_file is required when admin_listen is enabled")
-		}
-		if (cfg.TLSCert == "") != (cfg.TLSKey == "") {
-			return errors.New("adminapi: admin_tls_cert and admin_tls_key must be set together")
-		}
-		if cfg.TLSClientCA != "" && cfg.TLSCert == "" {
-			return errors.New("adminapi: admin_tls_client_ca requires admin_tls_cert and admin_tls_key")
 		}
 		if !IsLoopbackAddr(cfg.AdminListen) && cfg.TLSCert == "" {
 			return errors.New("adminapi: refusing to listen on non-loopback address without TLS (set admin_tls_cert and admin_tls_key, or bind to 127.0.0.1)")

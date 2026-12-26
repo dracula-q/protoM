@@ -1,0 +1,32 @@
+{
+  "listen": "0.0.0.0:443",
+  "epoch": "2026-11",
+  "secret_file": "dialect.secret",
+  "users_file": "users.json",
+  "replay_file": "replay.cache",
+  "udp_listen": "0.0.0.0:8443",
+  "epoch_days": 30,
+  "opening_shield": false,
+  "allow_private": false,
+  "egress": {
+    "proxies": [
+      {
+        "name": "warp",
+        "protocol": "SOCKS5_PROXY_PROTOCOL",
+        "host": "127.0.0.1",
+        "port": 1080
+      }
+    ],
+    "rules": [
+      { "domainNames": ["static.example.com"], "action": "DIRECT" },
+      { "domainNames": ["blocked.example.com"], "action": "REJECT" },
+      {
+        "domainNames": ["example.com", "example.org"],
+        "ipRanges": ["1.1.1.1/32", "2606:4700:4700::1111/128"],
+        "action": "PROXY",
+        "proxyNames": ["warp"]
+      },
+      { "ipRanges": ["*"], "domainNames": ["*"], "action": "DIRECT" }
+    ]
+  }
+}

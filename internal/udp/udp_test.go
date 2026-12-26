@@ -12,10 +12,10 @@ import (
 	"testing"
 	"time"
 
-	"protom/internal/dialect"
-	"protom/internal/exitpolicy"
-	"protom/internal/handshake"
-	"protom/internal/mux"
+	"github.com/dracula-q/protoM/internal/dialect"
+	"github.com/dracula-q/protoM/internal/exitpolicy"
+	"github.com/dracula-q/protoM/internal/handshake"
+	"github.com/dracula-q/protoM/internal/mux"
 )
 
 var allowAll = exitpolicy.New(true)
@@ -533,6 +533,25 @@ func TestAddrRoundTrip(t *testing.T) {
 			if _, _, err := splitAddr(b[:i]); err == nil {
 				t.Fatalf("%+v: truncated to %d accepted", a, i)
 			}
+		}
+	}
+	for _, a := range []mux.Addr{
+		{ATYP: 3, Host: "", Port: 53},
+		{ATYP: 3, Host: " ", Port: 53},
+		{ATYP: 3, Host: ".", Port: 53},
+		{ATYP: 3, Host: "a b", Port: 53},
+	} {
+		if _, err := appendAddr(nil, a); err == nil {
+			t.Fatalf("appendAddr accepted malformed %+v", a)
+		}
+	}
+	for _, wire := range [][]byte{
+		{3, 0, 0, 53},
+		{3, 1, ' ', 0, 53},
+		{3, 1, '.', 0, 53},
+	} {
+		if _, _, err := splitAddr(wire); err == nil {
+			t.Fatalf("splitAddr accepted malformed %v", wire)
 		}
 	}
 }

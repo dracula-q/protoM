@@ -3,8 +3,8 @@ package frame
 import (
 	"testing"
 
-	"protom/internal/aead"
-	"protom/internal/dialect"
+	"github.com/dracula-q/protoM/internal/aead"
+	"github.com/dracula-q/protoM/internal/dialect"
 )
 
 func BenchmarkEncodeDecode(b *testing.B) {

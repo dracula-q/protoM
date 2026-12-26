@@ -127,7 +127,7 @@ func TestLateDialIsClosed(t *testing.T) {
 // While one stream runs in bulk, a new stream's held first bytes must still leave.
 func TestHeldStreamNotStarvedByBulk(t *testing.T) {
 	dial := echoDial(t)
-	opt := Options{RotStreams: 16, InitialWindow: 4 << 20, HoldMs: 20}
+	opt := Options{RotStreams: 16, InitialWindow: 4 << 20, HoldMs: 20, RotBytes: 1 << 30, RotSec: 3600}
 	sopt := opt
 	sopt.Dial = dial
 	pair := newPair(t, opt, sopt)

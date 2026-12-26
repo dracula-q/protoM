@@ -49,11 +49,11 @@ import (
 	"io"
 	"time"
 
-	"protom/internal/aead"
-	"protom/internal/dialect"
-	"protom/internal/elligator"
-	"protom/internal/frame"
-	"protom/internal/kdf"
+	"github.com/dracula-q/protoM/internal/aead"
+	"github.com/dracula-q/protoM/internal/dialect"
+	"github.com/dracula-q/protoM/internal/elligator"
+	"github.com/dracula-q/protoM/internal/frame"
+	"github.com/dracula-q/protoM/internal/kdf"
 )
 
 // Version is the handshake version; both sides must match.

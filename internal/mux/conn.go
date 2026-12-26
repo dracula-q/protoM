@@ -8,7 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"protom/internal/frame"
+	"github.com/dracula-q/protoM/internal/frame"
 )
 
 // ErrTooManyStreams is returned by Open when the connection already
@@ -28,6 +28,11 @@ const stallProbeDefault = 5 * time.Second
 // maxControlQueue caps queued outbound control payloads so a stalled or
 // flooding peer cannot grow memory unboundedly.
 const maxControlQueue = 4096
+
+// adaptiveBudgetDefault caps the total extra receive window (above each
+// stream's initial window) that adaptive growth may grant across one
+// connection. A single stream can still reach adaptiveMaxWindow.
+const adaptiveBudgetDefault = 4 << 20
 
 // openOKFallback is how long the server holds an OPEN_OK for a stream opened
 // with data, waiting for the target's first bytes to carry it.
@@ -72,18 +77,19 @@ type Conn struct {
 	r    *frame.Reader
 	opt  Options
 
-	initialWindow int
-	creditBatch   int
-	rotBytes      int
-	rotSec        int
-	rotStreams    int
-	maxStreams    int
-	holdMs        int
-	bulkFlush     int
-	writeBatch    [2]int
-	idleJunkSec   int
-	graceSec      int // 0: draining connections wait for their streams indefinitely
-	dialTimeout   time.Duration
+	initialWindow        int
+	creditBatch          int
+	adaptiveWindowBudget int
+	rotBytes             int
+	rotSec               int
+	rotStreams           int
+	maxStreams           int
+	holdMs               int
+	bulkFlush            int
+	writeBatch           [2]int
+	idleJunkSec          int
+	graceSec             int // 0: draining connections wait for their streams indefinitely
+	dialTimeout          time.Duration
 
 	lastSend   atomic.Int64 // when data last left, Unix nanoseconds
 	writeStart atomic.Int64 // when the current write began; 0 if none
@@ -123,9 +129,10 @@ type Conn struct {
 	ctrlQueue  [][]byte
 	dataCh     chan struct{}
 
-	bytesSent atomic.Int64
-	bytesRecv atomic.Int64
-	lastRecv  atomic.Int64 // unix nano; 0 until the first frame arrives
+	bytesSent       atomic.Int64
+	bytesRecv       atomic.Int64
+	extraWindowUsed atomic.Int64 // extra adaptive window currently granted
+	lastRecv        atomic.Int64 // unix nano; 0 until the first frame arrives
 
 	// peerCap is the peer's stream cap learned from its first "going away"
 	// refusal: stream IDs are sequential, so it accepted exactly id-1 streams.
@@ -163,6 +170,10 @@ func New(role Role, rw io.ReadWriteCloser, w *frame.Writer, r *frame.Reader, p P
 
 	c.initialWindow = orDefault(opt.InitialWindow, orDefault(p.Window, 128<<10))
 	c.creditBatch = orDefault(opt.CreditBatch, orDefault(p.CreditBatch, c.initialWindow/2))
+	c.adaptiveWindowBudget = opt.ExtraWindowBudget
+	if c.adaptiveWindowBudget <= 0 {
+		c.adaptiveWindowBudget = adaptiveBudgetDefault
+	}
 	c.rotBytes = orDefault(opt.RotBytes, p.RotBytes)
 	c.rotSec = orDefault(opt.RotSec, p.RotSec)
 	c.rotStreams = orDefault(opt.RotStreams, p.RotStreams)
@@ -371,6 +382,7 @@ func (c *Conn) die(err error) {
 				st.dead = err
 			}
 			st.pending.Reset()
+			st.releaseExtraWindowLocked()
 			st.mu.Unlock()
 			notify(st.recvNotify)
 			notify(st.windowNotify)
@@ -395,9 +407,36 @@ func (c *Conn) startDrainingLocked(reason byte, notifyPeer bool) {
 	c.checkDrainedLocked()
 }
 
+// reserveExtraWindow grants up to want bytes from the connection-wide adaptive
+// window budget. It never blocks and never revokes granted credit: when the
+// budget is exhausted it returns 0 and the stream keeps its current window.
+func (c *Conn) reserveExtraWindow(want int) int {
+	if want <= 0 || c.adaptiveWindowBudget <= 0 {
+		return 0
+	}
+	for {
+		used := c.extraWindowUsed.Load()
+		room := int64(c.adaptiveWindowBudget) - used
+		if room <= 0 {
+			return 0
+		}
+		grant := int64(want)
+		if grant > room {
+			grant = room
+		}
+		if c.extraWindowUsed.CompareAndSwap(used, used+grant) {
+			return int(grant)
+		}
+	}
+}
+
 // streamDone is called when a stream is finished (FIN both ways, RST or
-// dial failure).
-func (c *Conn) streamDone(st *Stream) { c.removeStream(st.id) }
+// dial failure). Releasing the extra-window charge here also covers every
+// teardown path that removes a stream from the connection.
+func (c *Conn) streamDone(st *Stream) {
+	st.releaseExtraWindow()
+	c.removeStream(st.id)
+}
 
 func (c *Conn) checkDrainedLocked() {
 	if c.draining && len(c.streams) == 0 {

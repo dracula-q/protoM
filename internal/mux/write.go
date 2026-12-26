@@ -6,7 +6,7 @@ import (
 	mrand "math/rand/v2"
 	"time"
 
-	"protom/internal/frame"
+	"github.com/dracula-q/protoM/internal/frame"
 )
 
 // grabResult is what one scheduling pass takes from a stream.

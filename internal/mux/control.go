@@ -29,7 +29,7 @@ import (
 	"strconv"
 	"time"
 
-	"protom/internal/frame"
+	"github.com/dracula-q/protoM/internal/frame"
 )
 
 // Errors.
@@ -66,6 +66,25 @@ type Addr struct {
 
 func (a Addr) String() string { return net.JoinHostPort(a.Host, strconv.Itoa(int(a.Port))) }
 
+// validDomainHost rejects malformed domain destinations (empty, whitespace,
+// control bytes or dot-only labels) before they reach routing or dialing.
+func validDomainHost(host string) bool {
+	if host == "" || len(host) > 255 {
+		return false
+	}
+	nonDot := false
+	for i := 0; i < len(host); i++ {
+		c := host[i]
+		if c <= 0x20 || c == 0x7f {
+			return false
+		}
+		if c != '.' {
+			nonDot = true
+		}
+	}
+	return nonDot
+}
+
 // marshal encodes the address in wire form (used inside OPEN).
 func (a Addr) marshal() ([]byte, error) {
 	out := make([]byte, 0, 1+1+255+2)
@@ -78,7 +97,7 @@ func (a Addr) marshal() ([]byte, error) {
 		out = append(out, 1)
 		out = append(out, ip.To4()...)
 	case 3:
-		if len(a.Host) == 0 || len(a.Host) > 255 {
+		if !validDomainHost(a.Host) {
 			return nil, ErrBadAddr
 		}
 		out = append(out, 3, byte(len(a.Host)))
@@ -113,10 +132,13 @@ func parseAddr(b []byte) (Addr, error) {
 		b = b[4:]
 	case 3:
 		n := int(b[0])
-		if len(b) != 1+n+2 {
+		if n == 0 || len(b) != 1+n+2 {
 			return Addr{}, ErrBadAddr
 		}
 		a.Host = string(b[1 : 1+n])
+		if !validDomainHost(a.Host) {
+			return Addr{}, ErrBadAddr
+		}
 		b = b[1+n:]
 	case 4:
 		if len(b) != 16+2 {
@@ -320,18 +342,27 @@ type udpBoundMsg struct {
 	ports [2]uint16
 }
 
+// PeekInitial lets a server inspect a bounded prefix without consuming it.
+// It confirms the stream if the peer needs that before sending its request.
+// inspect returns true once it has enough data. The slice is read-only.
+type PeekInitial func(ctx context.Context, limit int, inspect func([]byte) bool) error
+
 // Options tunes a Conn. Zero values derive from the connection's
 // dialect-sampled parameters; only tests and power users override.
 type Options struct {
 	// WriteBatch, if its upper bound is set, overrides Params.WriteBatch.
 	WriteBatch [2]int
-	// Dial connects a stream target (server side). A nil Dial (and nil
-	// DialContext) makes the Conn refuse every OPEN.
+	// Dial connects a stream target on the server. With no dial callback
+	// configured, the Conn refuses every OPEN.
 	Dial func(Addr) (io.ReadWriteCloser, error)
 
 	// DialContext, when set, is preferred over Dial so server-side dials
 	// cancel promptly on dial timeout or connection teardown.
 	DialContext func(context.Context, Addr) (io.ReadWriteCloser, error)
+
+	// DialStream takes precedence over DialContext for servers that need
+	// initial application bytes to select an outbound route.
+	DialStream func(context.Context, Addr, PeekInitial) (io.ReadWriteCloser, error)
 
 	// UDPBind registers a UDP association and returns the UDP port range
 	// (server side). A nil UDPBind or an error tells the client there is no
@@ -350,16 +381,20 @@ type Options struct {
 	// an SSH session or a long download must outlive a rotation limit.
 	GoAwayGraceSec int
 
-	// InitialWindow is the per-stream credit window in bytes
-	// (default 128 KiB). The receive buffer matches it exactly, which
-	// is what makes overflow impossible: a sender may not have more
-	// than one window of uncredited data in flight.
+	// InitialWindow overrides the per-stream credit window in bytes.
+	// Explicit flow-control overrides keep the receive window fixed.
 	InitialWindow int
 
 	// CreditBatch is the consumption threshold that triggers a CREDIT
-	// control frame (default window/2). Small outstanding credits are
-	// flushed by a periodic sweep so trickle streams never starve.
+	// control frame (default window/2). Periodic credit sweeps only
+	// apply to overrides with a batch at least as large as the window.
 	CreditBatch int
+
+	// ExtraWindowBudget caps the total extra adaptive receive window
+	// granted across all streams of one connection (default 4 MiB). A
+	// single stream is still limited to its own 1 MiB ceiling. Setting
+	// InitialWindow or CreditBatch explicitly disables adaptive growth.
+	ExtraWindowBudget int
 
 	// MaxStreams caps concurrent streams per connection regardless of
 	// rotation limits (default: the connection's RotStreams).

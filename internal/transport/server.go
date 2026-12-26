@@ -19,21 +19,26 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"math/big"
 	"net"
+	"net/netip"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 
-	"protom/internal/dialect"
-	"protom/internal/exitpolicy"
-	"protom/internal/handshake"
-	"protom/internal/mux"
-	"protom/internal/netx"
-	"protom/internal/udp"
+	"github.com/dracula-q/protoM/internal/dialect"
+	"github.com/dracula-q/protoM/internal/egress"
+	"github.com/dracula-q/protoM/internal/exitpolicy"
+	"github.com/dracula-q/protoM/internal/handshake"
+	"github.com/dracula-q/protoM/internal/mux"
+	"github.com/dracula-q/protoM/internal/netx"
+	"github.com/dracula-q/protoM/internal/routeinfo"
+	"github.com/dracula-q/protoM/internal/udp"
 )
 
 const (
@@ -79,6 +84,8 @@ type ServerConfig struct {
 	EpochDays      int    // change the dialect by itself every this many days; 0 = never
 	NoShield       bool   // open connections with plain noise, see dialect.WithoutShield
 	AllowPrivate   bool   // let users reach this server's loopback and private networks
+	OutboundSOCKS5 string // optional upstream SOCKS5 proxy for TCP+UDP egress (host:port or socks5://[user:pass@]host:port)
+	Egress         *egress.Config
 	DialTimeout    time.Duration
 	RotBytes       int // rotation overrides; 0 = dialect-derived
 	RotSec         int
@@ -110,6 +117,7 @@ type Server struct {
 	d         *dialect.Dialect // the dialect in force at start
 	src       *dialectSource
 	policy    *exitpolicy.Policy
+	routes    *egress.Router
 	lns       []net.Listener // one per port of the range
 	replay    *replayCache
 	udp       *udp.Server
@@ -136,6 +144,7 @@ type Server struct {
 }
 
 type userState struct {
+	routes        *egress.Router
 	name          string
 	keys          handshake.User
 	enabled       atomic.Bool
@@ -169,6 +178,22 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if len(cfg.Users) == 0 && len(cfg.Accounts) == 0 {
 		return nil, errors.New("transport: no users configured")
 	}
+	seenIDs := make(map[[8]byte]bool, max(len(cfg.Users), len(cfg.Accounts)))
+	if len(cfg.Accounts) > 0 {
+		for _, acc := range cfg.Accounts {
+			if seenIDs[acc.Keys.ID] {
+				return nil, errors.New("transport: duplicate user id")
+			}
+			seenIDs[acc.Keys.ID] = true
+		}
+	} else {
+		for _, u := range cfg.Users {
+			if seenIDs[u.ID] {
+				return nil, errors.New("transport: duplicate user id")
+			}
+			seenIDs[u.ID] = true
+		}
+	}
 	if cfg.MaxConns <= 0 {
 		cfg.MaxConns = 256
 	}
@@ -177,6 +202,10 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}
 	if cfg.DialTimeout <= 0 {
 		cfg.DialTimeout = 10 * time.Second
+	}
+	routes, err := egress.Compile(cfg.Egress, cfg.OutboundSOCKS5)
+	if err != nil {
+		return nil, fmt.Errorf("transport: %w", err)
 	}
 	replay, err := newReplayCache(replayMaxEntries, cfg.ReplayFile)
 	if err != nil {
@@ -196,7 +225,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	userOrder := make([][8]byte, 0, len(accounts))
 	for i, acc := range accounts {
 		users[i] = acc.Keys
-		us := &userState{name: acc.Name, keys: acc.Keys}
+		us := &userState{name: acc.Name, keys: acc.Keys, routes: routes.ForUser()}
 		us.enabled.Store(acc.Enabled)
 		us.quotaBytes.Store(acc.QuotaBytes)
 		us.expireUnix.Store(acc.ExpireUnix)
@@ -213,6 +242,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		d:          src.current(time.Now()),
 		src:        src,
 		policy:     exitpolicy.New(cfg.AllowPrivate),
+		routes:     routes,
 		replay:     replay,
 		startedAt:  time.Now(),
 		closedCh:   make(chan struct{}),
@@ -293,6 +323,7 @@ func (s *Server) Listen() error {
 		s.udp, err = udp.NewServer(udp.ServerConfig{
 			Listen:    s.cfg.UDPListen,
 			Policy:    s.policy,
+			Routes:    s.routes,
 			OnTraffic: s.recordUDPTraffic,
 		})
 		if err != nil {
@@ -666,7 +697,7 @@ func (s *Server) ReplaceAccounts(accounts []UserAccount) {
 		newOrder = append(newOrder, acc.Keys.ID)
 		us, existed := s.userStates[acc.Keys.ID]
 		if !existed || us.keys != acc.Keys {
-			us = &userState{name: acc.Name, keys: acc.Keys}
+			us = &userState{name: acc.Name, keys: acc.Keys, routes: s.routes.ForUser()}
 			us.uploadBytes.Store(acc.UploadBytes)
 			us.downloadBytes.Store(acc.DownloadBytes)
 		} else {
@@ -964,8 +995,11 @@ func (s *Server) serveConn(sc *serverConn) {
 		return
 	}
 	p := muxParams(result.Session.ConnParams)
+	routes := sc.userState.routes
 	opt := mux.Options{
-		DialContext: s.exitDialContext,
+		DialStream: func(ctx context.Context, a mux.Addr, peek mux.PeekInitial) (io.ReadWriteCloser, error) {
+			return s.dialStream(ctx, a, routes, peek)
+		},
 		UDPBind: func(id [8]byte) (uint16, uint16, error) {
 			if s.udp == nil {
 				return 0, 0, errors.New("transport: UDP is off")
@@ -978,7 +1012,7 @@ func (s *Server) serveConn(sc *serverConn) {
 			if !allowed {
 				return 0, 0, net.ErrClosed
 			}
-			if err := udpSrv.Bind(userID, id, d, result.Session.UDPKeys(id)); err != nil {
+			if err := udpSrv.BindWithRoutes(userID, id, d, result.Session.UDPKeys(id), routes); err != nil {
 				return 0, 0, err
 			}
 			// Re-check revocation/state after releasing Server.mu around Bind.
@@ -1018,13 +1052,52 @@ func (s *Server) serveConn(sc *serverConn) {
 	<-mc.Dying()
 }
 
+func isLocalExitHostname(host string) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	return h == "localhost" ||
+		strings.HasSuffix(h, ".localhost") ||
+		strings.HasSuffix(h, ".localdomain") ||
+		h == "ip6-localhost" ||
+		h == "ip6-loopback"
+}
+
+func (s *Server) checkSOCKS5TargetPolicy(ctx context.Context, a mux.Addr) error {
+	if s.policy == nil || s.cfg.AllowPrivate {
+		return nil
+	}
+	cleanHost := strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(a.Host), "["), "]")
+	if ip, err := netip.ParseAddr(cleanHost); err == nil {
+		if !s.policy.Allowed(ip) {
+			return exitpolicy.ErrBlocked
+		}
+		return nil
+	}
+	if isLocalExitHostname(cleanHost) {
+		return exitpolicy.ErrBlocked
+	}
+	rctx, cancel := context.WithTimeout(ctx, min(s.cfg.DialTimeout, 3*time.Second))
+	defer cancel()
+	if ips, err := net.DefaultResolver.LookupNetIP(rctx, "ip", cleanHost); err == nil {
+		for _, ip := range ips {
+			if !s.policy.Allowed(ip) {
+				return exitpolicy.ErrBlocked
+			}
+		}
+	}
+	return nil
+}
+
 // exitDialContext connects a stream target, canceling promptly with ctx.
 func (s *Server) exitDialContext(ctx context.Context, a mux.Addr) (io.ReadWriteCloser, error) {
+	return s.dialStream(ctx, a, s.routes, nil)
+}
+
+func (s *Server) dialStream(ctx context.Context, a mux.Addr, routes *egress.Router, peek mux.PeekInitial) (io.ReadWriteCloser, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if udp.IsTunnelAddr(a) {
-		rwc, err := udp.ServeTunnel(s.policy)
+		rwc, err := udp.ServeTunnelWithRoutes(s.policy, routes)
 		if err != nil {
 			return nil, err
 		}
@@ -1036,6 +1109,72 @@ func (s *Server) exitDialContext(ctx context.Context, a mux.Addr) (io.ReadWriteC
 	}
 	if IsCheckAddr(a) {
 		return serveCheck(), nil
+	}
+	var observed string
+	if peek != nil && a.Port != 53 && routes.TracksDomains() {
+		ip, _ := netip.ParseAddr(a.Host)
+		if routes.NeedsHost(ip) {
+			if !s.policy.Allowed(ip) {
+				return nil, &dialError{reason: mux.FailRefused, err: exitpolicy.ErrBlocked}
+			}
+			// Give web clients time for the OPEN_OK round trip. Keep the
+			// wait short on other ports where the server may speak first.
+			wait := 250 * time.Millisecond
+			switch a.Port {
+			case 80, 443, 8080, 8443:
+				wait = 2 * time.Second
+			}
+			sctx, cancel := context.WithTimeout(ctx, min(wait, s.cfg.DialTimeout/2))
+			err := peek(sctx, routeinfo.MaxSniffBytes, func(b []byte) bool {
+				var more bool
+				observed, more = routeinfo.Host(b)
+				return !more
+			})
+			cancel()
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if err != nil && !errors.Is(err, context.DeadlineExceeded) {
+				return nil, err
+			}
+		}
+	}
+	proxy, reject := routes.MatchWithHost(a.Host, observed)
+	if reject {
+		return nil, &dialError{reason: mux.FailRefused, err: exitpolicy.ErrBlocked}
+	}
+	conn, err := s.dialTarget(ctx, a, proxy)
+	if err == nil && a.Port == 53 && routes.TracksDomains() {
+		return observeDNS(conn, routes), nil
+	}
+	return conn, err
+}
+
+func (s *Server) dialTarget(ctx context.Context, a mux.Addr, proxy *netx.SOCKS5Endpoint) (io.ReadWriteCloser, error) {
+	if proxy != nil {
+		if err := s.checkSOCKS5TargetPolicy(ctx, a); err != nil {
+			return nil, &dialError{reason: mux.FailRefused, err: err}
+		}
+		conn, err := proxy.DialContext(ctx, a.ATYP, a.Host, a.Port, s.cfg.DialTimeout)
+		if err == nil {
+			return conn, nil
+		}
+		var repErr *netx.SOCKS5ReplyError
+		if errors.As(err, &repErr) {
+			if repErr.IsRefused() {
+				return nil, &dialError{reason: mux.FailRefused, err: err}
+			}
+			if repErr.IsUnreachable() {
+				return nil, &dialError{reason: mux.FailUnreachable, err: err}
+			}
+		}
+		if errors.Is(err, syscall.ECONNREFUSED) {
+			return nil, &dialError{reason: mux.FailRefused, err: err}
+		}
+		if errors.Is(err, syscall.EHOSTUNREACH) || errors.Is(err, syscall.ENETUNREACH) {
+			return nil, &dialError{reason: mux.FailUnreachable, err: err}
+		}
+		return nil, err
 	}
 	dialer := net.Dialer{Timeout: s.cfg.DialTimeout, Control: s.policy.Control}
 	conn, err := dialer.DialContext(ctx, "tcp", a.String())

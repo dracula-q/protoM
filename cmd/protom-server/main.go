@@ -31,10 +31,11 @@ import (
 	"syscall"
 	"time"
 
-	"protom/internal/adminapi"
-	"protom/internal/config"
-	"protom/internal/metrics"
-	"protom/internal/transport"
+	"github.com/dracula-q/protoM/internal/adminapi"
+	"github.com/dracula-q/protoM/internal/config"
+	"github.com/dracula-q/protoM/internal/metrics"
+	"github.com/dracula-q/protoM/internal/netx"
+	"github.com/dracula-q/protoM/internal/transport"
 )
 
 func main() {
@@ -162,8 +163,17 @@ func main() {
 				log.Fatalf("admin config: %v", err)
 			}
 		}
-		fmt.Printf("config ok: listen=%s udp=%s epoch=%q users=%d shield=%t\n",
-			cfg.Listen, cfg.UDPListen, cfg.Epoch, len(users), !cfg.NoShield())
+		extra := ""
+		if cfg.OutboundSOCKS5 != "" {
+			if ep, err := netx.ParseSOCKS5Endpoint(cfg.OutboundSOCKS5); err == nil {
+				extra = " outbound_socks5=" + ep.Redacted()
+			}
+		}
+		if cfg.Egress != nil {
+			extra += fmt.Sprintf(" egress_rules=%d egress_proxies=%d", len(cfg.Egress.Rules), len(cfg.Egress.Proxies))
+		}
+		fmt.Printf("config ok: listen=%s udp=%s epoch=%q users=%d shield=%t%s\n",
+			cfg.Listen, cfg.UDPListen, cfg.Epoch, len(users), !cfg.NoShield(), extra)
 		return
 	}
 	if *linkHost != "" {
@@ -192,6 +202,8 @@ func main() {
 		EpochDays:      cfg.EpochDays,
 		NoShield:       cfg.NoShield(),
 		AllowPrivate:   cfg.AllowPrivate,
+		OutboundSOCKS5: cfg.OutboundSOCKS5,
+		Egress:         cfg.Egress,
 		RotBytes:       cfg.Rotation.Bytes,
 		RotSec:         cfg.Rotation.Sec,
 		RotStreams:     cfg.Rotation.Streams,

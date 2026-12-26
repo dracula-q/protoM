@@ -16,9 +16,9 @@ import (
 	"testing"
 	"time"
 
-	"protom/internal/aead"
-	"protom/internal/dialect"
-	"protom/internal/frame"
+	"github.com/dracula-q/protoM/internal/aead"
+	"github.com/dracula-q/protoM/internal/dialect"
+	"github.com/dracula-q/protoM/internal/frame"
 )
 
 // connPair is a client/server mux pair over net.Pipe.
@@ -731,12 +731,37 @@ func TestAddrRoundTrip(t *testing.T) {
 		{ATYP: 2, Host: "x", Port: 1},
 		{ATYP: 1, Host: "not-an-ip", Port: 1},
 		{ATYP: 3, Host: "", Port: 1},
+		{ATYP: 3, Host: " ", Port: 1},
+		{ATYP: 3, Host: ".", Port: 1},
+		{ATYP: 3, Host: "a b", Port: 1},
+		{ATYP: 3, Host: "a\nb", Port: 1},
 		{ATYP: 4, Host: "192.0.2.1", Port: 1},
 	}
 	for _, a := range bad {
 		if _, err := a.marshal(); err == nil {
 			t.Fatalf("bad address accepted: %+v", a)
 		}
+	}
+}
+
+// Regression: malformed domain addresses on the wire must be rejected rather
+// than reaching routing, where a blank host could bypass domain rules and make
+// an empty host dial the local system.
+func TestParseAddrRejectsMalformedDomains(t *testing.T) {
+	for _, wire := range [][]byte{
+		{3, 0, 0, 80},      // empty domain
+		{3, 1, ' ', 0, 80}, // blank domain
+		{3, 1, '.', 0, 80}, // dot-only domain
+		{3, 2, '.', '.', 0, 80},
+		{3, 1, '\t', 0, 80},
+	} {
+		if _, err := parseAddr(wire); !errors.Is(err, ErrBadAddr) {
+			t.Errorf("parseAddr(%v) = %v, want ErrBadAddr", wire, err)
+		}
+	}
+	control := append([]byte{ctrlOpen, 1, 0, 0, 0}, 3, 0, 0, 80)
+	if _, err := parseControl(control); !errors.Is(err, ErrBadAddr) {
+		t.Fatalf("parseControl(empty domain OPEN) = %v, want ErrBadAddr", err)
 	}
 }
 

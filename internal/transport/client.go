@@ -14,10 +14,10 @@ import (
 	"sync"
 	"time"
 
-	"protom/internal/dialect"
-	"protom/internal/handshake"
-	"protom/internal/mux"
-	"protom/internal/udp"
+	"github.com/dracula-q/protoM/internal/dialect"
+	"github.com/dracula-q/protoM/internal/handshake"
+	"github.com/dracula-q/protoM/internal/mux"
+	"github.com/dracula-q/protoM/internal/udp"
 )
 
 // ClientConfig configures a protoM client.
@@ -67,10 +67,11 @@ type ClientConfig struct {
 
 	// Optional socket/resolver hooks used in TUN and Android VpnService modes to
 	// bypass TUN routes or call VpnService.protect(fd) on every outbound socket.
-	DialContext func(ctx context.Context, network, addr string) (net.Conn, error)
-	ListenUDP   func(ctx context.Context, network, addr string) (*net.UDPConn, error)
-	ResolveIP   func(ctx context.Context, host string) (net.IP, error)
-	ResolveIPs  func(ctx context.Context, host string) ([]net.IP, error)
+	DialContext      func(ctx context.Context, network, addr string) (net.Conn, error)
+	ListenUDP        func(ctx context.Context, network, addr string) (*net.UDPConn, error)
+	ResolveIP        func(ctx context.Context, host string) (net.IP, error)
+	ResolveIPs       func(ctx context.Context, host string) ([]net.IP, error)
+	OnServerUDPPorts func(host string, lo, hi uint16)
 }
 
 // Client is a pool of protoM connections. Dial opens a stream on the
@@ -542,6 +543,13 @@ func (c *Client) DialUDP(recv func(src mux.Addr, payload []byte), reportLoss boo
 			if host, _, err = net.SplitHostPort(c.cfg.Server); err != nil {
 				return nil, err
 			}
+		}
+		if c.cfg.OnServerUDPPorts != nil && host != "" {
+			effHi := hi
+			if effHi < lo {
+				effHi = lo
+			}
+			c.cfg.OnServerUDPPorts(host, lo, effHi)
 		}
 	}
 	return udp.Dial(udp.ClientConfig{
