@@ -7,13 +7,18 @@
 #
 # `resolve` reuses an existing v0.1.<patch> tag pointing at <sha>; otherwise it
 # allocates v0.1.<max patch + 1> from existing v0.1.* tags. Older v1.0 tags and
-# releases are never modified. Publication uses a draft release, verifies every
-# uploaded asset, checks that <branch> still points at <sha>, and only then
-# publishes and marks the release as latest.
+# releases are never modified. Publication creates an unpublished draft through
+# the API, addresses it by its returned id, tolerates eventual consistency while
+# assets and publication status propagate, verifies every uploaded asset,
+# checks that <branch> still points at <sha>, and only then publishes and marks
+# the release as latest.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 TAG_RE='^v0\.1\.([0-9]+)$'
+POLL_ATTEMPTS=10
+POLL_DELAY=1
+FIND_ATTEMPTS=5
 ASSETS=(
   protom-relay-linux-amd64.tar.gz
   protom-relay-linux-arm64.tar.gz
@@ -170,20 +175,22 @@ for name in names:
     asset = by_name[name]
     if asset.get("size") != size:
         raise SystemExit(f"remote size mismatch for {name}: {asset.get('size')} != {size}")
-    digest = asset.get("digest") or ""
-    if digest and digest != "sha256:" + h.hexdigest():
-        raise SystemExit(f"remote digest mismatch for {name}")
+    digest = asset.get("digest")
+    expected = "sha256:" + h.hexdigest()
+    if digest != expected:
+        raise SystemExit(f"remote digest mismatch for {name}: {digest!r} != {expected!r}")
 PY
 }
 
-fetch_release() {
-  local repo=$1 tag=$2 out=$3 pages rel_id rc=0
-  pages="$TMP_DIR/releases.json"
-  # GET /releases/tags/<tag> returns only published releases, so enumerate
-  # releases to find an existing draft for the exact tag without creating a
-  # duplicate, then read that release by id.
-  gh api --paginate "repos/$repo/releases?per_page=100" >"$pages" ||
-    die "failed to list releases for $tag"
+tag_commit() {
+  local repo=$1 tag=$2
+  gh api "repos/$repo/commits/$tag" --jq .sha 2>/dev/null
+}
+
+list_release_id() {
+  local repo=$1 tag=$2 pages="$TMP_DIR/releases.json" rc=0 rel_id=""
+  gh api --paginate "repos/$repo/releases?per_page=100" >"$pages" 2>/dev/null ||
+    return 3
   rel_id=$(python3 - "$pages" "$tag" <<'PY'
 import json
 import sys
@@ -204,15 +211,15 @@ try:
             items.extend(obj)
         elif isinstance(obj, dict):
             items.append(obj)
-except Exception as err:
-    raise SystemExit(f"malformed release list: {err}")
+except Exception:
+    raise SystemExit(3)
 matches = []
-for r in items:
-    if not isinstance(r, dict) or r.get("tag_name") != tag:
+for release in items:
+    if not isinstance(release, dict) or release.get("tag_name") != tag:
         continue
-    rid = r.get("id")
-    if isinstance(rid, int) and rid > 0:
-        matches.append(r)
+    rid = release.get("id")
+    if isinstance(rid, int) and not isinstance(rid, bool) and rid > 0:
+        matches.append(release)
 if not matches:
     raise SystemExit(2)
 matches.sort(key=lambda r: (bool(r.get("draft")), -int(r.get("id") or 0)))
@@ -222,22 +229,160 @@ PY
   if [ "$rc" -eq 2 ]; then
     return 1
   fi
-  [ "$rc" -eq 0 ] || die "failed to parse release list for $tag"
-  [[ $rel_id =~ ^[1-9][0-9]*$ ]] || die "invalid release id for $tag: $rel_id"
-  gh api "repos/$repo/releases/$rel_id" >"$out" ||
-    die "failed to read release $rel_id for $tag"
-  python3 - "$out" "$tag" "$rel_id" <<'PY' ||
+  if [ "$rc" -eq 0 ] && [[ $rel_id =~ ^[1-9][0-9]*$ ]]; then
+    printf '%s\n' "$rel_id"
+    return 0
+  fi
+  return 3
+}
+
+find_existing_release_id() {
+  local repo=$1 tag=$2 attempt rc rel_id
+  FOUND_RELEASE_ID=""
+  for ((attempt = 1; attempt <= FIND_ATTEMPTS; attempt++)); do
+    rc=0
+    rel_id=$(list_release_id "$repo" "$tag") || rc=$?
+    if [ "$rc" -eq 0 ]; then
+      FOUND_RELEASE_ID=$rel_id
+      return 0
+    fi
+    [ "$rc" -eq 1 ] || die "failed to list releases for $tag"
+    if [ "$attempt" -lt "$FIND_ATTEMPTS" ]; then sleep "$POLL_DELAY"; fi
+  done
+  return 1
+}
+
+read_release_by_id() {
+  local repo=$1 id=$2 out=$3 tag=$4 tmp="$out.tmp" rc=0
+  rm -f -- "$tmp"
+  if ! gh api "repos/$repo/releases/$id" >"$tmp" 2>/dev/null; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+  python3 - "$tmp" "$tag" "$id" >/dev/null 2>&1 <<'PY' || rc=$?
 import json
 import sys
 
 path, tag, rel_id = sys.argv[1:]
-release = json.load(open(path, encoding="utf-8"))
+with open(path, encoding="utf-8") as f:
+    release = json.load(f)
 if not isinstance(release, dict):
     raise SystemExit("release response is not an object")
 if release.get("tag_name") != tag or release.get("id") != int(rel_id):
     raise SystemExit("release response does not match exact tag/id")
 PY
-    die "failed to verify release $rel_id for $tag"
+  if [ "$rc" -ne 0 ]; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+  mv -f -- "$tmp" "$out"
+}
+
+wait_release_by_id() {
+  local repo=$1 id=$2 tag=$3 out=$4 attempt
+  for ((attempt = 1; attempt <= POLL_ATTEMPTS; attempt++)); do
+    if read_release_by_id "$repo" "$id" "$out" "$tag"; then
+      return 0
+    fi
+    if [ "$attempt" -lt "$POLL_ATTEMPTS" ]; then sleep "$POLL_DELAY"; fi
+  done
+  return 1
+}
+
+created_release_id() {
+  python3 - "$1" "$2" <<'PY'
+import json
+import sys
+
+path, tag = sys.argv[1:]
+try:
+    with open(path, encoding="utf-8") as f:
+        release = json.load(f)
+except Exception as err:
+    raise SystemExit(f"invalid create response: {err}")
+if not isinstance(release, dict):
+    raise SystemExit("create response is not an object")
+rid = release.get("id")
+if not isinstance(rid, int) or isinstance(rid, bool) or rid <= 0:
+    raise SystemExit("create response has invalid release id")
+if release.get("tag_name") != tag:
+    raise SystemExit(f"create response tag mismatch: {release.get('tag_name')!r}")
+if release.get("draft") is not True:
+    raise SystemExit("newly created release is not a draft")
+print(rid)
+PY
+}
+
+release_is_published() {
+  python3 - "$1" <<'PY'
+import json
+import sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        release = json.load(f)
+except Exception:
+    raise SystemExit(2)
+if not isinstance(release, dict):
+    raise SystemExit(2)
+raise SystemExit(0 if release.get("draft") is False else 1)
+PY
+}
+
+upload_release_assets() {
+  local repo=$1 tag=$2 attempt
+  shift 2
+  for ((attempt = 1; attempt <= POLL_ATTEMPTS; attempt++)); do
+    if gh release upload "$tag" "$@" --repo "$repo" --clobber; then
+      return 0
+    fi
+    if [ "$attempt" -lt "$POLL_ATTEMPTS" ]; then
+      echo "ci-release: release $tag is not ready for upload; retrying" >&2
+      sleep "$POLL_DELAY"
+    fi
+  done
+  return 1
+}
+
+wait_assets_ready() {
+  local repo=$1 id=$2 tag=$3 out=$4 dir=$5 attempt
+  shift 5
+  for ((attempt = 1; attempt <= POLL_ATTEMPTS; attempt++)); do
+    if read_release_by_id "$repo" "$id" "$out" "$tag" &&
+       assets_match "$out" "$dir" "$@" 2>/dev/null; then
+      return 0
+    fi
+    if [ "$attempt" -lt "$POLL_ATTEMPTS" ]; then sleep "$POLL_DELAY"; fi
+  done
+  return 1
+}
+
+wait_published_release() {
+  local repo=$1 id=$2 tag=$3 out=$4 dir=$5 attempt
+  shift 5
+  for ((attempt = 1; attempt <= POLL_ATTEMPTS; attempt++)); do
+    if read_release_by_id "$repo" "$id" "$out" "$tag" &&
+       release_is_published "$out" &&
+       assets_match "$out" "$dir" "$@" 2>/dev/null; then
+      return 0
+    fi
+    if [ "$attempt" -lt "$POLL_ATTEMPTS" ]; then sleep "$POLL_DELAY"; fi
+  done
+  return 1
+}
+
+wait_latest() {
+  local repo=$1 tag=$2 attempt latest=""
+  for ((attempt = 1; attempt <= POLL_ATTEMPTS; attempt++)); do
+    latest=""
+    if latest=$(gh api "repos/$repo/releases/latest" --jq .tag_name 2>/dev/null) &&
+       [ "$latest" = "$tag" ]; then
+      return 0
+    fi
+    if [ "$attempt" -lt "$POLL_ATTEMPTS" ]; then sleep "$POLL_DELAY"; fi
+  done
+  echo "ci-release: release $tag is not marked latest${latest:+ (latest=$latest)}" >&2
+  return 1
 }
 
 cmd_publish() {
@@ -253,6 +398,7 @@ cmd_publish() {
 
   TMP_DIR=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/protom-release.XXXXXX")
   local release_json="$TMP_DIR/release.json"
+  local create_json="$TMP_DIR/create.json"
   local notes="$TMP_DIR/notes.md"
   local files=("${ASSETS[@]}" "$MANIFEST")
   local path
@@ -267,24 +413,43 @@ cmd_publish() {
   fi
 
   # Ensure the tag exists at the exact commit and never move an existing tag.
-  local remote_commit
-  if remote_commit=$(gh api "repos/$repo/commits/$tag" --jq .sha 2>/dev/null); then
+  local remote_commit="" attempt create_ok=false tag_ok=false
+  if remote_commit=$(tag_commit "$repo" "$tag") && [ -n "$remote_commit" ]; then
+    [[ $remote_commit =~ ^[0-9a-f]{40}$ ]] ||
+      die "invalid commit SHA for tag $tag: $remote_commit"
     [ "$remote_commit" = "$sha" ] ||
       die "tag $tag points to $remote_commit, expected $sha; refusing to move it"
   else
     echo "Creating tag $tag at $sha"
-    if ! gh api --method POST "repos/$repo/git/refs" \
+    if gh api --method POST "repos/$repo/git/refs" \
         -f "ref=refs/tags/$tag" -f "sha=$sha" >/dev/null; then
-      remote_commit=$(gh api "repos/$repo/commits/$tag" --jq .sha 2>/dev/null || true)
-      [ "$remote_commit" = "$sha" ] || die "failed to create tag $tag at $sha"
+      create_ok=true
     fi
-    remote_commit=$(gh api "repos/$repo/commits/$tag" --jq .sha) ||
-      die "failed to verify tag $tag"
-    [ "$remote_commit" = "$sha" ] || die "tag $tag does not point to $sha"
+    for ((attempt = 1; attempt <= POLL_ATTEMPTS; attempt++)); do
+      remote_commit=""
+      if remote_commit=$(tag_commit "$repo" "$tag") && [ -n "$remote_commit" ]; then
+        [[ $remote_commit =~ ^[0-9a-f]{40}$ ]] ||
+          die "invalid commit SHA for tag $tag: $remote_commit"
+        [ "$remote_commit" = "$sha" ] ||
+          die "tag $tag points to $remote_commit, expected $sha; refusing to move it"
+        tag_ok=true
+        break
+      fi
+      if [ "$attempt" -lt "$POLL_ATTEMPTS" ]; then sleep "$POLL_DELAY"; fi
+    done
+    if [ "$tag_ok" != true ]; then
+      if [ "$create_ok" = true ]; then
+        die "failed to verify tag $tag at $sha"
+      fi
+      die "failed to create tag $tag at $sha"
+    fi
   fi
 
   # Reuse an existing release for this tag, otherwise create an unpublished draft.
-  if ! fetch_release "$repo" "$tag" "$release_json"; then
+  local rel_id=""
+  if find_existing_release_id "$repo" "$tag"; then
+    rel_id=$FOUND_RELEASE_ID
+  else
     {
       echo "Release $tag"
       echo
@@ -294,20 +459,37 @@ cmd_publish() {
       echo "- Workflow: ${GITHUB_SERVER_URL:-https://github.com}/${repo}/actions/runs/${GITHUB_RUN_ID:-unknown}"
     } >"$notes"
     echo "Creating draft release $tag"
-    gh release create "$tag" --repo "$repo" --verify-tag --draft \
-      --title "protoM $tag" --notes-file "$notes" >/dev/null
-    fetch_release "$repo" "$tag" "$release_json" ||
-      die "failed to read newly created draft release $tag"
+    if gh api --method POST "repos/$repo/releases" \
+        -f "tag_name=$tag" \
+        -f "target_commitish=$sha" \
+        -F "draft=true" \
+        -f "name=protoM $tag" \
+        -F "body=@$notes" >"$create_json"; then
+      rel_id=$(created_release_id "$create_json" "$tag") ||
+        die "failed to verify newly created draft release $tag"
+    else
+      # A concurrent run may have created the release first; adopt it if visible.
+      if find_existing_release_id "$repo" "$tag"; then
+        rel_id=$FOUND_RELEASE_ID
+      else
+        die "failed to create draft release $tag"
+      fi
+    fi
+    [[ $rel_id =~ ^[1-9][0-9]*$ ]] || die "invalid release id for $tag: $rel_id"
   fi
+  wait_release_by_id "$repo" "$rel_id" "$tag" "$release_json" ||
+    die "failed to read release $rel_id for $tag"
 
   if assets_match "$release_json" "$dir" "${files[@]}" 2>/dev/null; then
     echo "Release assets already match for $tag"
   else
+    if release_is_published "$release_json"; then
+      die "published release $tag (id $rel_id) does not match local assets; refusing to modify it"
+    fi
     echo "Uploading ${#files[@]} assets for $tag"
-    gh release upload "$tag" "${upload_paths[@]}" --repo "$repo" --clobber
-    fetch_release "$repo" "$tag" "$release_json" ||
-      die "failed to read release $tag after upload"
-    assets_match "$release_json" "$dir" "${files[@]}" ||
+    upload_release_assets "$repo" "$tag" "${upload_paths[@]}" ||
+      die "failed to upload assets for $tag"
+    wait_assets_ready "$repo" "$rel_id" "$tag" "$release_json" "$dir" "${files[@]}" ||
       die "uploaded assets do not match local files for $tag"
   fi
 
@@ -318,18 +500,16 @@ cmd_publish() {
     return 0
   fi
 
-  gh release edit "$tag" --repo "$repo" --draft=false --latest
-  fetch_release "$repo" "$tag" "$release_json" ||
-    die "failed to read published release $tag"
-  local draft
-  draft=$(python3 -c 'import json,sys; print("true" if json.load(open(sys.argv[1])).get("draft") else "false")' "$release_json")
-  [ "$draft" = "false" ] || die "release $tag is still a draft"
-  assets_match "$release_json" "$dir" "${files[@]}" ||
-    die "published assets do not match local files for $tag"
-  local latest
-  latest=$(gh api "repos/$repo/releases/latest" --jq .tag_name) ||
-    die "failed to verify latest release"
-  [ "$latest" = "$tag" ] || die "release $tag is not marked latest (latest=$latest)"
+  if release_is_published "$release_json"; then
+    echo "Release $tag is already published"
+  else
+    gh api --method PATCH "repos/$repo/releases/$rel_id" \
+      -F draft=false -f make_latest=true >/dev/null ||
+      die "failed to publish release $tag (id $rel_id)"
+    wait_published_release "$repo" "$rel_id" "$tag" "$release_json" "$dir" "${files[@]}" ||
+      die "release $tag did not become published with matching assets"
+  fi
+  wait_latest "$repo" "$tag" || die "failed to verify latest release"
   echo "Published $tag at $sha (latest)"
 }
 
