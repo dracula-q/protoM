@@ -3,7 +3,7 @@ name: Release
 on:
   push:
     branches:
-      - master
+      - main
   workflow_dispatch:
 
 permissions:
@@ -17,7 +17,7 @@ jobs:
     name: Vet, test and build module archives
     if: >-
       github.repository == 'dracula-q/protoM' &&
-      github.ref == 'refs/heads/master' &&
+      github.ref == 'refs/heads/main' &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -75,7 +75,7 @@ jobs:
     needs: build
     if: >-
       github.repository == 'dracula-q/protoM' &&
-      github.ref == 'refs/heads/master' &&
+      github.ref == 'refs/heads/main' &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -106,4 +106,4 @@ jobs:
         run: |
           set -euo pipefail
           version=$(bash scripts/ci-release.sh resolve "$GITHUB_SHA")
-          bash scripts/ci-release.sh publish "$version" "$GITHUB_SHA" master release-out
+          bash scripts/ci-release.sh publish "$version" "$GITHUB_SHA" main release-out

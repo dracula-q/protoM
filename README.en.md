@@ -30,10 +30,10 @@ Transfer and concurrency tests ran on loopback (including E2E and `-race` suites
 
 ## Repositories, dependencies and releases
 
-- `dracula-q/protoM` (branch `master`): protocol, server, relay and public Go SDK. A push to `master` runs `.github/workflows/release.yml`: `go vet`/`go test`, builds the server, relay and `protom-vps.tar.gz`, verifies `SHA256SUMS`, then draft → upload → verify → publish for semantic release `v1.0.0` (then `v1.0.<patch>`). Legacy non-semver tags `v1.0`/`v1.2` and `v0.1.*` releases are never moved or deleted; see [docs/releases.ru.md](docs/releases.ru.md).
+- `dracula-q/protoM` (branch `main`, public repository): protocol, server, relay and public Go SDK. A push to `main` runs `.github/workflows/release.yml`: `go vet`/`go test`, builds the server, relay and `protom-vps.tar.gz`, verifies `SHA256SUMS`, then draft → upload → verify → publish for semantic release `v1.0.0` (then `v1.0.<patch>`). Legacy non-semver tags `v1.0`/`v1.2` and `v0.1.*` releases are never moved or deleted; see [docs/releases.ru.md](docs/releases.ru.md).
 - `dracula-q/protoM-client` (branch `main`): Linux/Windows/Android apps. Its `go.mod` pins SDK `github.com/dracula-q/protoM` without `replace`; at build time Go fetches the module at the release tag and verifies `go.sum`, while at runtime the client talks to a running server over the network — no shared files or `internal/` imports are needed. Local development uses an external `go.work` or a local file proxy (see the client README and guide).
 - The client `.github/workflows/release.yml` on pushes to `main` builds CLI/desktop/AAR and an unsigned release APK, then signs the APK in a separate publish job with `ANDROID_KEYSTORE_BASE64`/`ANDROID_KEYSTORE_PASSWORD`, writes a unified `SHA256SUMS` and publishes the draft only after verification. See [docs/releases.ru.md](https://github.com/dracula-q/protoM-client/blob/main/docs/releases.ru.md).
-- Update checks in the client default to `dracula-q/protoM-client` releases through the GitHub API without an embedded token; unauthenticated checks are limited for a private repository. Users may configure their own `update_repo`/`update_endpoint` (preserved), or download releases manually with `gh release download` under their own account.
+- Update checks in the client default to public `dracula-q/protoM-client` releases through the GitHub API without an embedded token; no GitHub login or token is required. Users may configure their own `update_repo`/`update_endpoint` (preserved), or download releases manually via direct release URLs or `gh release download` (when GitHub CLI is configured).
 
 ## Clients and capabilities
 
@@ -60,6 +60,40 @@ python3 protom-vps/install.py
 
 The installer prompts for ports, the public address and user names. An empty password generates a random key. The program and its configuration reside in the installing user’s `~/protoM` directory. Each file in `~/protoM/clients/` contains a connection link with access keys and belongs to one user.
 
+### Fast update of an installed server
+
+For an existing installation, run its installed script as the same owner of `~/protoM`, **without `sudo`**:
+
+```sh
+python3 "$HOME/protoM/install.py"
+```
+
+At the release/local-archive prompt enter `latest` (explicitly, even if a local archive is offered in brackets), at the archive-number prompt enter `1`, and confirm the service restart with `y` when the `protom-server` systemd unit belongs to this installation. It updates the server in `~/protoM`: replaces `protom-server` (keeping `protom-server.previous`) and preserves `server.json`, `users.json`, `dialect.secret`, `clients/` and `replay.cache`. **It does not update `install.py` itself or a separate `protom-relay`.** Requirements: Linux amd64/arm64, Python 3.8+, network access to GitHub and `sudo` for the restart (otherwise the installer prints a manual restart command); git and the current directory do not matter, no token is needed. **The restart closes active TCP connections and UDP associations.**
+
+Fallback: run the fresh installer from the verified `protom-vps.tar.gz` (it also updates `install.py`); the isolated temporary directory is removed automatically:
+
+```sh
+(
+  set -eu
+  workdir=$(mktemp -d)
+  trap 'rm -rf "$workdir"' EXIT
+  cd "$workdir"
+  curl -fsSL -o SHA256SUMS https://github.com/dracula-q/protoM/releases/latest/download/SHA256SUMS
+  curl -fsSL -o protom-vps.tar.gz https://github.com/dracula-q/protoM/releases/latest/download/protom-vps.tar.gz
+  grep -E '  protom-vps\.tar\.gz$' SHA256SUMS | sha256sum -c -
+  tar -xzf protom-vps.tar.gz
+  python3 protom-vps/install.py
+)
+```
+
+Here keep the local archive from the bundle (press Enter) at the release/archive prompt and confirm the restart with `y`; the separate relay is not touched. Requires `curl`, `tar`, `gzip` and `sha256sum`. Both methods keep settings, keys, users and data (an upgrade from v0.5 may once write the previous `opening_shield` mode explicitly to `server.json`) and do not delete data or regenerate the systemd unit. If the unit points to another `ExecStart`/directory, the installer will not change or restart it — check `systemctl cat protom-server`. A standalone binary without `server.json` in `~/protoM`, another installation or `protom-relay` is updated manually from `protom-server-linux-{amd64,arm64}.tar.gz` / `protom-relay-linux-{amd64,arm64}.tar.gz` preserving `server.json`, `users.json` and `dialect.secret`.
+
+To check the configuration before restarting (answer `n` in the primary method):
+
+```sh
+~/protoM/protom-server -config ~/protoM/server.json -test-config && sudo systemctl restart protom-server
+```
+
 The following commands start the server on the VPS and the client on the user’s device. The generated client configuration listens on `127.0.0.1:1080`.
 
 ```sh
@@ -74,16 +108,19 @@ cd ~/protoM && ./protom-server -config server.json
 
 ## Server setup
 
-The bundle above supports a fresh installation. For the private repository, GitHub CLI uses your account with read access. The workflow publishes semantic releases `v1.0.0`, then `v1.0.<patch>`; without a tag `gh release download` selects the latest published release. List tags with `gh release list --repo dracula-q/protoM`. File purposes: `protom-vps.tar.gz` — recommended VPS install/upgrade bundle; `protom-server-linux-{amd64,arm64}.tar.gz` — standalone server for manual install; `protom-relay-linux-{amd64,arm64}.tar.gz` — blind entry relay; `SHA256SUMS` — checksums for all release files (`sha256sum -c SHA256SUMS`).
+The bundle above supports a fresh installation. The repository is public: the latest release and `protom-vps.tar.gz` can be downloaded without an account or token. The workflow publishes semantic releases `v1.0.0`, then `v1.0.<patch>`; `/releases/latest/download/<file>` serves a file from the latest published release, and tags can be listed with `gh release list --repo dracula-q/protoM` or on the releases page. File purposes: `protom-vps.tar.gz` — recommended VPS install/upgrade bundle; `protom-server-linux-{amd64,arm64}.tar.gz` — standalone server for manual install; `protom-relay-linux-{amd64,arm64}.tar.gz` — blind entry relay; `SHA256SUMS` — checksums for all release files (`sha256sum -c SHA256SUMS`).
 
 ```sh
-gh auth login --hostname github.com --web
-gh release download --repo dracula-q/protoM --pattern protom-vps.tar.gz
+curl -fsSL -o SHA256SUMS https://github.com/dracula-q/protoM/releases/latest/download/SHA256SUMS
+curl -fsSL -o protom-vps.tar.gz https://github.com/dracula-q/protoM/releases/latest/download/protom-vps.tar.gz
+grep -E '  protom-vps\.tar\.gz$' SHA256SUMS | sha256sum -c -
 tar -xzf protom-vps.tar.gz
 python3 protom-vps/install.py
 ```
 
-When a password is provided, the installer derives a 32-byte key with scrypt and a per-user salt. The client uses the key in its personal configuration. From a source checkout, `python3 scripts/install.py` accepts a public release tag or a server archive with an adjacent `SHA256SUMS` file. Verified archives are cached under `~/protoM/downloads/`.
+The `sha256sum -c` check protects against a corrupted download; the installer additionally verifies the inner `SHA256SUMS` and runs `protom-server -version`. If GitHub CLI is installed and configured, you can download the bundle with `gh release download --repo dracula-q/protoM --pattern protom-vps.tar.gz` instead of `curl` (and `SHA256SUMS` separately).
+
+When a password is provided, the installer derives a 32-byte key with scrypt and a per-user salt. The client uses the key in its personal configuration. From a source checkout of branch `main` (switch an old clone to it with `git fetch origin` and `git switch main`), `python3 scripts/install.py` accepts a public release tag or a server archive with an adjacent `SHA256SUMS` file. Verified archives are cached under `~/protoM/downloads/`.
 
 ### Manual installation
 
