@@ -5,9 +5,10 @@
 #   bash scripts/ci-release.sh verify-build <dir>
 #   bash scripts/ci-release.sh publish <tag> <sha> <branch> <dir>
 #
-# `resolve` reuses an existing v0.1.<patch> tag pointing at <sha>; otherwise it
-# allocates v0.1.<max patch + 1> from existing v0.1.* tags. Older v1.0 tags and
-# releases are never modified. Publication creates an unpublished draft through
+# `resolve` reuses an existing v1.0.<patch> tag pointing at <sha>; otherwise it
+# allocates v1.0.<max patch + 1> from existing v1.0.* tags (v1.0.0 when none
+# exist yet). Legacy non-semver tags (v1.0, v1.2) and v0.1.* tags are ignored
+# and never modified. Publication creates an unpublished draft through
 # the API, addresses it by its returned id, tolerates eventual consistency while
 # assets and publication status propagate, verifies every uploaded asset,
 # checks that <branch> still points at <sha>, and only then publishes and marks
@@ -15,7 +16,7 @@
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-TAG_RE='^v0\.1\.([0-9]+)$'
+TAG_RE='^v1\.0\.([0-9]+)$'
 POLL_ATTEMPTS=10
 POLL_DELAY=1
 FIND_ATTEMPTS=5
@@ -72,7 +73,7 @@ cmd_resolve() {
       best_tag=$tag
       best_num=$p
     fi
-  done < <(git -C "$ROOT" tag --list 'v0.1.*' 2>/dev/null || true)
+  done < <(git -C "$ROOT" tag --list 'v1.0.*' 2>/dev/null || true)
 
   if [ -n "$best_tag" ]; then
     printf '%s\n' "$best_tag"
@@ -85,9 +86,9 @@ cmd_resolve() {
     [[ $tag =~ $TAG_RE ]] || continue
     p=$((10#${BASH_REMATCH[1]}))
     if [ "$p" -gt "$max" ]; then max=$p; fi
-  done < <(git -C "$ROOT" tag --list 'v0.1.*' 2>/dev/null || true)
+  done < <(git -C "$ROOT" tag --list 'v1.0.*' 2>/dev/null || true)
 
-  printf 'v0.1.%d\n' "$((max + 1))"
+  printf 'v1.0.%d\n' "$((max + 1))"
 }
 
 verify_build() {
@@ -455,8 +456,17 @@ cmd_publish() {
       echo
       echo "- Commit: \`$sha\`"
       echo "- Branch: \`$branch\`"
-      echo "- Assets are covered by \`$MANIFEST\`."
       echo "- Workflow: ${GITHUB_SERVER_URL:-https://github.com}/${repo}/actions/runs/${GITHUB_RUN_ID:-unknown}"
+      echo
+      echo "Files:"
+      echo '- `protom-vps.tar.gz` — recommended VPS installation bundle: `install.py`, `protom-server` for Linux amd64/arm64 and their checksums.'
+      echo '- `protom-server-linux-amd64.tar.gz`, `protom-server-linux-arm64.tar.gz` — standalone server binary, example configs and LICENSE.'
+      echo '- `protom-relay-linux-amd64.tar.gz`, `protom-relay-linux-arm64.tar.gz` — standalone blind relay binary and LICENSE.'
+      echo '- `SHA256SUMS` — SHA-256 checksums for every release file; verify with `sha256sum -c SHA256SUMS`.'
+      echo
+      echo "Known limitations:"
+      echo '- Transfer and concurrency checks ran on loopback (including E2E and `-race` suites); carrier-network field measurements are still pending.'
+      echo '- No independent cryptographic audit has been performed yet (handshake, key derivation, Elligator encoding, nonce strategy); until then the protocol is a research prototype, and residual risks are listed in `docs/protocol.md` (sections 13.2, 13.3 and 15).'
     } >"$notes"
     echo "Creating draft release $tag"
     if gh api --method POST "repos/$repo/releases" \
